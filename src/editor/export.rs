@@ -51,6 +51,23 @@ impl ExportQuality {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScaleMode {
+    Fit,
+    Fill,
+}
+
+impl ScaleMode {
+    pub const ALL: [ScaleMode; 2] = [ScaleMode::Fit, ScaleMode::Fill];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ScaleMode::Fit => "Fit (Letterbox)",
+            ScaleMode::Fill => "Fill (Crop)",
+        }
+    }
+}
+
 /// One timeline clip, resolved for rendering.
 pub struct ExportClip {
     pub source: usize,
@@ -67,6 +84,7 @@ pub struct ExportJob {
     pub height: u32,
     pub fps: u32,
     pub quality: ExportQuality,
+    pub scale_mode: ScaleMode,
     pub output: PathBuf,
 }
 
@@ -82,10 +100,19 @@ impl ExportJob {
         let mut concat_inputs = String::new();
 
         for (k, clip) in self.clips.iter().enumerate() {
+            let scale_filter = match self.scale_mode {
+                ScaleMode::Fit => format!(
+                    "scale={w}:{h}:force_original_aspect_ratio=decrease,\
+                     pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black"
+                ),
+                ScaleMode::Fill => format!(
+                    "scale={w}:{h}:force_original_aspect_ratio=increase,\
+                     crop={w}:{h}"
+                ),
+            };
             parts.push(format!(
                 "[{s}:v]trim=start={a:.3}:end={b:.3},setpts=PTS-STARTPTS,\
-                 scale={w}:{h}:force_original_aspect_ratio=decrease,\
-                 pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps={fps},format=yuv420p[v{k}]",
+                 {scale_filter},setsar=1,fps={fps},format=yuv420p[v{k}]",
                 s = clip.source,
                 a = clip.start,
                 b = clip.end,
@@ -126,6 +153,14 @@ impl ExportJob {
             .map(|s| s.to_string())
             .collect();
         for source in &self.sources {
+            if super::is_image(source) {
+                args.extend([
+                    "-loop".into(),
+                    "1".into(),
+                    "-framerate".into(),
+                    self.fps.to_string(),
+                ]);
+            }
             args.push("-i".into());
             args.push(source.to_string_lossy().to_string());
         }
@@ -309,6 +344,7 @@ mod tests {
             height: 720,
             fps: 30,
             quality: ExportQuality::Balanced,
+            scale_mode: ScaleMode::Fit,
             output: "out.mp4".into(),
         };
         let (graph, audio) = job.filter_graph();
@@ -319,6 +355,41 @@ mod tests {
         assert!((job.duration() - 4.5).abs() < 1e-9);
         let args = job.args("libx264");
         assert!(args.windows(2).any(|w| w[0] == "-crf" && w[1] == "22"));
+    }
+
+    #[test]
+    fn image_and_fill_scale_generate_expected_ffmpeg_graph() {
+        let job = ExportJob {
+            sources: vec!["photo.png".into(), "clip.mp4".into()],
+            clips: vec![
+                ExportClip {
+                    source: 0,
+                    start: 0.0,
+                    end: 4.0,
+                    volume: 0.0,
+                    has_audio: false,
+                },
+                ExportClip {
+                    source: 1,
+                    start: 0.0,
+                    end: 2.0,
+                    volume: 1.0,
+                    has_audio: true,
+                },
+            ],
+            width: 1080,
+            height: 1920,
+            fps: 30,
+            quality: ExportQuality::High,
+            scale_mode: ScaleMode::Fill,
+            output: "vertical.mp4".into(),
+        };
+        let (graph, audio) = job.filter_graph();
+        assert!(audio);
+        assert!(graph.contains("force_original_aspect_ratio=increase,crop=1080:1920"));
+        assert!(!graph.contains("pad=1080:1920"));
+        let args = job.args("libx264");
+        assert!(args.windows(4).any(|w| w == ["-loop", "1", "-framerate", "30"]));
     }
 
     /// Renders a real project. Needs FFmpeg (or `SCRODER_FFMPEG`) and
@@ -362,6 +433,7 @@ mod tests {
             height: 720,
             fps: 30,
             quality: ExportQuality::Balanced,
+            scale_mode: ScaleMode::Fit,
             output: output.clone(),
         };
         let handle = start(job, egui::Context::default()).unwrap();

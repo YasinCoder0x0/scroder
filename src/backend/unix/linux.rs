@@ -161,6 +161,11 @@ pub fn list_displays() -> Vec<DisplaySource> {
     };
     let scale = x11_scale(&conn);
 
+    let resources = conn
+        .randr_get_screen_resources_current(root)
+        .ok()
+        .and_then(|c| c.reply().ok());
+
     let monitors = conn
         .randr_get_monitors(root, true)
         .ok()
@@ -179,6 +184,10 @@ pub fn list_displays() -> Vec<DisplaySource> {
                 .map(|r| String::from_utf8_lossy(&r.name).to_string())
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| format!("Display {}", index + 1));
+            let refresh_hz = resources
+                .as_ref()
+                .and_then(|res| monitor_refresh_hz(&conn, res, &m.outputs))
+                .unwrap_or(0);
             DisplaySource {
                 id: index as u64,
                 index,
@@ -188,7 +197,7 @@ pub fn list_displays() -> Vec<DisplaySource> {
                 width: m.width as u32,
                 height: m.height as u32,
                 scale,
-                refresh_hz: 0,
+                refresh_hz,
                 primary: m.primary,
             }
         })
@@ -212,6 +221,40 @@ pub fn list_displays() -> Vec<DisplaySource> {
         }
     }
     list
+}
+
+fn monitor_refresh_hz(
+    conn: &RustConnection,
+    res: &x11rb::protocol::randr::GetScreenResourcesCurrentReply,
+    outputs: &[u32],
+) -> Option<u32> {
+    let output = *outputs.first()?;
+    let output_info = conn
+        .randr_get_output_info(output, res.config_timestamp)
+        .ok()?
+        .reply()
+        .ok()?;
+    if output_info.crtc == 0 {
+        return None;
+    }
+    let crtc = conn
+        .randr_get_crtc_info(output_info.crtc, res.config_timestamp)
+        .ok()?
+        .reply()
+        .ok()?;
+    let mode = res.modes.iter().find(|m| m.id == crtc.mode)?;
+    let total = mode.htotal as f64 * mode.vtotal as f64;
+    if total <= 0.0 || mode.dot_clock == 0 {
+        return None;
+    }
+    let mut hz = mode.dot_clock as f64 / total;
+    if mode
+        .mode_flags
+        .contains(x11rb::protocol::randr::ModeFlag::DOUBLE_SCAN)
+    {
+        hz /= 2.0;
+    }
+    Some(hz.round() as u32)
 }
 
 struct Atoms {
@@ -472,15 +515,14 @@ fn ffmpeg_has_input_device(name: &str) -> bool {
 }
 
 fn default_monitor_source() -> String {
-    let pactl = ffmpeg::find_tool("pactl");
-    if let Some(pactl) = &pactl {
-        if let Ok(out) = Command::new(pactl).arg("get-default-sink").output() {
+    if let Some(pactl) = ffmpeg::find_tool("pactl") {
+        if let Ok(out) = Command::new(&pactl).arg("get-default-sink").output() {
             let sink = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if out.status.success() && !sink.is_empty() {
                 return format!("{sink}.monitor");
             }
         }
-        if let Ok(out) = Command::new(pactl).arg("info").output() {
+        if let Ok(out) = Command::new(&pactl).arg("info").output() {
             let text = String::from_utf8_lossy(&out.stdout).to_string();
             if let Some(sink) = text
                 .lines()
@@ -489,6 +531,23 @@ fn default_monitor_source() -> String {
                 .filter(|s| !s.is_empty())
             {
                 return format!("{sink}.monitor");
+            }
+        }
+    }
+    if let Some(wpctl) = ffmpeg::find_tool("wpctl") {
+        if let Ok(out) = Command::new(wpctl)
+            .args(["inspect", "@DEFAULT_AUDIO_SINK@"])
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if let Some(node) = text.lines().find_map(|line| {
+                    let (_, val) = line.split_once("node.name")?;
+                    let val = val.trim().strip_prefix('=')?.trim().trim_matches('"');
+                    (!val.is_empty()).then(|| val.to_string())
+                }) {
+                    return format!("{node}.monitor");
+                }
             }
         }
     }

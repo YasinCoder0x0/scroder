@@ -30,5 +30,22 @@
     <string>Scroder shows your camera as an overlay in recordings when you turn on the webcam bubble.</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>Scroder records your microphone when you turn on voice narration.</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>Scroder captures your screen, windows, and screenshots for recording.</string>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>Scroder Project</string>
+            <key>CFBundleTypeExtensions</key>
+            <array>
+                <string>srproj</string>
+            </array>
+            <key>CFBundleTypeRole</key>
+            <string>Editor</string>
+            <key>LSHandlerRank</key>
+            <string>Owner</string>
+        </dict>
+    </array>
 </dict>
 </plist>

@@ -28,7 +28,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -51,6 +51,25 @@ pub fn style_title_bar(_title: &str, _rgb: [u8; 3]) {}
 #[allow(dead_code)]
 pub fn exclude_from_capture(_title: &str) -> bool {
     true
+}
+
+pub fn has_saved_portal_source(window: bool) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        portal::has_saved_source(window)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = window;
+        false
+    }
+}
+
+pub fn clear_saved_portal_source(window: bool) {
+    #[cfg(target_os = "linux")]
+    portal::clear_saved_source(window);
+    #[cfg(not(target_os = "linux"))]
+    let _ = window;
 }
 
 pub fn capabilities() -> Capabilities {
@@ -340,8 +359,7 @@ impl Segment {
             }
         }
 
-        process_setup(&mut command);
-        let mut ffmpeg = match command.spawn() {
+        let mut ffmpeg = match spawn_managed(command) {
             Ok(child) => child,
             Err(err) => {
                 if let Some(mut producer) = producer {
@@ -463,6 +481,44 @@ fn spawn_log_reader<R: std::io::Read + Send + 'static>(
 fn interrupt(child: &Child) {
     unsafe {
         libc::kill(child.id() as libc::pid_t, libc::SIGINT);
+    }
+}
+
+/// Spawns a child process from a single process-lifetime thread so Linux's
+/// `PR_SET_PDEATHSIG` only fires if Scroder itself exits, not when transient
+/// worker threads like `scroder-start` finish.
+#[allow(unused_mut)]
+pub(crate) fn spawn_managed(mut command: Command) -> std::io::Result<Child> {
+    #[cfg(target_os = "linux")]
+    {
+        type SpawnReq = (Command, mpsc::Sender<std::io::Result<Child>>);
+        static SPAWNER: OnceLock<Mutex<mpsc::Sender<SpawnReq>>> = OnceLock::new();
+        let sender = SPAWNER.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<SpawnReq>();
+            std::thread::Builder::new()
+                .name("scroder-spawner".into())
+                .spawn(move || {
+                    while let Ok((mut cmd, reply)) = rx.recv() {
+                        process_setup(&mut cmd);
+                        let _ = reply.send(cmd.spawn());
+                    }
+                })
+                .expect("failed to spawn process reaper helper");
+            Mutex::new(tx)
+        });
+        let (reply_tx, reply_rx) = mpsc::channel();
+        sender
+            .lock()
+            .send((command, reply_tx))
+            .map_err(|_| std::io::Error::other("process spawner stopped"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| std::io::Error::other("process spawner failed"))?
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        process_setup(&mut command);
+        command.spawn()
     }
 }
 
@@ -906,5 +962,24 @@ mod tests {
         assert!(graph.contains("[3:v]scale=-2:158,hflip[cam]"), "{graph}");
         assert!(graph.contains("x=main_w-overlay_w-14:y=14"), "{graph}");
         assert!(args.contains(&"[aout]".to_string()));
+    }
+
+    #[test]
+    fn spawn_managed_survives_caller_thread_exit() {
+        let mut child = std::thread::spawn(|| {
+            let mut cmd = Command::new("sleep");
+            cmd.arg("0.5");
+            spawn_managed(cmd).unwrap()
+        })
+        .join()
+        .unwrap();
+
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            matches!(child.try_wait(), Ok(None)),
+            "child died when transient caller thread exited"
+        );
+        let status = child.wait().unwrap();
+        assert!(status.success(), "{status:?}");
     }
 }

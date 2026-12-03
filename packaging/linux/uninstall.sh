@@ -4,5 +4,6 @@ set -eu
 if [ "${1:-}" = "--system" ]; then prefix=/usr/local; else prefix="${HOME}/.local"; fi
 rm -f "$prefix/bin/scroder" \
       "$prefix/share/applications/scroder.desktop" \
-      "$prefix/share/icons/hicolor/256x256/apps/scroder.png"
+      "$prefix/share/icons/hicolor/256x256/apps/scroder.png" \
+      "$prefix/share/metainfo/scroder.metainfo.xml"
 echo "Scroder removed from $prefix"

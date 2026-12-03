@@ -67,7 +67,7 @@ pub fn reveal_path(path: &Path) -> Result<()> {
     {
         // The FileManager1 D-Bus interface selects the file in Nautilus,
         // Dolphin, Nemo, Thunar, ... Fall back to opening the parent folder.
-        let uri = format!("file://{}", path.display());
+        let uri = file_uri(path);
         let shown = Command::new("dbus-send")
             .args([
                 "--session",
@@ -89,6 +89,25 @@ pub fn reveal_path(path: &Path) -> Result<()> {
         }
         open_path(path.parent().unwrap_or(path))
     }
+}
+
+#[cfg(target_os = "linux")]
+fn file_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut out = String::with_capacity(7 + raw.len());
+    out.push_str("file://");
+    for byte in raw.as_bytes() {
+        let keep = matches!(
+            byte,
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~'
+        );
+        if keep {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 /// Shows the native folder picker. Blocks until the user decides.

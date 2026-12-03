@@ -17,6 +17,7 @@ pub struct MediaInfo {
     pub height: u32,
     pub fps: f64,
     pub has_audio: bool,
+    pub is_image: bool,
 }
 
 fn parse_rate(text: &str) -> Option<f64> {
@@ -53,26 +54,37 @@ pub fn probe(path: &Path) -> Result<MediaInfo> {
         .iter()
         .find(|s| s["codec_type"] == "video")
         .ok_or_else(|| anyhow!("this file has no video stream"))?;
-    let has_audio = streams.iter().any(|s| s["codec_type"] == "audio");
-    let duration = json["format"]["duration"]
-        .as_str()
-        .and_then(|d| d.parse::<f64>().ok())
-        .unwrap_or(0.0);
-    if duration <= 0.05 {
-        bail!("this file has no playable duration");
-    }
-    let fps = video["avg_frame_rate"]
-        .as_str()
-        .and_then(parse_rate)
-        .or_else(|| video["r_frame_rate"].as_str().and_then(parse_rate))
-        .filter(|f| *f > 1.0 && *f < 500.0)
-        .unwrap_or(30.0);
+    let image = super::is_image(path);
+    let has_audio = !image && streams.iter().any(|s| s["codec_type"] == "audio");
+    let duration = if image {
+        5.0
+    } else {
+        let d = json["format"]["duration"]
+            .as_str()
+            .and_then(|d| d.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        if d <= 0.05 {
+            bail!("this file has no playable duration");
+        }
+        d
+    };
+    let fps = if image {
+        30.0
+    } else {
+        video["avg_frame_rate"]
+            .as_str()
+            .and_then(parse_rate)
+            .or_else(|| video["r_frame_rate"].as_str().and_then(parse_rate))
+            .filter(|f| *f > 1.0 && *f < 500.0)
+            .unwrap_or(30.0)
+    };
     Ok(MediaInfo {
         duration,
         width: video["width"].as_u64().unwrap_or(0) as u32,
         height: video["height"].as_u64().unwrap_or(0) as u32,
         fps,
         has_audio,
+        is_image: image,
     })
 }
 
@@ -106,8 +118,12 @@ fn read_frames(
 
 /// Evenly spaced thumbnails: (time in seconds, image).
 pub fn thumbnails(path: &Path, info: &MediaInfo, height: u32) -> Result<Vec<(f64, ColorImage)>> {
-    let ffmpeg = tools::ffmpeg().ok_or_else(|| anyhow!("ffmpeg was not found"))?;
     let (w, h) = fit(info.width, info.height, height * 4, height);
+    if info.is_image {
+        let img = frame_at(path, 0.0, w, h)?;
+        return Ok(vec![(0.0, img)]);
+    }
+    let ffmpeg = tools::ffmpeg().ok_or_else(|| anyhow!("ffmpeg was not found"))?;
     let count = (info.duration / 2.0).clamp(4.0, 60.0);
     let interval = (info.duration / count).max(0.5);
 
@@ -188,15 +204,13 @@ pub fn waveform(path: &Path) -> Result<Vec<f32>> {
 /// Decodes the frame at `time` scaled to `width`×`height`.
 pub fn frame_at(path: &Path, time: f64, width: u32, height: u32) -> Result<ColorImage> {
     let ffmpeg = tools::ffmpeg().ok_or_else(|| anyhow!("ffmpeg was not found"))?;
-    let out = tools::command(ffmpeg)
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-ss",
-            &format!("{:.3}", time.max(0.0)),
-            "-i",
-        ])
+    let mut cmd = tools::command(ffmpeg);
+    cmd.args(["-hide_banner", "-loglevel", "error"]);
+    if !super::is_image(path) {
+        cmd.args(["-ss", &format!("{:.3}", time.max(0.0))]);
+    }
+    let out = cmd
+        .arg("-i")
         .arg(path)
         .args([
             "-frames:v",

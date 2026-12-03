@@ -115,11 +115,13 @@ fn parse_args() -> Args {
             "--no-cursor" => args.no_cursor = true,
             "--hevc" => args.hevc = true,
             other
-                if editor::is_video(std::path::Path::new(other))
+                if editor::is_media(std::path::Path::new(other))
                     || editor::is_project(std::path::Path::new(other)) =>
             {
                 args.edit.push(PathBuf::from(other))
             }
+            // macOS LaunchServices passes a process serial number on Finder launch.
+            other if cfg!(target_os = "macos") && other.starts_with("-psn_") => {}
             other => eprintln!("warning: ignoring unknown argument {other:?} (see --help)"),
         }
     }

@@ -88,7 +88,7 @@ standard screen-sharing portal."""
 section = "video"
 priority = "optional"
 depends = "$auto, ffmpeg"
-recommends = "gstreamer1.0-tools, gstreamer1.0-pipewire, pulseaudio-utils | pipewire-pulse, xdg-desktop-portal"
+recommends = "gstreamer1.0-tools, gstreamer1.0-pipewire, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, pulseaudio-utils | pipewire-pulse, xdg-desktop-portal"
 assets = [
     ["target/release/scroder", "usr/bin/scroder", "755"],
     ["packaging/linux/scroder.desktop", "usr/share/applications/scroder.desktop", "644"],

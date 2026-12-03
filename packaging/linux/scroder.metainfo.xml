@@ -2,15 +2,16 @@
 <component type="desktop-application">
   <id>scroder</id>
   <name>Scroder</name>
-  <summary>Fast, high-quality screen recorder</summary>
+  <summary>Fast, high-quality screen recorder and video editor</summary>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MIT</project_license>
   <description>
     <p>
       Scroder records your whole screen, a single window or a region, with
-      system audio, microphone and an optional webcam overlay. It supports
-      pause and resume, countdowns, automatic stop, screenshots and light,
-      dark and system appearance.
+      system audio, microphone and an optional webcam overlay, and includes a
+      built-in timeline video editor. It supports pause and resume, countdowns,
+      automatic stop, screenshots, global shortcuts and Wayland screen-sharing
+      portals.
     </p>
   </description>
   <launchable type="desktop-id">scroder.desktop</launchable>

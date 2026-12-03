@@ -69,6 +69,23 @@ fn token_path(window: bool) -> Option<PathBuf> {
     })
 }
 
+fn read_token(window: bool) -> Option<String> {
+    token_path(window)
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+}
+
+pub fn has_saved_source(window: bool) -> bool {
+    read_token(window).is_some()
+}
+
+pub fn clear_saved_source(window: bool) {
+    if let Some(path) = token_path(window) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// Opens the system screen-sharing dialog (or silently restores the previous
 /// choice) and prepares a PipeWire video input.
 pub fn prepare(window: bool, cursor: bool) -> Result<PreparedVideo> {
@@ -76,11 +93,24 @@ pub fn prepare(window: bool, cursor: bool) -> Result<PreparedVideo> {
         bail!("{} {}", missing.title, missing.detail);
     }
 
-    let token = token_path(window)
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty());
+    let token = read_token(window);
+    match prepare_with_token(window, cursor, token.clone()) {
+        Ok(prepared) => Ok(prepared),
+        Err(err) if token.is_some() && !err.to_string().contains("cancelled") => {
+            // Saved restore tokens become invalid if revoked or after desktop updates;
+            // clear it and fall back to the interactive portal dialog once.
+            clear_saved_source(window);
+            prepare_with_token(window, cursor, None)
+        }
+        Err(err) => Err(err),
+    }
+}
 
+fn prepare_with_token(
+    window: bool,
+    cursor: bool,
+    token: Option<String>,
+) -> Result<PreparedVideo> {
     let (ready_tx, ready_rx) = mpsc::channel::<Result<Started, String>>();
     let (cmd_tx, cmd_rx) = mpsc::channel::<PortalCommand>();
 
@@ -241,10 +271,7 @@ pub fn spawn_producer(portal: &Portal, node_id: u32, fps: u32) -> Result<Child> 
             Ok(())
         });
     }
-    super::process_setup(&mut command);
-
-    let child = command
-        .spawn()
+    let child = super::spawn_managed(command)
         .context("failed to start the PipeWire capture (gst-launch-1.0)")?;
     drop(remote);
     Ok(child)

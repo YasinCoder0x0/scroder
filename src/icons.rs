@@ -3,6 +3,7 @@ use std::f32::consts::PI;
 use egui::{vec2, Color32, CornerRadius, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum Icon {
     Monitor,
     Window,
@@ -51,6 +52,12 @@ pub enum Icon {
     Duplicate,
     Edit,
     Save,
+    Snap,
+    Lock,
+    Unlock,
+    WinMinimize,
+    WinMaximize,
+    WinRestore,
 }
 
 pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -392,6 +399,39 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             pen.line(&[(3.0, 10.0), (21.0, 10.0)]);
             pen.rect_fill(6.0, 12.5, 6.0, 3.0, 0.8, pen.color);
             pen.line(&[(15.0, 6.0), (15.0, 18.0)]);
+        }
+        Icon::Snap => {
+            let mut pts = vec![(6.0, 5.0), (6.0, 12.5)];
+            pts.extend(arc((12.0, 12.5), 6.0, 180.0, 0.0, 14));
+            pts.push((18.0, 5.0));
+            pen.line(&pts);
+            pen.line(&[(4.5, 8.5), (7.5, 8.5)]);
+            pen.line(&[(16.5, 8.5), (19.5, 8.5)]);
+        }
+        Icon::Lock => {
+            pen.rect(5.5, 10.5, 13.0, 10.0, 2.0);
+            let mut arch = vec![(8.0, 10.5), (8.0, 7.5)];
+            arch.extend(arc((12.0, 7.5), 4.0, 180.0, 360.0, 12));
+            arch.push((16.0, 10.5));
+            pen.line(&arch);
+            pen.dot((12.0, 15.5), 1.3);
+        }
+        Icon::Unlock => {
+            pen.rect(5.5, 10.5, 13.0, 10.0, 2.0);
+            let mut arch = vec![(8.0, 10.5), (8.0, 7.5)];
+            arch.extend(arc((12.0, 7.5), 4.0, 180.0, 330.0, 10));
+            pen.line(&arch);
+            pen.dot((12.0, 15.5), 1.3);
+        }
+        Icon::WinMinimize => {
+            pen.line(&[(5.5, 12.0), (18.5, 12.0)]);
+        }
+        Icon::WinMaximize => {
+            pen.rect(5.5, 5.5, 13.0, 13.0, 1.2);
+        }
+        Icon::WinRestore => {
+            pen.rect(4.5, 8.0, 11.0, 11.0, 1.0);
+            pen.line(&[(8.0, 8.0), (8.0, 5.0), (19.0, 5.0), (19.0, 16.0), (16.0, 16.0)]);
         }
     }
 }

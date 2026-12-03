@@ -615,3 +615,9 @@ pub fn set_dpi_awareness() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 }
+
+pub fn has_saved_portal_source(_window: bool) -> bool {
+    false
+}
+
+pub fn clear_saved_portal_source(_window: bool) {}

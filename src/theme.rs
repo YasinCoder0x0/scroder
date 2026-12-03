@@ -1,5 +1,6 @@
-//! The Scroder look: one dark "studio" theme, Inter typography and the
-//! #484BFF brand colour.
+//! Scroder Pro Studio & NLE dark theme: neutral charcoal surfaces, crisp 1px
+//! panel dividers, Premiere-style blue selection/timecode accents, and Inter
+//! typography.
 
 use std::sync::Arc;
 
@@ -8,11 +9,13 @@ use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Shadow,
 pub struct Palette {
     pub bg: Color32,
     pub panel_top: Color32,
+    pub panel_header: Color32,
     pub surface: Color32,
     pub surface_elevated: Color32,
     pub surface_hover: Color32,
     pub surface_active: Color32,
     pub input_bg: Color32,
+    pub stage_bg: Color32,
     pub border: Color32,
     pub border_soft: Color32,
     pub border_hi: Color32,
@@ -23,6 +26,13 @@ pub struct Palette {
     pub accent: Color32,
     pub accent_hi: Color32,
     pub accent_soft: Color32,
+    pub accent_tint: Color32,
+    pub accent_border: Color32,
+    pub timecode: Color32,
+    pub clip_video: Color32,
+    pub clip_video_head: Color32,
+    pub clip_audio: Color32,
+    pub wave: Color32,
     pub danger: Color32,
     pub danger_hi: Color32,
     pub danger_soft: Color32,
@@ -39,51 +49,58 @@ pub struct Palette {
     pub toggle_off_hover: Color32,
     pub knob_off: Color32,
     pub focus: Color32,
-    pub card_shadow: Shadow,
 }
 
-/// Slate surfaces (not pure black) keep panels, controls and video apart;
-/// text is near-white for legibility.
+/// Neutral dark charcoal tones (Premiere Pro / DaVinci Resolve style) keep
+/// surrounding chrome unobtrusive so video footage and meters stay accurate.
 pub const DARK: Palette = Palette {
-    bg: Color32::from_rgb(28, 31, 37),
-    panel_top: Color32::from_rgb(35, 39, 46),
-    surface: Color32::from_rgb(40, 44, 52),
-    surface_elevated: Color32::from_rgb(52, 57, 67),
-    surface_hover: Color32::from_rgb(62, 68, 80),
-    surface_active: Color32::from_rgb(70, 77, 91),
-    input_bg: Color32::from_rgb(22, 24, 29),
-    border: Color32::from_rgb(58, 64, 75),
-    border_soft: Color32::from_rgb(47, 52, 61),
-    border_hi: Color32::from_rgb(82, 90, 105),
-    text: Color32::from_rgb(244, 246, 249),
-    text_soft: Color32::from_rgb(222, 226, 233),
-    muted: Color32::from_rgb(184, 190, 201),
-    muted_dim: Color32::from_rgb(150, 157, 170),
-    accent: Color32::from_rgb(72, 75, 255),
-    accent_hi: Color32::from_rgb(106, 109, 255),
-    accent_soft: Color32::from_rgb(43, 45, 102),
-    danger: Color32::from_rgb(232, 68, 74),
-    danger_hi: Color32::from_rgb(244, 92, 97),
-    danger_soft: Color32::from_rgb(60, 33, 37),
-    danger_border: Color32::from_rgb(112, 52, 57),
-    danger_text: Color32::from_rgb(255, 150, 155),
-    success: Color32::from_rgb(52, 199, 105),
-    success_hi: Color32::from_rgb(74, 214, 124),
-    success_soft: Color32::from_rgb(30, 60, 42),
-    success_text: Color32::from_rgb(110, 224, 150),
-    on_success: Color32::from_rgb(8, 20, 11),
-    caution: Color32::from_rgb(245, 190, 80),
-    caution_soft: Color32::from_rgb(62, 50, 28),
-    toggle_off: Color32::from_rgb(78, 85, 99),
-    toggle_off_hover: Color32::from_rgb(92, 100, 116),
-    knob_off: Color32::from_rgb(236, 239, 244),
-    focus: Color32::from_rgb(120, 123, 255),
-    card_shadow: Shadow::NONE,
+    bg: Color32::from_rgb(18, 18, 21),
+    panel_top: Color32::from_rgb(24, 24, 28),
+    panel_header: Color32::from_rgb(21, 21, 24),
+    surface: Color32::from_rgb(29, 29, 33),
+    surface_elevated: Color32::from_rgb(38, 38, 43),
+    surface_hover: Color32::from_rgb(48, 49, 56),
+    surface_active: Color32::from_rgb(56, 58, 66),
+    input_bg: Color32::from_rgb(15, 15, 18),
+    stage_bg: Color32::from_rgb(10, 10, 12),
+    border: Color32::from_rgb(46, 47, 54),
+    border_soft: Color32::from_rgb(36, 37, 42),
+    border_hi: Color32::from_rgb(72, 74, 84),
+    text: Color32::from_rgb(238, 240, 244),
+    text_soft: Color32::from_rgb(206, 210, 218),
+    muted: Color32::from_rgb(152, 157, 168),
+    muted_dim: Color32::from_rgb(112, 117, 128),
+    accent: Color32::from_rgb(45, 127, 249),
+    accent_hi: Color32::from_rgb(78, 152, 255),
+    accent_soft: Color32::from_rgb(27, 48, 82),
+    accent_tint: Color32::from_rgb(26, 36, 54),
+    accent_border: Color32::from_rgb(66, 134, 244),
+    timecode: Color32::from_rgb(77, 166, 255),
+    clip_video: Color32::from_rgb(40, 65, 102),
+    clip_video_head: Color32::from_rgb(54, 92, 145),
+    clip_audio: Color32::from_rgb(26, 68, 62),
+    wave: Color32::from_rgb(64, 196, 168),
+    danger: Color32::from_rgb(220, 56, 66),
+    danger_hi: Color32::from_rgb(238, 76, 86),
+    danger_soft: Color32::from_rgb(56, 26, 30),
+    danger_border: Color32::from_rgb(110, 44, 50),
+    danger_text: Color32::from_rgb(252, 148, 154),
+    success: Color32::from_rgb(44, 186, 108),
+    success_hi: Color32::from_rgb(64, 206, 126),
+    success_soft: Color32::from_rgb(24, 52, 38),
+    success_text: Color32::from_rgb(104, 222, 152),
+    on_success: Color32::from_rgb(8, 20, 12),
+    caution: Color32::from_rgb(236, 180, 68),
+    caution_soft: Color32::from_rgb(54, 44, 22),
+    toggle_off: Color32::from_rgb(64, 66, 76),
+    toggle_off_hover: Color32::from_rgb(80, 83, 95),
+    knob_off: Color32::from_rgb(228, 231, 238),
+    focus: Color32::from_rgb(96, 165, 250),
 };
 
-/// Corner radii: compact and consistent, like professional desktop tools.
-pub const RADIUS: u8 = 4;
-pub const RADIUS_PANEL: u8 = 6;
+/// Tight, crisp desktop radii (Premiere Pro / NLE precision).
+pub const RADIUS: u8 = 3;
+pub const RADIUS_PANEL: u8 = 4;
 
 pub fn pal() -> &'static Palette {
     &DARK
@@ -133,18 +150,20 @@ pub fn install(ctx: &egui::Context) {
     ctx.set_visuals_of(egui::Theme::Dark, visuals(&DARK));
     ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(egui::SystemTheme::Dark));
     ctx.all_styles_mut(|style| {
-        style.spacing.item_spacing = egui::Vec2::new(8.0, 8.0);
-        style.spacing.button_padding = egui::Vec2::new(10.0, 6.0);
-        style.spacing.interact_size = egui::Vec2::new(40.0, 30.0);
-        style.spacing.slider_width = 180.0;
-        style.spacing.combo_width = 160.0;
+        style.spacing.item_spacing = egui::Vec2::new(6.0, 6.0);
+        style.spacing.button_padding = egui::Vec2::new(9.0, 5.0);
+        style.spacing.interact_size = egui::Vec2::new(36.0, 26.0);
+        style.spacing.slider_width = 160.0;
+        style.spacing.combo_width = 150.0;
         style.spacing.scroll.floating = true;
+        style.spacing.scroll.bar_width = 6.0;
+        style.spacing.scroll.handle_min_length = 24.0;
         for (text_style, font) in style.text_styles.iter_mut() {
             font.size = match text_style {
                 egui::TextStyle::Small => 11.0,
-                egui::TextStyle::Body | egui::TextStyle::Button => 13.0,
-                egui::TextStyle::Monospace => 12.5,
-                egui::TextStyle::Heading => 18.0,
+                egui::TextStyle::Body | egui::TextStyle::Button => 12.5,
+                egui::TextStyle::Monospace => 12.0,
+                egui::TextStyle::Heading => 16.0,
                 _ => font.size,
             };
         }
@@ -162,17 +181,17 @@ fn visuals(p: &Palette) -> egui::Visuals {
         offset: [0, 8],
         blur: 24,
         spread: 0,
-        color: Color32::from_black_alpha(110),
+        color: Color32::from_black_alpha(120),
     };
     v.popup_shadow = Shadow {
         offset: [0, 4],
         blur: 12,
         spread: 0,
-        color: Color32::from_black_alpha(90),
+        color: Color32::from_black_alpha(100),
     };
     v.menu_corner_radius = r;
     v.override_text_color = Some(p.text);
-    v.selection.bg_fill = Color32::from_rgb(52, 54, 140);
+    v.selection.bg_fill = p.accent_soft;
     v.selection.stroke = Stroke::new(1.0, p.accent_hi);
     v.hyperlink_color = p.accent_hi;
     v.warn_fg_color = p.caution;

@@ -97,9 +97,8 @@ cargo test
 
 - **Windows:** `package.bat` builds the portable zip and, if
   [Inno Setup 6](https://jrsoftware.org/isinfo.php) is installed, the installer.
-- **macOS:** `sh packaging/macos/bundle.sh --universal` creates the `.app` and `.dmg`.
-- **Linux:** install `libxkbcommon-dev libwayland-dev libgl1-mesa-dev`, then use
-  `cargo deb` / `cargo generate-rpm`.
+- **macOS:** `sh packaging/macos/bundle.sh --universal` creates the `.app` and `.dmg`, or `sh packaging/macos/install.sh` builds and installs `Scroder.app` to Applications.
+- **Linux:** install `libxkbcommon-dev libwayland-dev libgl1-mesa-dev`, run `sh packaging/linux/install.sh` to build and install for your user (or `sudo sh packaging/linux/install.sh --system`), or build `.deb` / `.rpm` with `cargo deb` / `cargo generate-rpm`.
 
 Pushing a tag such as `v0.2.0` makes GitHub Actions build every package and
 publish a release (`.github/workflows/release.yml`).

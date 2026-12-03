@@ -1,12 +1,13 @@
 [Desktop Entry]
 Type=Application
 Name=Scroder
-GenericName=Screen Recorder
-Comment=Record your screen, a window or a region with audio and webcam
-Exec=scroder
+GenericName=Screen Recorder & Video Editor
+Comment=Record your screen, a window or a region with audio and webcam, and edit recordings
+Exec=scroder %F
 Icon=scroder
 Terminal=false
-Categories=AudioVideo;Video;Recorder;Utility;
-Keywords=screen;record;recorder;capture;screencast;video;screenshot;
+Categories=AudioVideo;Video;Recorder;AudioVideoEditing;
+Keywords=screen;record;recorder;capture;screencast;video;editor;screenshot;
+MimeType=application/x-scroder-project;video/mp4;video/x-matroska;video/webm;video/quicktime;
 StartupNotify=true
 StartupWMClass=scroder

@@ -97,15 +97,15 @@ impl VideoStream {
     ) -> Option<Self> {
         let ffmpeg = tools::ffmpeg()?;
         let (w, h) = size;
-        let mut child = tools::command(ffmpeg)
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-ss",
-                &format!("{start:.3}"),
-                "-i",
-            ])
+        let mut cmd = tools::command(ffmpeg);
+        cmd.args(["-hide_banner", "-loglevel", "error"]);
+        if super::is_image(path) {
+            cmd.args(["-loop", "1", "-framerate", &format!("{PREVIEW_FPS}")]);
+        } else {
+            cmd.args(["-ss", &format!("{start:.3}")]);
+        }
+        let mut child = cmd
+            .arg("-i")
             .arg(path)
             .args([
                 "-t",
