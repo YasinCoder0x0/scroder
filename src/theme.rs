@@ -53,6 +53,10 @@ pub struct Palette {
     pub focus: Color32,
 }
 
+/// Centralized primary sky-blue accent shared by UI buttons, active indicators,
+/// and the application logo icon.
+pub const BRAND_SKY_BLUE: Color32 = Color32::from_rgb(45, 140, 235);
+
 /// Authentic Adobe Premiere Pro Spectrum Dark tones keep surrounding chrome
 /// ultra-neutral so color, footage, and meters remain perceptually accurate.
 pub const DARK: Palette = Palette {
@@ -72,11 +76,11 @@ pub const DARK: Palette = Palette {
     text_soft: Color32::from_rgb(202, 202, 202),
     muted: Color32::from_rgb(150, 150, 150),
     muted_dim: Color32::from_rgb(112, 112, 112),
-    accent: Color32::from_rgb(45, 140, 235),
+    accent: BRAND_SKY_BLUE,
     accent_hi: Color32::from_rgb(76, 163, 250),
     accent_soft: Color32::from_rgb(28, 55, 86),
     accent_tint: Color32::from_rgb(28, 40, 56),
-    accent_border: Color32::from_rgb(45, 140, 235),
+    accent_border: BRAND_SKY_BLUE,
     timecode: Color32::from_rgb(45, 157, 247),
     clip_video: Color32::from_rgb(56, 86, 126),
     clip_video_head: Color32::from_rgb(114, 154, 204),

@@ -20,9 +20,11 @@ if [ -f "$here/scroder" ]; then
 else
     root=$(cd "$here/../.." && pwd)
     bin_src="$root/target/release/scroder"
-    if [ ! -x "$bin_src" ]; then
-        echo "Release binary not found; building Scroder in release mode..."
+    if command -v cargo >/dev/null 2>&1; then
         (cd "$root" && cargo build --release)
+    elif [ ! -x "$bin_src" ]; then
+        echo "Release binary not found and cargo is unavailable." >&2
+        exit 1
     fi
     desktop_src="$here/scroder.desktop"
     icon_src="$root/resources/icon_256.png"

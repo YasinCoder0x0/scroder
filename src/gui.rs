@@ -6005,7 +6005,7 @@ fn load_prefs() -> Prefs {
 }
 
 fn load_logo_texture(ctx: &egui::Context) -> egui::TextureHandle {
-    let image = egui::ColorImage::from_rgba_unmultiplied([256, 256], WINDOW_ICON);
+    let image = egui::ColorImage::from_rgba_unmultiplied([256, 256], logo_rgba());
     ctx.load_texture("scroder_logo", image, egui::TextureOptions::LINEAR)
 }
 
@@ -6020,9 +6020,42 @@ pub(crate) fn fmt_duration(duration: Duration) -> String {
 
 const WINDOW_ICON: &[u8] = include_bytes!("../resources/icon_256.rgba");
 
+/// Returns the 256×256 RGBA logo buffer tinted to the centralized button sky blue
+/// (`theme::BRAND_SKY_BLUE`) while preserving anti-aliased white foreground and dot.
+fn logo_rgba() -> &'static [u8] {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Vec<u8>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut rgba = WINDOW_ICON.to_vec();
+        let brand = theme::BRAND_SKY_BLUE;
+        let (tr, tg, tb) = (brand.r() as f32, brand.g() as f32, brand.b() as f32);
+        // Pixel (128, 30) sits in the pure top squircle background above the brackets.
+        let sample_off = (30 * 256 + 128) * 4;
+        let base_chroma = rgba[sample_off + 2]
+            .saturating_sub(rgba[sample_off])
+            .max(1) as f32;
+
+        for px in rgba.chunks_exact_mut(4) {
+            let (r, b, a) = (px[0], px[2], px[3]);
+            if a == 0 || r > b.saturating_add(4) {
+                continue;
+            }
+            // Blue squircle background blended smoothly into white foreground ring/brackets.
+            let chroma = b.saturating_sub(r) as f32;
+            if chroma > 0.0 {
+                let white_w = (1.0 - chroma / base_chroma).clamp(0.0, 1.0);
+                px[0] = (tr * (1.0 - white_w) + 255.0 * white_w).round() as u8;
+                px[1] = (tg * (1.0 - white_w) + 255.0 * white_w).round() as u8;
+                px[2] = (tb * (1.0 - white_w) + 255.0 * white_w).round() as u8;
+            }
+        }
+        rgba
+    })
+}
+
 fn window_icon() -> egui::IconData {
     egui::IconData {
-        rgba: WINDOW_ICON.to_vec(),
+        rgba: logo_rgba().to_vec(),
         width: 256,
         height: 256,
     }
@@ -6054,4 +6087,22 @@ pub fn run(open: Vec<PathBuf>) -> anyhow::Result<()> {
         }),
     )
     .map_err(|err| anyhow::anyhow!("{err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn logo_rgba_uses_centralized_brand_sky_blue() {
+        let rgba = logo_rgba();
+        assert_eq!(rgba.len(), 256 * 256 * 4);
+        let brand = theme::BRAND_SKY_BLUE;
+        // Sample squircle background pixel at (128, 30) — should match BRAND_SKY_BLUE exactly.
+        let off = (30 * 256 + 128) * 4;
+        assert_eq!(
+            &rgba[off..off + 4],
+            &[brand.r(), brand.g(), brand.b(), 255]
+        );
+    }
 }
