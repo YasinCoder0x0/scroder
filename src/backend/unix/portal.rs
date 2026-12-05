@@ -20,7 +20,7 @@ use ashpd::desktop::PersistMode;
 use ashpd::enumflags2::BitFlags;
 
 use super::{ffmpeg, linux, PreparedVideo, SessionHandle, VideoInput};
-use crate::media::MissingDependency;
+use crate::media::{MissingDependency, PreviewFrame, Region};
 
 enum PortalCommand {
     OpenRemote(Sender<Result<OwnedFd, String>>),
@@ -56,6 +56,7 @@ impl Drop for Portal {
 
 struct Started {
     node_id: u32,
+    width: u32,
     height: u32,
 }
 
@@ -88,19 +89,19 @@ pub fn clear_saved_source(window: bool) {
 
 /// Opens the system screen-sharing dialog (or silently restores the previous
 /// choice) and prepares a PipeWire video input.
-pub fn prepare(window: bool, cursor: bool) -> Result<PreparedVideo> {
+pub fn prepare(window: bool, cursor: bool, region: Option<Region>) -> Result<PreparedVideo> {
     if let Some(missing) = missing_dependencies().into_iter().next() {
         bail!("{} {}", missing.title, missing.detail);
     }
 
     let token = read_token(window);
-    match prepare_with_token(window, cursor, token.clone()) {
+    match prepare_with_token(window, cursor, token.clone(), region) {
         Ok(prepared) => Ok(prepared),
         Err(err) if token.is_some() && !err.to_string().contains("cancelled") => {
             // Saved restore tokens become invalid if revoked or after desktop updates;
             // clear it and fall back to the interactive portal dialog once.
             clear_saved_source(window);
-            prepare_with_token(window, cursor, None)
+            prepare_with_token(window, cursor, None, region)
         }
         Err(err) => Err(err),
     }
@@ -110,6 +111,7 @@ fn prepare_with_token(
     window: bool,
     cursor: bool,
     token: Option<String>,
+    region: Option<Region>,
 ) -> Result<PreparedVideo> {
     let (ready_tx, ready_rx) = mpsc::channel::<Result<Started, String>>();
     let (cmd_tx, cmd_rx) = mpsc::channel::<PortalCommand>();
@@ -176,9 +178,13 @@ fn prepare_with_token(
                     let _ = session.close().await;
                     return;
                 };
-                let height = stream.size().map(|(_, h)| h.max(0) as u32).unwrap_or(1080);
+                let (width, height) = stream
+                    .size()
+                    .map(|(w, h)| (w.max(2) as u32, h.max(2) as u32))
+                    .unwrap_or((1920, 1080));
                 let _ = ready_tx.send(Ok(Started {
                     node_id: stream.pipe_wire_node_id(),
+                    width,
                     height,
                 }));
 
@@ -210,12 +216,19 @@ fn prepare_with_token(
         .map_err(|_| anyhow!("Timed out waiting for the screen sharing dialog."))?
         .map_err(|err| anyhow!(err))?;
 
+    let crop = if !window {
+        region.and_then(|r| r.normalized(started.width, started.height))
+    } else {
+        None
+    };
+    let out_height = crop.map(|c| c.height).unwrap_or(started.height);
+
     Ok(PreparedVideo {
         input: VideoInput::PipeWire {
             node_id: started.node_id,
         },
-        crop: None,
-        out_height: started.height,
+        crop,
+        out_height,
         session: Some(SessionHandle::Portal(portal)),
         warnings: Vec::new(),
     })
@@ -244,8 +257,9 @@ pub fn spawn_producer(portal: &Portal, node_id: u32, fps: u32) -> Result<Child> 
             &format!("video/x-raw,framerate={fps}/1"),
             "!",
             "videoconvert",
+            "n-threads=0",
             "!",
-            "video/x-raw,format=I420",
+            "video/x-raw,format=Y444",
             "!",
             "y4menc",
             "!",
@@ -333,8 +347,19 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
-/// Takes a screenshot through the portal and moves it to `output`.
-pub fn screenshot(output: &Path) -> Result<()> {
+fn png_dimensions(path: &Path) -> Option<(u32, u32)> {
+    let header = std::fs::read(path).ok()?;
+    if header.len() >= 24 && &header[0..8] == b"\x89PNG\r\n\x1a\n" {
+        let w = u32::from_be_bytes(header[16..20].try_into().ok()?);
+        let h = u32::from_be_bytes(header[20..24].try_into().ok()?);
+        if w > 0 && h > 0 {
+            return Some((w, h));
+        }
+    }
+    None
+}
+
+fn capture_portal_png(output: &Path) -> Result<()> {
     let uri = pollster::block_on(async {
         let response = Screenshot::request()
             .interactive(false)
@@ -356,4 +381,58 @@ pub fn screenshot(output: &Path) -> Result<()> {
         let _ = std::fs::remove_file(&source);
     }
     Ok(())
+}
+
+/// Takes a screenshot through the portal (optionally cropped to `region`) and
+/// writes it to `output`.
+pub fn screenshot(output: &Path, region: Option<Region>) -> Result<()> {
+    let Some(region) = region else {
+        return capture_portal_png(output);
+    };
+
+    let tmp = output.with_extension("portal-full.png");
+    capture_portal_png(&tmp)?;
+    let cropped = (|| -> Result<()> {
+        let (w, h) = png_dimensions(&tmp)
+            .ok_or_else(|| anyhow!("could not determine screenshot size"))?;
+        let r = region
+            .normalized(w, h)
+            .ok_or_else(|| anyhow!("selected region is outside the screen"))?;
+        let ffmpeg = ffmpeg::locate().ok_or_else(|| anyhow!("FFmpeg was not found"))?;
+        let out = Command::new(ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+            .arg(&tmp)
+            .args([
+                "-vf",
+                &format!("crop={}:{}:{}:{}", r.width, r.height, r.x, r.y),
+                "-frames:v",
+                "1",
+                "-update",
+                "1",
+            ])
+            .arg(output)
+            .stdin(Stdio::null())
+            .output()
+            .context("failed to crop portal screenshot")?;
+        if !out.status.success() {
+            bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    cropped
+}
+
+/// Grabs a preview frame of the screen through the Wayland screenshot portal
+/// (used by the interactive region picker).
+pub fn grab() -> Result<PreviewFrame> {
+    let tmp = std::env::temp_dir().join(format!("scroder-portal-grab-{}.png", std::process::id()));
+    let res = (|| {
+        capture_portal_png(&tmp)?;
+        let (w, h) = png_dimensions(&tmp)
+            .ok_or_else(|| anyhow!("could not read portal screenshot dimensions"))?;
+        super::decode_image(&tmp, w, h)
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    res
 }

@@ -54,6 +54,110 @@ impl Region {
             height,
         })
     }
+
+    /// Computes a largest centered region within `(bounds_w, bounds_h)`
+    /// matching aspect ratio `(rw, rh)` with even dimensions.
+    pub fn centered_aspect(bounds_w: u32, bounds_h: u32, rw: u32, rh: u32) -> Option<Region> {
+        if bounds_w < 2 || bounds_h < 2 || rw == 0 || rh == 0 {
+            return None;
+        }
+        let (rw_f, rh_f) = (rw as f64, rh as f64);
+        let (bw_f, bh_f) = (bounds_w as f64, bounds_h as f64);
+        let (w, h) = if bw_f / bh_f >= rw_f / rh_f {
+            let h = bounds_h & !1;
+            let w = ((h as f64 * rw_f / rh_f).round() as u32).min(bounds_w) & !1;
+            (w, h)
+        } else {
+            let w = bounds_w & !1;
+            let h = ((w as f64 * rh_f / rw_f).round() as u32).min(bounds_h) & !1;
+            (w, h)
+        };
+        if w < 2 || h < 2 {
+            return None;
+        }
+        Some(Region {
+            x: (bounds_w - w) / 2,
+            y: (bounds_h - h) / 2,
+            width: w,
+            height: h,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AspectRatio {
+    Auto,
+    Ratio16x9,
+    Ratio9x16,
+    Ratio4x3,
+    Ratio1x1,
+    Ratio21x9,
+}
+
+impl AspectRatio {
+    pub const ALL: [Self; 6] = [
+        Self::Auto,
+        Self::Ratio16x9,
+        Self::Ratio9x16,
+        Self::Ratio4x3,
+        Self::Ratio1x1,
+        Self::Ratio21x9,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (Source)",
+            Self::Ratio16x9 => "16:9 Widescreen",
+            Self::Ratio9x16 => "9:16 Vertical",
+            Self::Ratio4x3 => "4:3 Classic",
+            Self::Ratio1x1 => "1:1 Square",
+            Self::Ratio21x9 => "21:9 Ultrawide",
+        }
+    }
+
+    pub fn short(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Ratio16x9 => "16:9",
+            Self::Ratio9x16 => "9:16",
+            Self::Ratio4x3 => "4:3",
+            Self::Ratio1x1 => "1:1",
+            Self::Ratio21x9 => "21:9",
+        }
+    }
+
+    pub fn ratio(self) -> Option<(u32, u32)> {
+        match self {
+            Self::Auto => None,
+            Self::Ratio16x9 => Some((16, 9)),
+            Self::Ratio9x16 => Some((9, 16)),
+            Self::Ratio4x3 => Some((4, 3)),
+            Self::Ratio1x1 => Some((1, 1)),
+            Self::Ratio21x9 => Some((21, 9)),
+        }
+    }
+
+    pub fn from_index(index: u8) -> Self {
+        match index {
+            1 => Self::Ratio16x9,
+            2 => Self::Ratio9x16,
+            3 => Self::Ratio4x3,
+            4 => Self::Ratio1x1,
+            5 => Self::Ratio21x9,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn index(self) -> u8 {
+        match self {
+            Self::Auto => 0,
+            Self::Ratio16x9 => 1,
+            Self::Ratio9x16 => 2,
+            Self::Ratio4x3 => 3,
+            Self::Ratio1x1 => 4,
+            Self::Ratio21x9 => 5,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -228,11 +332,15 @@ pub struct RecordingOptions {
     pub output: PathBuf,
     pub fps: u32,
     pub bitrate: u32,
+    pub crf: Option<u8>,
+    pub audio_bitrate: u32,
     pub codec: Codec,
     pub system_audio: bool,
     pub microphone: bool,
     pub capture_cursor: bool,
     pub region: Option<Region>,
+    pub aspect_ratio: AspectRatio,
+    pub aspect_crop: bool,
     pub webcam: Option<WebcamOptions>,
 }
 
@@ -243,12 +351,16 @@ impl RecordingOptions {
             target,
             output: crate::util::timestamped_path(&dir, "mp4"),
             fps: 60,
-            bitrate: 12_000_000,
+            bitrate: 60_000_000,
+            crf: Some(12),
+            audio_bitrate: 320_000,
             codec: Codec::H264,
             system_audio: true,
             microphone: false,
             capture_cursor: true,
             region: None,
+            aspect_ratio: AspectRatio::Auto,
+            aspect_crop: true,
             webcam: None,
         }
     }
@@ -379,6 +491,20 @@ mod tests {
     fn corner_index_round_trips() {
         for corner in Corner::ALL {
             assert_eq!(Corner::from_index(corner.index()), corner);
+        }
+    }
+
+    #[test]
+    fn centered_aspect_calculates_even_centered_crop() {
+        let r = Region::centered_aspect(1920, 1080, 9, 16).unwrap();
+        assert_eq!(r.height, 1080);
+        assert_eq!(r.width % 2, 0);
+        assert!((r.width as i32 - 608).abs() <= 2);
+        assert_eq!(r.x, (1920 - r.width) / 2);
+        assert_eq!(r.y, 0);
+
+        for ratio in AspectRatio::ALL {
+            assert_eq!(AspectRatio::from_index(ratio.index()), ratio);
         }
     }
 }

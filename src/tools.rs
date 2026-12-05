@@ -201,8 +201,19 @@ pub fn encoder_label(encoder: &str) -> &'static str {
 }
 
 /// Encoder arguments. `crf` (when given) selects constant quality for the
-/// x264/x265 encoders, which gives the best size/quality for exports.
+/// x264/x265 encoders, which gives the best size/quality for exports and
+/// studio-grade screen captures.
 pub fn encoder_args(encoder: &str, bitrate: u32, fps: u32, crf: Option<u8>) -> Vec<String> {
+    encoder_args_with_preset(encoder, bitrate, fps, crf, false)
+}
+
+pub fn encoder_args_with_preset(
+    encoder: &str,
+    bitrate: u32,
+    fps: u32,
+    crf: Option<u8>,
+    realtime: bool,
+) -> Vec<String> {
     let rate = bitrate.to_string();
     let max = (bitrate as u64 * 3 / 2).to_string();
     let buf = (bitrate as u64 * 2).to_string();
@@ -210,14 +221,41 @@ pub fn encoder_args(encoder: &str, bitrate: u32, fps: u32, crf: Option<u8>) -> V
     let crf = crf.map(|c| c.to_string());
     let mut args: Vec<&str> = vec!["-c:v", encoder];
     match (encoder, crf.as_deref()) {
-        ("libx264", Some(crf)) => args.extend(["-preset", "medium", "-crf", crf, "-g", &gop]),
-        ("libx265", Some(crf)) => args.extend([
+        ("libx264", Some(crf)) => args.extend([
             "-preset",
-            "fast",
+            if realtime { "faster" } else { "medium" },
+            "-profile:v",
+            "high",
             "-crf",
             crf,
+            "-g",
+            &gop,
+        ]),
+        ("libx265", Some(crf)) => args.extend([
+            "-preset",
+            if realtime { "veryfast" } else { "fast" },
+            "-crf",
+            crf,
+            "-g",
+            &gop,
             "-x265-params",
             "log-level=error",
+        ]),
+        ("h264_nvenc" | "hevc_nvenc", Some(cq)) => args.extend([
+            "-preset",
+            if realtime { "p5" } else { "p6" },
+            "-rc",
+            "vbr",
+            "-cq",
+            cq,
+            "-b:v",
+            "0",
+            "-maxrate",
+            &max,
+            "-bufsize",
+            &buf,
+            "-g",
+            &gop,
         ]),
         ("libx264", None) => args.extend([
             "-preset", "veryfast", "-b:v", &rate, "-maxrate", &max, "-bufsize", &buf, "-g", &gop,
@@ -246,7 +284,7 @@ pub fn encoder_args(encoder: &str, bitrate: u32, fps: u32, crf: Option<u8>) -> V
             "-allow_sw",
             "1",
         ]),
-        _ => args.extend(["-b:v", &rate, "-g", &gop]),
+        _ => args.extend(["-b:v", &rate, "-maxrate", &max, "-bufsize", &buf, "-g", &gop]),
     }
     args.into_iter().map(String::from).collect()
 }

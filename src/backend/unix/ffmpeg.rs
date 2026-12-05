@@ -15,8 +15,8 @@ pub fn locate() -> Option<PathBuf> {
     crate::tools::ffmpeg()
 }
 
-pub fn encoder_args(encoder: &str, bitrate: u32, fps: u32) -> Vec<String> {
-    crate::tools::encoder_args(encoder, bitrate, fps, None)
+pub fn encoder_args(encoder: &str, bitrate: u32, fps: u32, crf: Option<u8>) -> Vec<String> {
+    crate::tools::encoder_args_with_preset(encoder, bitrate, fps, crf, true)
 }
 
 /// Whether this ffmpeg's x11grab supports `-window_id` (ffmpeg >= 5.0).

@@ -58,6 +58,11 @@ pub enum Icon {
     WinMinimize,
     WinMaximize,
     WinRestore,
+    TrackSelect,
+    Eye,
+    Link,
+    Marker,
+    Stopwatch,
 }
 
 pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -432,6 +437,43 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::WinRestore => {
             pen.rect(4.5, 8.0, 11.0, 11.0, 1.0);
             pen.line(&[(8.0, 8.0), (8.0, 5.0), (19.0, 5.0), (19.0, 16.0), (16.0, 16.0)]);
+        }
+        Icon::TrackSelect => {
+            pen.line(&[(4.5, 5.5), (4.5, 18.5)]);
+            pen.line(&[(8.0, 12.0), (18.5, 12.0)]);
+            pen.polygon(&[(14.5, 7.5), (20.5, 12.0), (14.5, 16.5)], pen.color);
+        }
+        Icon::Eye => {
+            pen.line(&[
+                (2.5, 12.0),
+                (6.5, 7.0),
+                (12.0, 5.5),
+                (17.5, 7.0),
+                (21.5, 12.0),
+                (17.5, 17.0),
+                (12.0, 18.5),
+                (6.5, 17.0),
+                (2.5, 12.0),
+            ]);
+            pen.circle((12.0, 12.0), 3.0);
+            pen.dot((12.0, 12.0), 1.2);
+        }
+        Icon::Link => {
+            pen.rect(3.0, 8.5, 8.5, 7.0, 3.2);
+            pen.rect(12.5, 8.5, 8.5, 7.0, 3.2);
+            pen.line(&[(8.5, 12.0), (15.5, 12.0)]);
+        }
+        Icon::Marker => {
+            pen.polygon(
+                &[(6.0, 4.0), (18.0, 4.0), (18.0, 13.5), (12.0, 20.0), (6.0, 13.5)],
+                pen.color,
+            );
+        }
+        Icon::Stopwatch => {
+            pen.line(&[(9.5, 3.0), (14.5, 3.0)]);
+            pen.line(&[(12.0, 3.0), (12.0, 6.0)]);
+            pen.circle((12.0, 13.5), 7.0);
+            pen.line(&[(12.0, 9.5), (12.0, 13.5), (15.0, 15.0)]);
         }
     }
 }

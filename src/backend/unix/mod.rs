@@ -133,10 +133,14 @@ pub(crate) struct Plan {
     ffmpeg: PathBuf,
     video: VideoInput,
     crop: Option<Region>,
+    aspect_ratio: Option<(u32, u32)>,
+    aspect_crop: bool,
     /// Approximate output height, used to size the webcam overlay.
     out_height: u32,
     fps: u32,
     bitrate: u32,
+    crf: Option<u8>,
+    audio_bitrate: u32,
     codec: Codec,
     encoder: &'static str,
     capture_cursor: bool,
@@ -243,6 +247,17 @@ impl Plan {
                 crop.width, crop.height, crop.x, crop.y
             ));
         }
+        if let Some((rw, rh)) = self.aspect_ratio {
+            if self.aspect_crop {
+                base.push_str(&format!(
+                    "crop='if(gt(iw/ih,{rw}/{rh}),trunc(ih*{rw}/{rh}/2)*2,trunc(iw/2)*2)':'if(gt(iw/ih,{rw}/{rh}),trunc(ih/2)*2,trunc(iw*{rh}/{rw}/2)*2)':'(iw-ow)/2':'(ih-oh)/2',"
+                ));
+            } else {
+                base.push_str(&format!(
+                    "pad='if(gt(iw/ih,{rw}/{rh}),trunc(iw/2)*2,trunc(ih*{rw}/{rh}/2)*2)':'if(gt(iw/ih,{rw}/{rh}),trunc(iw*{rh}/{rw}/2)*2,trunc(ih/2)*2)':'(ow-iw)/2':'(oh-ih)/2':color=black,"
+                ));
+            }
+        }
         // Encoders need even dimensions.
         base.push_str("crop=trunc(iw/2)*2:trunc(ih/2)*2");
 
@@ -295,10 +310,17 @@ impl Plan {
             args.extend(strings(&["-map", "[aout]"]));
         }
 
-        args.extend(ffmpeg::encoder_args(self.encoder, self.bitrate, self.fps));
+        args.extend(strings(&["-sws_flags", "lanczos+accurate_rnd"]));
+        args.extend(ffmpeg::encoder_args(
+            self.encoder,
+            self.bitrate,
+            self.fps,
+            self.crf,
+        ));
         if !audio_labels.is_empty() {
+            let a_kbps = format!("{}k", (self.audio_bitrate / 1000).clamp(96, 320));
             args.extend(strings(&[
-                "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+                "-c:a", "aac", "-b:a", &a_kbps, "-ar", "48000", "-ac", "2",
             ]));
         }
         args.extend(strings(&[
@@ -459,6 +481,22 @@ impl Segment {
             bail!("{tail}");
         }
         Ok(self.path.clone())
+    }
+
+    /// Terminates ffmpeg and any helper process without saving the segment.
+    fn abort(mut self) {
+        if self.is_running() {
+            let _ = self.ffmpeg.kill();
+        }
+        let _ = self.ffmpeg.wait();
+        if let Some(mut producer) = self.producer.take() {
+            let _ = producer.kill();
+            let _ = producer.wait();
+        }
+        for reader in self.readers.drain(..) {
+            let _ = reader.join();
+        }
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -673,6 +711,26 @@ impl ActiveRecording {
         Ok(self.output.clone())
     }
 
+    /// Stops capture cleanly and discards temporary files without saving an MP4.
+    pub fn abort(mut self) {
+        if self.finalized {
+            return;
+        }
+        self.finalized = true;
+        let (current, finishing) = {
+            let mut state = self.state.lock();
+            (state.current.take(), std::mem::take(&mut state.finishing))
+        };
+        if let Some(segment) = current {
+            segment.abort();
+        }
+        for handle in finishing {
+            let _ = handle.join();
+        }
+        self.session = None;
+        let _ = std::fs::remove_dir_all(&self.work_dir);
+    }
+
     fn finalize(&mut self) -> Result<()> {
         if self.finalized {
             return Ok(());
@@ -770,9 +828,13 @@ pub fn start(options: RecordingOptions) -> Result<ActiveRecording> {
         ffmpeg,
         video: source.input,
         crop: source.crop,
+        aspect_ratio: options.aspect_ratio.ratio(),
+        aspect_crop: options.aspect_crop,
         out_height: source.out_height.max(2),
         fps: options.fps.clamp(1, 240),
         bitrate: options.bitrate.max(500_000),
+        crf: options.crf,
+        audio_bitrate: options.audio_bitrate,
         codec: options.codec,
         encoder,
         capture_cursor: options.capture_cursor,
@@ -867,7 +929,6 @@ pub fn grab(target: &CaptureTarget) -> Result<PreviewFrame> {
 }
 
 /// Converts an image file to RGBA pixels with ffmpeg, scaled to `width`×`height`.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn decode_image(path: &Path, width: u32, height: u32) -> Result<PreviewFrame> {
     let ffmpeg = ffmpeg::locate().ok_or_else(|| anyhow!("FFmpeg was not found"))?;
     let output = Command::new(ffmpeg)
@@ -916,9 +977,13 @@ mod tests {
                 height: 720,
             },
             crop: None,
+            aspect_ratio: None,
+            aspect_crop: true,
             out_height: 720,
             fps: 30,
             bitrate: 8_000_000,
+            crf: None,
+            audio_bitrate: 192_000,
             codec: Codec::H264,
             encoder: "libx264",
             capture_cursor: true,
@@ -981,5 +1046,56 @@ mod tests {
         );
         let status = child.wait().unwrap();
         assert!(status.success(), "{status:?}");
+    }
+
+    #[test]
+    fn pipewire_region_plan_applies_crop_before_even_trunc() {
+        let p = Plan {
+            ffmpeg: PathBuf::from("ffmpeg"),
+            video: VideoInput::PipeWire { node_id: 42 },
+            crop: Some(Region {
+                x: 100,
+                y: 50,
+                width: 800,
+                height: 600,
+            }),
+            aspect_ratio: None,
+            aspect_crop: true,
+            out_height: 600,
+            fps: 60,
+            bitrate: 10_000_000,
+            crf: Some(12),
+            audio_bitrate: 320_000,
+            codec: Codec::H264,
+            encoder: "libx264",
+            capture_cursor: true,
+            audio: Vec::new(),
+            webcam: None,
+        };
+        let args = args(&p);
+        let graph = &args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
+        assert!(
+            graph.starts_with("[0:v]crop=800:600:100:50,crop=trunc(iw/2)*2:trunc(ih/2)*2"),
+            "{graph}"
+        );
+        assert!(args.windows(2).any(|w| w == ["-crf", "12"]));
+    }
+
+    #[test]
+    fn aspect_ratio_plan_applies_center_crop_and_pad() {
+        let mut p = plan(1, false);
+        p.aspect_ratio = Some((9, 16));
+        p.aspect_crop = true;
+        p.crf = Some(12);
+        p.audio_bitrate = 320_000;
+        let args_crop = args(&p);
+        let graph = &args_crop[args_crop.iter().position(|a| a == "-filter_complex").unwrap() + 1];
+        assert!(graph.contains("crop='if(gt(iw/ih,9/16)"), "{graph}");
+        assert!(args_crop.windows(2).any(|w| w == ["-b:a", "320k"]));
+
+        p.aspect_crop = false;
+        let args_fit = args(&p);
+        let graph_fit = &args_fit[args_fit.iter().position(|a| a == "-filter_complex").unwrap() + 1];
+        assert!(graph_fit.contains("pad='if(gt(iw/ih,9/16)"), "{graph_fit}");
     }
 }

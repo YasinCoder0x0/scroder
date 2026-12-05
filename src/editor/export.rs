@@ -14,13 +14,15 @@ use crate::tools;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExportQuality {
+    Master,
     High,
     Balanced,
     Small,
 }
 
 impl ExportQuality {
-    pub const ALL: [ExportQuality; 3] = [
+    pub const ALL: [ExportQuality; 4] = [
+        ExportQuality::Master,
         ExportQuality::High,
         ExportQuality::Balanced,
         ExportQuality::Small,
@@ -28,6 +30,7 @@ impl ExportQuality {
 
     pub fn label(self) -> &'static str {
         match self {
+            ExportQuality::Master => "Master (Max)",
             ExportQuality::High => "High",
             ExportQuality::Balanced => "Balanced",
             ExportQuality::Small => "Small file",
@@ -36,17 +39,26 @@ impl ExportQuality {
 
     fn crf(self) -> u8 {
         match self {
-            ExportQuality::High => 18,
-            ExportQuality::Balanced => 22,
-            ExportQuality::Small => 27,
+            ExportQuality::Master => 14,
+            ExportQuality::High => 17,
+            ExportQuality::Balanced => 21,
+            ExportQuality::Small => 26,
         }
     }
 
     fn bpp(self) -> f64 {
         match self {
-            ExportQuality::High => 0.20,
-            ExportQuality::Balanced => 0.12,
-            ExportQuality::Small => 0.07,
+            ExportQuality::Master => 0.45,
+            ExportQuality::High => 0.28,
+            ExportQuality::Balanced => 0.15,
+            ExportQuality::Small => 0.08,
+        }
+    }
+
+    fn audio_kbps(self) -> &'static str {
+        match self {
+            ExportQuality::Master | ExportQuality::High => "320k",
+            ExportQuality::Balanced | ExportQuality::Small => "192k",
         }
     }
 }
@@ -68,13 +80,28 @@ impl ScaleMode {
     }
 }
 
-/// One timeline clip, resolved for rendering.
+/// One timeline clip, resolved for multi-track rendering.
 pub struct ExportClip {
     pub source: usize,
     pub start: f64,
     pub end: f64,
+    pub timeline_start: f64,
+    pub v_track: usize,
+    pub a_track: usize,
     pub volume: f32,
     pub has_audio: bool,
+    pub video_visible: bool,
+    pub audio_audible: bool,
+}
+
+impl ExportClip {
+    pub fn len(&self) -> f64 {
+        (self.end - self.start).max(0.0)
+    }
+
+    pub fn timeline_end(&self) -> f64 {
+        self.timeline_start + self.len()
+    }
 }
 
 pub struct ExportJob {
@@ -90,60 +117,107 @@ pub struct ExportJob {
 
 impl ExportJob {
     pub fn duration(&self) -> f64 {
-        self.clips.iter().map(|c| c.end - c.start).sum()
+        self.clips
+            .iter()
+            .map(ExportClip::timeline_end)
+            .fold(0.0, f64::max)
     }
 
     fn filter_graph(&self) -> (String, bool) {
-        let with_audio = self.clips.iter().any(|c| c.has_audio);
+        let total_dur = self.duration().max(0.05);
         let (w, h, fps) = (self.width, self.height, self.fps);
         let mut parts = Vec::new();
-        let mut concat_inputs = String::new();
 
-        for (k, clip) in self.clips.iter().enumerate() {
-            let scale_filter = match self.scale_mode {
-                ScaleMode::Fit => format!(
-                    "scale={w}:{h}:force_original_aspect_ratio=decrease,\
-                     pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black"
-                ),
-                ScaleMode::Fill => format!(
-                    "scale={w}:{h}:force_original_aspect_ratio=increase,\
-                     crop={w}:{h}"
-                ),
-            };
+        let scale_filter = match self.scale_mode {
+            ScaleMode::Fit => format!(
+                "scale={w}:{h}:force_original_aspect_ratio=decrease,\
+                 pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black"
+            ),
+            ScaleMode::Fill => format!(
+                "scale={w}:{h}:force_original_aspect_ratio=increase,\
+                 crop={w}:{h}"
+            ),
+        };
+
+        let mut visible: Vec<&ExportClip> =
+            self.clips.iter().filter(|c| c.video_visible && c.len() > 0.0).collect();
+        visible.sort_by(|a, b| {
+            a.v_track
+                .cmp(&b.v_track)
+                .then_with(|| a.timeline_start.total_cmp(&b.timeline_start))
+        });
+
+        if visible.is_empty() {
             parts.push(format!(
-                "[{s}:v]trim=start={a:.3}:end={b:.3},setpts=PTS-STARTPTS,\
-                 {scale_filter},setsar=1,fps={fps},format=yuv420p[v{k}]",
-                s = clip.source,
-                a = clip.start,
-                b = clip.end,
+                "color=c=black:s={w}x{h}:r={fps}:d={total_dur:.3},format=yuv420p[vout]"
             ));
-            concat_inputs.push_str(&format!("[v{k}]"));
-            if with_audio {
-                if clip.has_audio {
-                    parts.push(format!(
-                        "[{s}:a]atrim=start={a:.3}:end={b:.3},asetpts=PTS-STARTPTS,\
-                         volume={vol:.3},aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a{k}]",
-                        s = clip.source,
-                        a = clip.start,
-                        b = clip.end,
-                        vol = clip.volume,
-                    ));
+        } else {
+            parts.push(format!(
+                "color=c=black:s={w}x{h}:r={fps}:d={total_dur:.3},format=yuv420p[base0]"
+            ));
+            for (k, clip) in visible.iter().enumerate() {
+                let ts = clip.timeline_start.max(0.0);
+                let te = clip.timeline_end().max(ts + 0.01);
+                parts.push(format!(
+                    "[{s}:v]trim=start={a:.3}:end={b:.3},setpts=PTS-STARTPTS,\
+                     fps={fps},{scale_filter},setsar=1,format=yuv420p,\
+                     setpts=PTS+{ts:.3}/TB[v{k}]",
+                    s = clip.source,
+                    a = clip.start,
+                    b = clip.end,
+                ));
+                let next = if k + 1 == visible.len() {
+                    "vout".to_string()
                 } else {
-                    parts.push(format!(
-                        "anullsrc=r=48000:cl=stereo,atrim=duration={d:.3},\
-                         aformat=sample_fmts=fltp:channel_layouts=stereo[a{k}]",
-                        d = clip.end - clip.start,
-                    ));
-                }
-                concat_inputs.push_str(&format!("[a{k}]"));
+                    format!("base{}", k + 1)
+                };
+                parts.push(format!(
+                    "[base{k}][v{k}]overlay=0:0:eof_action=pass:shortest=0:\
+                     enable='between(t,{ts:.3},{te:.3})'[{next}]"
+                ));
             }
         }
-        parts.push(format!(
-            "{concat_inputs}concat=n={}:v=1:a={}[vout]{}",
-            self.clips.len(),
-            u8::from(with_audio),
-            if with_audio { "[aout]" } else { "" }
-        ));
+
+        let mut audio_clips: Vec<&ExportClip> = self
+            .clips
+            .iter()
+            .filter(|c| c.has_audio && c.audio_audible && c.volume > 0.0 && c.len() > 0.0)
+            .collect();
+        audio_clips.sort_by(|a, b| {
+            a.a_track
+                .cmp(&b.a_track)
+                .then_with(|| a.timeline_start.total_cmp(&b.timeline_start))
+        });
+        let with_audio = !audio_clips.is_empty();
+        if with_audio {
+            parts.push(format!(
+                "anullsrc=r=48000:cl=stereo,atrim=duration={total_dur:.3},\
+                 aformat=sample_fmts=fltp:channel_layouts=stereo[abase]"
+            ));
+            let mut mix_inputs = String::from("[abase]");
+            for (k, clip) in audio_clips.iter().enumerate() {
+                let delay_ms = (clip.timeline_start * 1000.0).round().max(0.0) as u64;
+                let delay = if delay_ms > 0 {
+                    format!(",adelay={delay_ms}|{delay_ms}")
+                } else {
+                    String::new()
+                };
+                parts.push(format!(
+                    "[{s}:a]atrim=start={a:.3}:end={b:.3},asetpts=PTS-STARTPTS,\
+                     volume={vol:.3},aresample=48000,\
+                     aformat=sample_fmts=fltp:channel_layouts=stereo{delay}[a{k}]",
+                    s = clip.source,
+                    a = clip.start,
+                    b = clip.end,
+                    vol = clip.volume,
+                ));
+                mix_inputs.push_str(&format!("[a{k}]"));
+            }
+            parts.push(format!(
+                "{mix_inputs}amix=inputs={}:duration=first:normalize=0[aout]",
+                audio_clips.len() + 1
+            ));
+        }
         (parts.join(";"), with_audio)
     }
 
@@ -176,7 +250,7 @@ impl ExportJob {
         }
         let bitrate =
             (self.width as f64 * self.height as f64 * self.fps as f64 * self.quality.bpp())
-                .clamp(1_500_000.0, 80_000_000.0) as u32;
+                .clamp(1_500_000.0, 240_000_000.0) as u32;
         args.extend(tools::encoder_args(
             encoder,
             bitrate,
@@ -186,7 +260,7 @@ impl ExportJob {
         args.extend(["-pix_fmt".into(), "yuv420p".into()]);
         if with_audio {
             args.extend(
-                ["-c:a", "aac", "-b:a", "192k"]
+                ["-c:a", "aac", "-b:a", self.quality.audio_kbps()]
                     .iter()
                     .map(|s| s.to_string()),
             );
@@ -321,7 +395,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn graph_concats_clips_and_fills_missing_audio() {
+    fn graph_composites_multitrack_video_and_mixes_audio() {
         let job = ExportJob {
             sources: vec!["a.mp4".into(), "b.mp4".into()],
             clips: vec![
@@ -329,15 +403,25 @@ mod tests {
                     source: 0,
                     start: 1.0,
                     end: 3.5,
+                    timeline_start: 0.0,
+                    v_track: 0,
+                    a_track: 0,
                     volume: 1.0,
                     has_audio: true,
+                    video_visible: true,
+                    audio_audible: true,
                 },
                 ExportClip {
                     source: 1,
                     start: 0.0,
                     end: 2.0,
+                    timeline_start: 2.5,
+                    v_track: 1,
+                    a_track: 1,
                     volume: 0.5,
-                    has_audio: false,
+                    has_audio: true,
+                    video_visible: true,
+                    audio_audible: true,
                 },
             ],
             width: 1280,
@@ -350,11 +434,12 @@ mod tests {
         let (graph, audio) = job.filter_graph();
         assert!(audio);
         assert!(graph.contains("[0:v]trim=start=1.000:end=3.500"));
-        assert!(graph.contains("anullsrc=r=48000:cl=stereo,atrim=duration=2.000"));
-        assert!(graph.ends_with("[v0][a0][v1][a1]concat=n=2:v=1:a=1[vout][aout]"));
+        assert!(graph.contains("enable='between(t,2.500,4.500)'[vout]"));
+        assert!(graph.contains("adelay=2500|2500[a1]"));
+        assert!(graph.ends_with("[abase][a0][a1]amix=inputs=3:duration=first:normalize=0[aout]"));
         assert!((job.duration() - 4.5).abs() < 1e-9);
         let args = job.args("libx264");
-        assert!(args.windows(2).any(|w| w[0] == "-crf" && w[1] == "22"));
+        assert!(args.windows(2).any(|w| w[0] == "-crf" && w[1] == "21"));
     }
 
     #[test]
@@ -366,15 +451,25 @@ mod tests {
                     source: 0,
                     start: 0.0,
                     end: 4.0,
+                    timeline_start: 0.0,
+                    v_track: 0,
+                    a_track: 0,
                     volume: 0.0,
                     has_audio: false,
+                    video_visible: true,
+                    audio_audible: true,
                 },
                 ExportClip {
                     source: 1,
                     start: 0.0,
                     end: 2.0,
+                    timeline_start: 4.0,
+                    v_track: 0,
+                    a_track: 0,
                     volume: 1.0,
                     has_audio: true,
+                    video_visible: true,
+                    audio_audible: true,
                 },
             ],
             width: 1080,
@@ -392,7 +487,7 @@ mod tests {
         assert!(args.windows(4).any(|w| w == ["-loop", "1", "-framerate", "30"]));
     }
 
-    /// Renders a real project. Needs FFmpeg (or `SCRODER_FFMPEG`) and
+    /// Renders a real multi-track project. Needs FFmpeg (or `SCRODER_FFMPEG`) and
     /// `SCRODER_TEST_VIDEOS` = two video paths separated by `;`.
     #[test]
     #[ignore = "needs ffmpeg and sample videos"]
@@ -410,22 +505,37 @@ mod tests {
                     source: 0,
                     start: 1.0,
                     end: 3.0,
+                    timeline_start: 0.0,
+                    v_track: 0,
+                    a_track: 0,
                     volume: 1.0,
                     has_audio: infos[0].has_audio,
+                    video_visible: true,
+                    audio_audible: true,
                 },
                 ExportClip {
                     source: 1,
                     start: 0.0,
                     end: 1.5,
-                    volume: 1.0,
+                    timeline_start: 1.0,
+                    v_track: 1,
+                    a_track: 1,
+                    volume: 0.8,
                     has_audio: infos[1].has_audio,
+                    video_visible: true,
+                    audio_audible: true,
                 },
                 ExportClip {
                     source: 0,
                     start: 8.0,
                     end: 9.0,
+                    timeline_start: 3.5,
+                    v_track: 0,
+                    a_track: 0,
                     volume: 0.0,
                     has_audio: infos[0].has_audio,
+                    video_visible: true,
+                    audio_audible: false,
                 },
             ],
             sources,

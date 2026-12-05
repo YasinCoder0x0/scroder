@@ -253,6 +253,12 @@ impl ActiveRecording {
         Ok(self.output_path.clone())
     }
 
+    /// Stops capture cleanly and discards the partial output file.
+    pub fn abort(mut self) {
+        let _ = self.finalize();
+        let _ = std::fs::remove_file(&self.output_path);
+    }
+
     fn finalize(&mut self) -> Result<()> {
         self.stop.store(true, Ordering::SeqCst);
 
@@ -307,7 +313,11 @@ pub fn start(options: RecordingOptions) -> Result<ActiveRecording> {
                 .normalized(target_width, target_height)
                 .ok_or_else(|| anyhow::anyhow!("the selected capture region is invalid"))?,
         ),
-        None => None,
+        None => options
+            .aspect_ratio
+            .ratio()
+            .filter(|_| options.aspect_crop)
+            .and_then(|(rw, rh)| Region::centered_aspect(target_width, target_height, rw, rh)),
     };
 
     let width = region.map(|r| r.width).unwrap_or(target_width);

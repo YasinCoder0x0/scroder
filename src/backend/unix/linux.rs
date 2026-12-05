@@ -38,7 +38,7 @@ pub fn base_capabilities() -> Capabilities {
         platform: if wayland { "Linux · Wayland" } else { "Linux · X11" },
         encoder_label: String::new(),
         window_capture: true,
-        region_capture: !wayland,
+        region_capture: true,
         portal_source: wayland,
         system_audio: true,
         system_audio_note: None,
@@ -437,7 +437,9 @@ fn display_area(display: &DisplaySource, region: Option<Region>) -> (i32, i32, u
 
 pub fn prepare_video(options: &RecordingOptions) -> Result<PreparedVideo> {
     match &options.target {
-        CaptureTarget::Portal { window } => portal::prepare(*window, options.capture_cursor),
+        CaptureTarget::Portal { window } => {
+            portal::prepare(*window, options.capture_cursor, options.region)
+        }
         CaptureTarget::Display(display) => {
             let (x, y, width, height) = display_area(display, options.region);
             Ok(PreparedVideo {
@@ -694,7 +696,7 @@ fn grab_command(area: (i32, i32, u32, u32)) -> Result<Command> {
 
 pub fn screenshot(target: &CaptureTarget, region: Option<Region>, output: &Path) -> Result<()> {
     if let CaptureTarget::Portal { .. } = target {
-        return portal::screenshot(output);
+        return portal::screenshot(output, region);
     }
     let area = x11_area_for(target, region)?;
     let out = grab_command(area)?
@@ -712,6 +714,9 @@ pub fn screenshot(target: &CaptureTarget, region: Option<Region>, output: &Path)
 }
 
 pub fn grab(target: &CaptureTarget) -> Result<PreviewFrame> {
+    if matches!(target, CaptureTarget::Portal { .. }) {
+        return portal::grab();
+    }
     let area = x11_area_for(target, None)?;
     let (_, _, width, height) = area;
     let out = grab_command(area)?

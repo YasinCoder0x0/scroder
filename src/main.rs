@@ -345,6 +345,7 @@ fn run_headless(args: &Args) -> Result<()> {
     }
     if let Some(bitrate) = args.bitrate {
         options.bitrate = bitrate.max(100_000);
+        options.crf = None;
     }
     options.system_audio = !args.no_audio;
     options.microphone = args.mic;

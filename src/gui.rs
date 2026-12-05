@@ -17,8 +17,8 @@ use crate::history::{self, HistoryEntry};
 use crate::hotkey::{HotkeyAction, HotkeyListener};
 use crate::icons::{self, Icon};
 use crate::media::{
-    truncate, Capabilities, CaptureTarget, Codec, Corner, DisplaySource, PreviewFrame,
-    RecordingOptions, Region, WebcamOptions, WindowSource,
+    truncate, AspectRatio, Capabilities, CaptureTarget, Codec, Corner, DisplaySource,
+    PreviewFrame, RecordingOptions, Region, WebcamOptions, WindowSource,
 };
 use crate::shell;
 use crate::theme::{self, pal};
@@ -43,14 +43,16 @@ enum Quality {
     Balanced,
     High,
     Ultra,
+    Maximum,
 }
 
 impl Quality {
-    const ALL: [Quality; 4] = [
+    const ALL: [Quality; 5] = [
         Quality::Low,
         Quality::Balanced,
         Quality::High,
         Quality::Ultra,
+        Quality::Maximum,
     ];
 
     fn label(self) -> &'static str {
@@ -58,7 +60,8 @@ impl Quality {
             Quality::Low => "Low · smallest",
             Quality::Balanced => "Balanced",
             Quality::High => "High",
-            Quality::Ultra => "Ultra · largest",
+            Quality::Ultra => "Ultra",
+            Quality::Maximum => "Maximum · highest",
         }
     }
 
@@ -68,15 +71,36 @@ impl Quality {
             Quality::Balanced => "Balanced",
             Quality::High => "High",
             Quality::Ultra => "Ultra",
+            Quality::Maximum => "Maximum",
         }
     }
 
     fn bpp(self) -> f32 {
         match self {
-            Quality::Low => 0.06,
-            Quality::Balanced => 0.12,
-            Quality::High => 0.20,
-            Quality::Ultra => 0.34,
+            Quality::Low => 0.08,
+            Quality::Balanced => 0.16,
+            Quality::High => 0.28,
+            Quality::Ultra => 0.44,
+            Quality::Maximum => 0.68,
+        }
+    }
+
+    fn crf(self) -> Option<u8> {
+        Some(match self {
+            Quality::Low => 26,
+            Quality::Balanced => 21,
+            Quality::High => 17,
+            Quality::Ultra => 15,
+            Quality::Maximum => 12,
+        })
+    }
+
+    fn audio_bitrate(self) -> u32 {
+        match self {
+            Quality::Low => 128_000,
+            Quality::Balanced => 192_000,
+            Quality::High => 256_000,
+            Quality::Ultra | Quality::Maximum => 320_000,
         }
     }
 }
@@ -128,14 +152,17 @@ enum LiveOutcome {
     ScreenshotSaved(PathBuf),
     ScreenshotError(String),
     Notice(String),
+    OpenEditor,
 }
 
 struct LiveCapture {
     ready: Option<ReadyCard>,
+    active_ready: Option<ReadyCard>,
     recording: Option<ActiveRecording>,
     countdown: Option<(u8, Instant, RecordingOptions)>,
     starting_rx: Option<Receiver<Result<ActiveRecording, String>>>,
     stopping_rx: Option<Receiver<Result<PathBuf, String>>>,
+    restarting_rx: Option<Receiver<()>>,
     screenshot_rx: Option<Receiver<Result<PathBuf, String>>>,
     shot_spec: Option<ShotSpec>,
     pending_duration: Option<f64>,
@@ -159,10 +186,12 @@ impl Default for LiveCapture {
     fn default() -> Self {
         Self {
             ready: None,
+            active_ready: None,
             recording: None,
             countdown: None,
             starting_rx: None,
             stopping_rx: None,
+            restarting_rx: None,
             screenshot_rx: None,
             shot_spec: None,
             pending_duration: None,
@@ -189,6 +218,7 @@ impl LiveCapture {
         self.recording.is_some()
             || self.starting_rx.is_some()
             || self.stopping_rx.is_some()
+            || self.restarting_rx.is_some()
             || self.screenshot_rx.is_some()
     }
 
@@ -197,6 +227,7 @@ impl LiveCapture {
             || self.countdown.is_some()
             || self.starting_rx.is_some()
             || self.stopping_rx.is_some()
+            || self.restarting_rx.is_some()
     }
 
     fn bar_should_show(&self) -> bool {
@@ -213,6 +244,7 @@ fn live_begin_from_ready(live: &Arc<Mutex<LiveCapture>>) {
         let Some(ready) = l.ready.take() else {
             return;
         };
+        l.active_ready = Some(ready.clone());
         let mut options = ready.options;
         options.output = util::timestamped_path(&ready.output_dir, "mp4");
         l.bar_saved = None;
@@ -231,6 +263,30 @@ fn live_begin_from_ready(live: &Arc<Mutex<LiveCapture>>) {
     if let Some(options) = start_opts {
         live_start_options(live, options);
     }
+}
+
+fn live_restart(live: &Arc<Mutex<LiveCapture>>) {
+    let recording = {
+        let mut l = live.lock();
+        if l.starting_rx.is_some() || l.stopping_rx.is_some() || l.restarting_rx.is_some() {
+            return;
+        }
+        let Some(recording) = l.recording.take() else {
+            return;
+        };
+        l.pending_duration = None;
+        l.bar_saved = None;
+        recording
+    };
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("scroder-restart".to_string())
+        .spawn(move || {
+            recording.abort();
+            let _ = tx.send(());
+        })
+        .ok();
+    live.lock().restarting_rx = Some(rx);
 }
 
 fn live_start_options(live: &Arc<Mutex<LiveCapture>>, options: RecordingOptions) {
@@ -345,7 +401,7 @@ fn live_tick(live: &Arc<Mutex<LiveCapture>>, ctx: &egui::Context) {
                     l.fps_frames = 0;
                     l.display_fps = 0.0;
                     l.bar_saved = None;
-                    if l.minimize_on_record {
+                    if l.minimize_on_record && !l.portal_mode {
                         l.minimize_pending = Some(Instant::now());
                     }
                 }
@@ -406,16 +462,30 @@ fn live_tick(live: &Arc<Mutex<LiveCapture>>, ctx: &egui::Context) {
             }
         }
 
+        if let Some(rx) = l.restarting_rx.take() {
+            match rx.try_recv() {
+                Ok(()) | Err(TryRecvError::Disconnected) => {
+                    l.fps_mark = Instant::now();
+                    l.fps_frames = 0;
+                    l.display_fps = 0.0;
+                    if let Some(ready) = l.active_ready.clone() {
+                        let mut options = ready.options;
+                        options.output = util::timestamped_path(&ready.output_dir, "mp4");
+                        start_opts = Some(options);
+                    }
+                }
+                Err(TryRecvError::Empty) => l.restarting_rx = Some(rx),
+            }
+        }
+
         if let Some(rx) = l.stopping_rx.take() {
             match rx.try_recv() {
                 Ok(Ok(path)) => {
                     let duration = l.pending_duration.take().unwrap_or(0.0);
                     let quit = l.quit_after_stop;
-                    let should_restore = l.minimize_on_record && !quit;
-                    restore_root = should_restore;
-                    if l.portal_mode && l.root_minimized && !quit {
-                        l.bar_saved = Some((path.clone(), duration));
-                    }
+                    let should_restore = l.minimize_on_record && !quit && !l.portal_mode;
+                    restore_root = !quit;
+                    l.bar_saved = None;
                     saved_for_history = Some((path.clone(), "video".to_string(), duration));
                     l.outcomes.push(LiveOutcome::VideoSaved {
                         path,
@@ -498,6 +568,7 @@ fn live_tick(live: &Arc<Mutex<LiveCapture>>, ctx: &egui::Context) {
 struct RegionPicker {
     viewport_id: egui::ViewportId,
     monitor: DisplaySource,
+    fullscreen: bool,
     start: Option<egui::Pos2>,
     current: Option<egui::Pos2>,
     result: Option<Region>,
@@ -509,9 +580,12 @@ struct RegionPicker {
 #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq)]
 #[serde(default)]
 struct Prefs {
+    prefs_version: u8,
     fps: u32,
     quality: u8,
     codec: u8,
+    aspect_ratio: u8,
+    aspect_crop: bool,
     system_audio: bool,
     microphone: bool,
     capture_cursor: bool,
@@ -538,9 +612,12 @@ struct Prefs {
 impl Default for Prefs {
     fn default() -> Self {
         Self {
+            prefs_version: 2,
             fps: 60,
-            quality: 1,
+            quality: 4,
             codec: 0,
+            aspect_ratio: 0,
+            aspect_crop: true,
             system_audio: true,
             microphone: false,
             capture_cursor: true,
@@ -579,6 +656,8 @@ pub struct App {
     fps: u32,
     quality: Quality,
     codec: Codec,
+    aspect_ratio: AspectRatio,
+    aspect_crop: bool,
     system_audio: bool,
     microphone: bool,
     capture_cursor: bool,
@@ -628,6 +707,8 @@ pub struct App {
     hotkeys: Option<HotkeyListener>,
     hotkey_error: Option<String>,
     recorder_preview_h: f32,
+    portal_screen: Option<(u32, u32)>,
+    portal_scale: f32,
 }
 
 impl App {
@@ -656,15 +737,18 @@ impl App {
             },
             quality: match prefs.quality {
                 0 => Quality::Low,
+                1 => Quality::Balanced,
                 2 => Quality::High,
                 3 => Quality::Ultra,
-                _ => Quality::Balanced,
+                _ => Quality::Maximum,
             },
             codec: if prefs.codec == 1 && caps.hevc {
                 Codec::Hevc
             } else {
                 Codec::H264
             },
+            aspect_ratio: AspectRatio::from_index(prefs.aspect_ratio),
+            aspect_crop: prefs.aspect_crop,
             system_audio: prefs.system_audio,
             microphone: prefs.microphone,
             capture_cursor: prefs.capture_cursor,
@@ -706,6 +790,8 @@ impl App {
             hotkeys: None,
             hotkey_error: None,
             recorder_preview_h: 280.0,
+            portal_screen: None,
+            portal_scale: 1.0,
             caps,
         };
 
@@ -814,16 +900,40 @@ impl App {
         }
     }
 
-    fn output_dimensions(&self) -> Option<(u32, u32)> {
-        if self.caps.portal_source {
-            return None;
-        }
-        let target = self.current_target()?;
+    fn target_bounds(&self, target: &CaptureTarget) -> Option<(u32, u32)> {
         let (w, h) = (target.width(), target.height());
+        if w > 0 && h > 0 {
+            Some((w, h))
+        } else {
+            self.portal_screen
+        }
+    }
+
+    fn output_dimensions(&self) -> Option<(u32, u32)> {
+        let target = self.current_target()?;
+        let (w, h) = self.target_bounds(&target)?;
         if self.region_active() {
             if let Some(region) = self.current_region().normalized(w, h) {
                 return Some((region.width, region.height));
             }
+        }
+        if let Some((rw, rh)) = self.aspect_ratio.ratio() {
+            if self.aspect_crop {
+                if let Some(r) = Region::centered_aspect(w, h, rw, rh) {
+                    return Some((r.width, r.height));
+                }
+            } else if w > 0 && h > 0 {
+                let (w_f, h_f, r_f) = (w as f64, h as f64, rw as f64 / rh as f64);
+                let (ow, oh) = if w_f / h_f >= r_f {
+                    (w & !1, ((w_f / r_f).round() as u32).max(2) & !1)
+                } else {
+                    (((h_f * r_f).round() as u32).max(2) & !1, h & !1)
+                };
+                return Some((ow, oh));
+            }
+        }
+        if self.caps.portal_source {
+            return None;
         }
         (w > 0 && h > 0).then_some((w & !1, h & !1))
     }
@@ -831,7 +941,27 @@ impl App {
     fn estimated_bitrate(&self) -> u32 {
         let (w, h) = self.output_dimensions().unwrap_or((1920, 1080));
         let raw = w.max(2) as f32 * h.max(2) as f32 * self.fps as f32 * self.quality.bpp();
-        (raw as u64).clamp(4_000_000, 120_000_000) as u32
+        (raw as u64).clamp(4_000_000, 250_000_000) as u32
+    }
+
+    fn apply_ratio_to_region(&mut self) {
+        let Some((rw, rh)) = self.aspect_ratio.ratio() else {
+            return;
+        };
+        let (bw, bh) = if self.caps.portal_source {
+            self.portal_screen.unwrap_or((1920, 1080))
+        } else {
+            self.monitors
+                .get(self.selected_monitor)
+                .map(|m| (m.width, m.height))
+                .unwrap_or((1920, 1080))
+        };
+        if let Some(reg) = Region::centered_aspect(bw, bh, rw, rh) {
+            self.region_x = reg.x;
+            self.region_y = reg.y;
+            self.region_width = reg.width;
+            self.region_height = reg.height;
+        }
     }
 
     fn build_options(&self) -> Result<RecordingOptions, String> {
@@ -840,9 +970,10 @@ impl App {
             .ok_or_else(|| "Select a display or window to record.".to_string())?;
 
         let region = if self.region_active() {
+            let (bw, bh) = self.target_bounds(&target).unwrap_or((1920, 1080));
             Some(
                 self.current_region()
-                    .normalized(target.width(), target.height())
+                    .normalized(bw, bh)
                     .ok_or_else(|| {
                         "The selected region is invalid. Select a region on screen or turn off \
                          \"Region\"."
@@ -873,11 +1004,15 @@ impl App {
             output: util::timestamped_path(&dir, "mp4"),
             fps: self.fps,
             bitrate: self.estimated_bitrate(),
+            crf: self.quality.crf(),
+            audio_bitrate: self.quality.audio_bitrate(),
             codec: self.codec,
             system_audio: self.system_audio && self.caps.system_audio,
             microphone: self.microphone,
             capture_cursor: self.capture_cursor,
             region,
+            aspect_ratio: self.aspect_ratio,
+            aspect_crop: self.aspect_crop,
             webcam,
         })
     }
@@ -899,13 +1034,15 @@ impl App {
         l.bar_saved = None;
         l.root_minimized = false;
         l.quit_after_stop = false;
-        l.ready = Some(ReadyCard {
+        let ready = ReadyCard {
             source: self.source_summary(),
             fps: self.fps,
             countdown_secs: self.countdown_secs,
             output_dir: folder_or(&self.output_dir, util::recordings_dir),
             options,
-        });
+        };
+        l.active_ready = Some(ready.clone());
+        l.ready = Some(ready);
     }
 
     fn open_recorder_card(&mut self, ctx: &egui::Context) {
@@ -958,8 +1095,8 @@ impl App {
     fn sync_shot_spec(&self) {
         if let Some(target) = self.current_target() {
             let region = if self.region_active() {
-                self.current_region()
-                    .normalized(target.width(), target.height())
+                let (bw, bh) = self.target_bounds(&target).unwrap_or((1920, 1080));
+                self.current_region().normalized(bw, bh)
             } else {
                 None
             };
@@ -1075,23 +1212,44 @@ impl App {
         self.page = Page::Edit;
     }
 
-    fn start_region_picker(&mut self) {
-        let Some(monitor) = self.monitors.get(self.selected_monitor).cloned() else {
-            self.error = Some("Select a display first.".to_string());
-            return;
+    fn start_region_picker(&mut self, ctx: &egui::Context) {
+        let (monitor, target, fullscreen) = if self.caps.portal_source {
+            let (pw, ph) = self.portal_screen.unwrap_or((1920, 1080));
+            let scale = self.portal_scale.max(0.1);
+            let synth = DisplaySource {
+                id: 0,
+                index: 0,
+                name: "Wayland Display".into(),
+                x: 0,
+                y: 0,
+                width: pw,
+                height: ph,
+                scale,
+                refresh_hz: 0,
+                primary: true,
+            };
+            (synth, CaptureTarget::Portal { window: false }, true)
+        } else {
+            let Some(monitor) = self.monitors.get(self.selected_monitor).cloned() else {
+                self.error = Some("Select a display first.".to_string());
+                return;
+            };
+            (monitor.clone(), CaptureTarget::Display(monitor), false)
         };
         self.error = None;
 
         let (tx, rx) = mpsc::channel();
-        let target = CaptureTarget::Display(monitor.clone());
+        let wake = ctx.clone();
         std::thread::spawn(move || {
             let result = backend::grab(&target).map_err(|err| err.to_string());
             let _ = tx.send(result);
+            wake.request_repaint();
         });
 
         self.region_picker = Some(RegionPicker {
             viewport_id: egui::ViewportId::from_hash_of("scroder-region-picker"),
             monitor,
+            fullscreen,
             start: None,
             current: None,
             result: None,
@@ -1110,6 +1268,11 @@ impl App {
             let received = picker.preview_rx.as_ref().map(|rx| rx.try_recv());
             match received {
                 Some(Ok(Ok(frame))) => {
+                    if self.caps.portal_source {
+                        self.portal_screen = Some((frame.width, frame.height));
+                        picker.monitor.width = frame.width;
+                        picker.monitor.height = frame.height;
+                    }
                     let image = egui::ColorImage::from_rgba_unmultiplied(
                         [frame.width as usize, frame.height as usize],
                         &frame.rgba,
@@ -1130,15 +1293,20 @@ impl App {
 
         let (px, py) = picker.monitor.logical_position();
         let (sw, sh) = picker.monitor.logical_size();
-        let builder = egui::ViewportBuilder::default()
+        let mut builder = egui::ViewportBuilder::default()
             .with_title("Select recording region")
             .with_decorations(false)
             .with_resizable(false)
             .with_always_on_top()
             .with_transparent(true)
-            .with_icon(window_icon())
-            .with_position(egui::pos2(px, py))
-            .with_inner_size([sw, sh]);
+            .with_icon(window_icon());
+        builder = if picker.fullscreen {
+            builder.with_fullscreen(true)
+        } else {
+            builder
+                .with_position(egui::pos2(px, py))
+                .with_inner_size([sw, sh])
+        };
 
         let mut finished = false;
 
@@ -1180,7 +1348,29 @@ impl App {
 
             if primary_released && picker.start.is_some() {
                 if let (Some(a), Some(b)) = (picker.start, picker.current) {
-                    let rect = Rect::from_two_pos(a, b).intersect(screen);
+                    let raw = Rect::from_two_pos(a, b);
+                    let rect = if let Some((rw, rh)) = self.aspect_ratio.ratio() {
+                        let target_ratio = rw as f32 / rh as f32;
+                        let dx = b.x - a.x;
+                        let dy = b.y - a.y;
+                        let w = raw.width();
+                        let h = raw.height();
+                        let (cw, ch) = if w / h.max(1.0) >= target_ratio {
+                            (w, (w / target_ratio).max(2.0))
+                        } else {
+                            ((h * target_ratio).max(2.0), h)
+                        };
+                        Rect::from_two_pos(
+                            a,
+                            pos2(
+                                a.x + if dx >= 0.0 { cw } else { -cw },
+                                a.y + if dy >= 0.0 { ch } else { -ch },
+                            ),
+                        )
+                        .intersect(screen)
+                    } else {
+                        raw.intersect(screen)
+                    };
                     if rect.width() > 8.0 && rect.height() > 8.0 {
                         let region = to_pixels(rect);
                         picker.result = Some(
@@ -1198,7 +1388,27 @@ impl App {
             }
 
             let selection = match (picker.start, picker.current) {
-                (Some(a), Some(b)) => Some(Rect::from_two_pos(a, b).intersect(screen)),
+                (Some(a), Some(b)) => {
+                    let raw = Rect::from_two_pos(a, b);
+                    let constrained = if let Some((rw, rh)) = self.aspect_ratio.ratio() {
+                        let target_ratio = rw as f32 / rh as f32;
+                        let dx = b.x - a.x;
+                        let dy = b.y - a.y;
+                        let w = raw.width();
+                        let h = raw.height();
+                        let (cw, ch) = if w / h.max(1.0) >= target_ratio {
+                            (w, (w / target_ratio).max(2.0))
+                        } else {
+                            ((h * target_ratio).max(2.0), h)
+                        };
+                        let end_x = a.x + if dx >= 0.0 { cw } else { -cw };
+                        let end_y = a.y + if dy >= 0.0 { ch } else { -ch };
+                        Rect::from_two_pos(a, pos2(end_x, end_y))
+                    } else {
+                        raw
+                    };
+                    Some(constrained.intersect(screen))
+                }
                 _ => None,
             };
 
@@ -1230,7 +1440,11 @@ impl App {
                     StrokeKind::Inside,
                 );
                 let pixels = to_pixels(sel);
-                let label = format!("{} × {}", pixels.width, pixels.height);
+                let label = if self.aspect_ratio != AspectRatio::Auto {
+                    format!("{} × {} ({})", pixels.width, pixels.height, self.aspect_ratio.short())
+                } else {
+                    format!("{} × {}", pixels.width, pixels.height)
+                };
                 let galley = painter.layout_no_wrap(label, FontId::monospace(13.0), Color32::WHITE);
                 let tag = Rect::from_min_size(
                     pos2(
@@ -1360,13 +1574,15 @@ impl App {
                 l.audio_mic = self.microphone;
                 l.portal_mode = self.caps.portal_source;
                 l.minimize_on_record = self.minimize_on_record;
-                l.ready = Some(ReadyCard {
+                let ready = ReadyCard {
                     source,
                     fps: self.fps,
                     countdown_secs: self.countdown_secs,
                     output_dir: folder_or(&self.output_dir, util::recordings_dir),
                     options,
-                });
+                };
+                l.active_ready = Some(ready.clone());
+                l.ready = Some(ready);
             }
         }
 
@@ -1402,6 +1618,10 @@ impl App {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                         }
                         self.edit_capture(&path, ctx);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                            egui::UserAttentionType::Informational,
+                        ));
                     }
                 }
                 LiveOutcome::VideoError {
@@ -1434,6 +1654,10 @@ impl App {
                 LiveOutcome::Notice(msg) => {
                     self.error = Some(msg);
                 }
+                LiveOutcome::OpenEditor => {
+                    self.page = Page::Edit;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
             }
         }
 
@@ -1450,14 +1674,18 @@ impl App {
 
     fn prefs(&self) -> Prefs {
         Prefs {
+            prefs_version: 2,
             fps: self.fps,
             quality: match self.quality {
                 Quality::Low => 0,
                 Quality::Balanced => 1,
                 Quality::High => 2,
                 Quality::Ultra => 3,
+                Quality::Maximum => 4,
             },
             codec: if self.codec == Codec::Hevc { 1 } else { 0 },
+            aspect_ratio: self.aspect_ratio.index(),
+            aspect_crop: self.aspect_crop,
             system_audio: self.system_audio,
             microphone: self.microphone,
             capture_cursor: self.capture_cursor,
@@ -1818,10 +2046,27 @@ impl App {
     fn studio_stage_panel(&mut self, ui: &mut egui::Ui, monitor_h: f32) {
         let p = pal();
         let dims = self.output_dimensions();
-        let bitrate = util::human_bitrate(self.estimated_bitrate() as u64);
+        let quality_tag = match self.quality.crf() {
+            Some(crf) => format!("{} (CRF {crf})", self.quality.short()),
+            None => format!("~{}", util::human_bitrate(self.estimated_bitrate() as u64)),
+        };
+        let ratio_tag = if self.aspect_ratio == AspectRatio::Auto {
+            String::new()
+        } else {
+            format!(" · {}", self.aspect_ratio.short())
+        };
         let meta = match dims {
-            Some((w, h)) => format!("{w}×{h} · {} fps · {} · ~{bitrate}", self.fps, self.codec.label()),
-            None => format!("{} fps · {} · ~{bitrate}", self.fps, self.codec.label()),
+            Some((w, h)) => format!(
+                "{w}×{h}{ratio_tag} · {} fps · {} · {quality_tag}",
+                self.fps,
+                self.codec.label()
+            ),
+            None => format!(
+                "{} fps{} · {} · {quality_tag}",
+                self.fps,
+                ratio_tag,
+                self.codec.label()
+            ),
         };
 
         studio_panel(ui, |ui| {
@@ -1895,14 +2140,77 @@ impl App {
                                         );
                                     }
                                 }
+                            } else if let Some((rw, rh)) = self.aspect_ratio.ratio() {
+                                if self.aspect_crop {
+                                    if let Some(r) = Region::centered_aspect(
+                                        image.x as u32,
+                                        image.y as u32,
+                                        rw,
+                                        rh,
+                                    ) {
+                                        let sx = shown.width() / image.x.max(1.0);
+                                        let sy = shown.height() / image.y.max(1.0);
+                                        let frame = Rect::from_min_size(
+                                            shown.min + vec2(r.x as f32 * sx, r.y as f32 * sy),
+                                            vec2(r.width as f32 * sx, r.height as f32 * sy),
+                                        );
+                                        painter.rect_filled(
+                                            shown,
+                                            0.0,
+                                            Color32::from_black_alpha(125),
+                                        );
+                                        painter.image(
+                                            texture.id(),
+                                            frame,
+                                            Rect::from_min_max(
+                                                pos2(
+                                                    (frame.min.x - shown.min.x) / shown.width(),
+                                                    (frame.min.y - shown.min.y) / shown.height(),
+                                                ),
+                                                pos2(
+                                                    (frame.max.x - shown.min.x) / shown.width(),
+                                                    (frame.max.y - shown.min.y) / shown.height(),
+                                                ),
+                                            ),
+                                            Color32::WHITE,
+                                        );
+                                        painter.rect_stroke(
+                                            frame,
+                                            CornerRadius::ZERO,
+                                            Stroke::new(1.5, p.accent_hi),
+                                            StrokeKind::Outside,
+                                        );
+                                    }
+                                } else {
+                                    let target_ar = rw as f32 / rh as f32;
+                                    let frame_size = if area.width() / area.height().max(1.0) >= target_ar {
+                                        vec2(area.height() * target_ar, area.height())
+                                    } else {
+                                        vec2(area.width(), area.width() / target_ar)
+                                    };
+                                    let frame = Rect::from_center_size(area.center(), frame_size);
+                                    painter.rect_stroke(
+                                        frame,
+                                        CornerRadius::ZERO,
+                                        Stroke::new(1.2, p.accent_hi),
+                                        StrokeKind::Outside,
+                                    );
+                                }
                             }
                         }
                         (_, true) => {
                             let is_win = self.mode == TargetMode::Window;
                             let saved = backend::has_saved_portal_source(is_win);
+                            let portal_dims = self.portal_screen;
                             let (rw, rh) = dims
+                                .or(portal_dims)
                                 .map(|(w, h)| (w.max(1) as f32, h.max(1) as f32))
-                                .unwrap_or((16.0, 9.0));
+                                .unwrap_or_else(|| {
+                                    self.aspect_ratio
+                                        .ratio()
+                                        .map(|(rw, rh)| (rw as f32, rh as f32))
+                                        .unwrap_or((16.0, 9.0))
+                                });
                             let scale = (area.width() / rw).min(area.height() / rh);
                             let frame_rect =
                                 Rect::from_center_size(area.center(), vec2(rw * scale, rh * scale));
@@ -1913,6 +2221,29 @@ impl App {
                                 Stroke::new(1.0, p.border),
                                 StrokeKind::Inside,
                             );
+                            if !is_win && self.region_active() {
+                                if let Some((bw, bh)) = portal_dims {
+                                    if let Some(r) = self.current_region().normalized(bw, bh) {
+                                        let sx = frame_rect.width() / bw.max(1) as f32;
+                                        let sy = frame_rect.height() / bh.max(1) as f32;
+                                        let reg = Rect::from_min_size(
+                                            frame_rect.min + vec2(r.x as f32 * sx, r.y as f32 * sy),
+                                            vec2(r.width as f32 * sx, r.height as f32 * sy),
+                                        );
+                                        painter.rect_filled(
+                                            reg,
+                                            CornerRadius::ZERO,
+                                            p.accent_soft.gamma_multiply(0.5),
+                                        );
+                                        painter.rect_stroke(
+                                            reg,
+                                            CornerRadius::ZERO,
+                                            Stroke::new(1.5, p.accent_hi),
+                                            StrokeKind::Outside,
+                                        );
+                                    }
+                                }
+                            }
                             icons::paint(
                                 &painter,
                                 Rect::from_center_size(
@@ -1960,7 +2291,11 @@ impl App {
                     }
 
                     if let Some((w, h)) = dims {
-                        let text = format!("{w} × {h}");
+                        let text = if self.aspect_ratio != AspectRatio::Auto {
+                            format!("{w} × {h} · {}", self.aspect_ratio.short())
+                        } else {
+                            format!("{w} × {h}")
+                        };
                         let galley = painter.layout_no_wrap(
                             text,
                             FontId::monospace(11.0),
@@ -2008,6 +2343,7 @@ impl App {
                 }
             }
 
+            let mut open_picker = false;
             if self.caps.portal_source {
                 let is_window = self.mode == TargetMode::Window;
                 let has_saved = backend::has_saved_portal_source(is_window);
@@ -2022,9 +2358,28 @@ impl App {
                     .size(12.0)
                     .color(p.muted),
                 );
-                if has_saved {
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        if button_sized(
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    if !is_window && self.caps.region_capture {
+                        let kind = if self.region_enabled {
+                            ButtonKind::Primary
+                        } else {
+                            ButtonKind::Secondary
+                        };
+                        if button_sized(ui, Some(Icon::Crop), "Region", kind, 86.0, CONTROL_H)
+                            .on_hover_text("Capture a selected screen region")
+                            .clicked()
+                        {
+                            self.region_enabled = !self.region_enabled;
+                            if self.region_enabled {
+                                let (bw, bh) = self.portal_screen.unwrap_or((1920, 1080));
+                                if self.current_region().normalized(bw, bh).is_none() {
+                                    open_picker = true;
+                                }
+                            }
+                        }
+                    }
+                    if has_saved
+                        && button_sized(
                             ui,
                             Some(Icon::Refresh),
                             &format!("Change {what}"),
@@ -2033,68 +2388,109 @@ impl App {
                             CONTROL_H,
                         )
                         .clicked()
-                        {
-                            backend::clear_saved_portal_source(is_window);
-                        }
-                    });
-                }
-                return;
-            }
-
-            match self.mode {
-                TargetMode::Monitor => {
-                    let labels: Vec<String> = self.monitors.iter().map(|m| m.label()).collect();
-                    let current = labels
-                        .get(self.selected_monitor)
-                        .cloned()
-                        .unwrap_or_else(|| "No displays detected".to_string());
-                    let region_reserved = if self.caps.region_capture { 96.0 } else { 0.0 };
-                    let picker_w = (ui.available_width() - 34.0 - region_reserved).max(120.0);
-                    ui.allocate_ui_with_layout(
-                        vec2(picker_w, CONTROL_H),
-                        egui::Layout::left_to_right(Align::Center),
-                        |ui| {
-                            select_index(ui, "monitor", &current, &labels, &mut self.selected_monitor);
-                        },
-                    );
-                    if icon_button_sized(ui, Icon::Refresh, "Refresh displays", CONTROL_H)
-                        .clicked()
                     {
-                        self.refresh_sources();
+                        backend::clear_saved_portal_source(is_window);
                     }
-                    if self.caps.region_capture {
-                        let kind = if self.region_enabled {
-                            ButtonKind::Primary
-                        } else {
-                            ButtonKind::Secondary
-                        };
-                        if button_sized(ui, Some(Icon::Crop), "Region", kind, 86.0, CONTROL_H)
+                });
+                if open_picker {
+                    self.start_region_picker(ui.ctx());
+                }
+            } else {
+                match self.mode {
+                    TargetMode::Monitor => {
+                        let labels: Vec<String> = self.monitors.iter().map(|m| m.label()).collect();
+                        let current = labels
+                            .get(self.selected_monitor)
+                            .cloned()
+                            .unwrap_or_else(|| "No displays detected".to_string());
+                        let region_reserved = if self.caps.region_capture { 96.0 } else { 0.0 };
+                        let picker_w = (ui.available_width() - 34.0 - region_reserved).max(120.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(picker_w, CONTROL_H),
+                            egui::Layout::left_to_right(Align::Center),
+                            |ui| {
+                                select_index(ui, "monitor", &current, &labels, &mut self.selected_monitor);
+                            },
+                        );
+                        if icon_button_sized(ui, Icon::Refresh, "Refresh displays", CONTROL_H)
                             .clicked()
                         {
-                            self.region_enabled = !self.region_enabled;
+                            self.refresh_sources();
+                        }
+                        if self.caps.region_capture {
+                            let kind = if self.region_enabled {
+                                ButtonKind::Primary
+                            } else {
+                                ButtonKind::Secondary
+                            };
+                            if button_sized(ui, Some(Icon::Crop), "Region", kind, 86.0, CONTROL_H)
+                                .clicked()
+                            {
+                                self.region_enabled = !self.region_enabled;
+                                if self.region_enabled {
+                                    let (bw, bh) = self
+                                        .monitors
+                                        .get(self.selected_monitor)
+                                        .map(|m| (m.width, m.height))
+                                        .unwrap_or((1920, 1080));
+                                    if self.current_region().normalized(bw, bh).is_none() {
+                                        open_picker = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    TargetMode::Window => {
+                        let labels: Vec<String> = self.windows.iter().map(|w| w.label()).collect();
+                        let current = labels
+                            .get(self.selected_window)
+                            .cloned()
+                            .unwrap_or_else(|| "No windows detected".to_string());
+                        let picker_w = (ui.available_width() - 34.0).max(120.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(picker_w, CONTROL_H),
+                            egui::Layout::left_to_right(Align::Center),
+                            |ui| {
+                                select_index(ui, "window", &current, &labels, &mut self.selected_window);
+                            },
+                        );
+                        if icon_button_sized(ui, Icon::Refresh, "Refresh windows", CONTROL_H)
+                            .clicked()
+                        {
+                            self.refresh_windows();
                         }
                     }
                 }
-                TargetMode::Window => {
-                    let labels: Vec<String> = self.windows.iter().map(|w| w.label()).collect();
-                    let current = labels
-                        .get(self.selected_window)
-                        .cloned()
-                        .unwrap_or_else(|| "No windows detected".to_string());
-                    let picker_w = (ui.available_width() - 34.0).max(120.0);
-                    ui.allocate_ui_with_layout(
-                        vec2(picker_w, CONTROL_H),
-                        egui::Layout::left_to_right(Align::Center),
-                        |ui| {
-                            select_index(ui, "window", &current, &labels, &mut self.selected_window);
-                        },
-                    );
-                    if icon_button_sized(ui, Icon::Refresh, "Refresh windows", CONTROL_H)
-                        .clicked()
-                    {
-                        self.refresh_windows();
-                    }
+                if open_picker {
+                    self.start_region_picker(ui.ctx());
                 }
+            }
+        });
+
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Aspect Ratio").size(11.5).color(p.muted));
+            let before_ratio = self.aspect_ratio;
+            let opts: Vec<(AspectRatio, &str)> =
+                AspectRatio::ALL.iter().map(|r| (*r, r.label())).collect();
+            select_enum(
+                ui,
+                "recorder_aspect_ratio",
+                self.aspect_ratio.short(),
+                &opts,
+                &mut self.aspect_ratio,
+            );
+            if before_ratio != self.aspect_ratio && self.region_enabled {
+                self.apply_ratio_to_region();
+            }
+            if self.aspect_ratio != AspectRatio::Auto && !self.region_active() {
+                segmented_sized(
+                    ui,
+                    "recorder_aspect_crop",
+                    &mut self.aspect_crop,
+                    &[(true, None, "Crop"), (false, None, "Fit")],
+                    vec2(124.0, CONTROL_H),
+                );
             }
         });
 
@@ -2106,11 +2502,14 @@ impl App {
 
     fn region_toolbar(&mut self, ui: &mut egui::Ui) {
         let p = pal();
-        let (max_w, max_h) = self
-            .monitors
-            .get(self.selected_monitor)
-            .map(|m| (m.width, m.height))
-            .unwrap_or((0, 0));
+        let (max_w, max_h) = if self.caps.portal_source {
+            self.portal_screen.unwrap_or((3840, 2160))
+        } else {
+            self.monitors
+                .get(self.selected_monitor)
+                .map(|m| (m.width, m.height))
+                .unwrap_or((0, 0))
+        };
 
         egui::Frame::new()
             .fill(p.input_bg)
@@ -2134,7 +2533,7 @@ impl App {
                     )
                     .clicked()
                     {
-                        self.start_region_picker();
+                        self.start_region_picker(ui.ctx());
                     }
                 });
                 if self.current_region().normalized(max_w, max_h).is_none() {
@@ -2573,9 +2972,14 @@ impl App {
         let blocked = self.setup_needed();
 
         let source = self.source_summary();
+        let ratio_str = if self.aspect_ratio == AspectRatio::Auto {
+            String::new()
+        } else {
+            format!(" ({})", self.aspect_ratio.short())
+        };
         let output = match self.output_dimensions() {
-            Some((w, h)) => format!("{w}×{h} · {}fps", self.fps),
-            None => format!("{}fps · {}", self.fps, self.codec.label()),
+            Some((w, h)) => format!("{w}×{h}{ratio_str} · {}fps · {}", self.fps, self.quality.short()),
+            None => format!("{}fps{ratio_str} · {} · {}", self.fps, self.codec.label(), self.quality.short()),
         };
         let mut audio = Vec::new();
         if self.system_audio && self.caps.system_audio {
@@ -3426,7 +3830,7 @@ impl App {
             .iter()
             .find(|m| m.primary)
             .or_else(|| self.monitors.first());
-        let size = vec2(582.0, 86.0);
+        let size = vec2(604.0, 112.0);
         let position = primary
             .map(|m| {
                 let (x, y) = m.logical_position();
@@ -3437,7 +3841,8 @@ impl App {
         let builder = egui::ViewportBuilder::default()
             .with_title(RECORDING_BAR_TITLE)
             .with_decorations(false)
-            .with_resizable(false)
+            .with_resizable(true)
+            .with_min_inner_size(size)
             .with_always_on_top()
             .with_taskbar(true)
             .with_icon(window_icon())
@@ -3545,6 +3950,7 @@ impl App {
                 rec_snap,
                 ready_snap,
                 countdown_secs,
+                restarting,
                 stopping,
                 starting,
                 portal_mode,
@@ -3564,6 +3970,7 @@ impl App {
                     }),
                     l.ready.as_ref().map(|r| (r.source.clone(), r.fps)),
                     l.countdown.as_ref().map(|(s, _, _)| *s),
+                    l.restarting_rx.is_some(),
                     l.stopping_rx.is_some(),
                     l.starting_rx.is_some(),
                     l.portal_mode,
@@ -3573,16 +3980,23 @@ impl App {
                 )
             };
 
+            let maximized = bctx.input(|i| i.viewport().maximized.unwrap_or(false));
             let mut do_start_rec = false;
+            let mut do_restart = false;
             let mut do_pause = false;
             let mut do_stop = false;
             let mut do_shot = false;
+            let mut do_open_editor = false;
             let mut do_minimize_bar = false;
+            let mut do_maximize_bar = false;
             let mut do_close_bar = false;
             let mut do_show_root = false;
             let mut do_cancel_cd = false;
             let mut open_saved: Option<(PathBuf, bool)> = None;
             let mut dismiss_saved = false;
+
+            const BAR_HEADER_H: f32 = 26.0;
+            const BAR_TILE_SIZE: Vec2 = vec2(80.0, 62.0);
 
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
@@ -3593,24 +4007,135 @@ impl App {
                     // Camtasia-inspired dark charcoal floating card
                     ui.painter().rect(
                         rect,
-                        CornerRadius::same(6),
+                        CornerRadius::same(if maximized { 0 } else { 6 }),
                         p.panel_top,
                         Stroke::new(1.0, p.border_hi),
                         StrokeKind::Inside,
                     );
 
-                    // Strictly scope the drag region so it never overlaps any button!
+                    // Small draggable header bar with Exit, Minimize, and Maximize/Restore icons
+                    let header_rect =
+                        Rect::from_min_size(rect.min, vec2(rect.width(), BAR_HEADER_H));
+                    ui.painter().rect_filled(
+                        header_rect,
+                        CornerRadius {
+                            nw: if maximized { 0 } else { 6 },
+                            ne: if maximized { 0 } else { 6 },
+                            sw: 0,
+                            se: 0,
+                        },
+                        p.panel_header,
+                    );
+                    ui.painter().line_segment(
+                        [header_rect.left_bottom(), header_rect.right_bottom()],
+                        Stroke::new(1.0, p.border_soft),
+                    );
+
+                    let ctrls_w = 3.0 * 30.0 + 4.0;
+                    let header_drag_rect = Rect::from_min_max(
+                        header_rect.min,
+                        pos2((header_rect.right() - ctrls_w).max(header_rect.left() + 80.0), header_rect.bottom()),
+                    );
+                    let header_drag = ui.interact(
+                        header_drag_rect,
+                        ui.scope_id().with("bar-header-drag"),
+                        Sense::click_and_drag(),
+                    );
+                    if header_drag.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::Grab);
+                    }
+                    if header_drag.drag_started() {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
+                    if header_drag.double_clicked() {
+                        do_maximize_bar = true;
+                    }
+
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(header_rect), |ui| {
+                        ui.horizontal_centered(|ui| {
+                            ui.add_space(10.0);
+                            let (dot, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                            ui.painter().circle_filled(
+                                dot.center(),
+                                3.5,
+                                if rec_snap.is_some() {
+                                    Color32::from_rgb(239, 68, 68)
+                                } else {
+                                    p.accent
+                                },
+                            );
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new(RECORDING_BAR_TITLE)
+                                    .size(11.0)
+                                    .family(theme::bold())
+                                    .color(p.text_soft),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                if bar_ctrl_button(
+                                    ui,
+                                    Icon::Close,
+                                    if rec_snap.is_some() {
+                                        "Stop and close recorder"
+                                    } else {
+                                        "Close recorder card"
+                                    },
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    do_close_bar = true;
+                                }
+                                if bar_ctrl_button(
+                                    ui,
+                                    if maximized {
+                                        Icon::WinRestore
+                                    } else {
+                                        Icon::WinMaximize
+                                    },
+                                    if maximized { "Restore" } else { "Maximize" },
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    do_maximize_bar = true;
+                                }
+                                if bar_ctrl_button(
+                                    ui,
+                                    Icon::WinMinimize,
+                                    "Minimize floating card",
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    do_minimize_bar = true;
+                                }
+                            });
+                        });
+                    });
+
+                    // Body region below the small header
+                    let body_rect = Rect::from_min_max(
+                        pos2(rect.left(), header_rect.bottom()),
+                        rect.max,
+                    );
                     let right_cluster_w = if rec_snap.is_some() {
-                        358.0
-                    } else if ready_snap.is_some() {
-                        266.0
+                        4.0 * BAR_TILE_SIZE.x + 3.0 * 6.0 + 24.0
+                    } else if ready_snap.is_some() || saved_snap.is_some() {
+                        3.0 * BAR_TILE_SIZE.x + 2.0 * 6.0 + 24.0
                     } else {
-                        130.0
+                        BAR_TILE_SIZE.x + 24.0
                     };
-                    let divider_x = (rect.right() - right_cluster_w).max(rect.left() + 140.0);
-                    let drag_rect = Rect::from_min_max(rect.min, pos2(divider_x, rect.max.y));
-                    let drag =
-                        ui.interact(drag_rect, ui.scope_id().with("bar-drag"), Sense::click_and_drag());
+                    let divider_x =
+                        (body_rect.right() - right_cluster_w).max(body_rect.left() + 140.0);
+                    let drag_rect =
+                        Rect::from_min_max(body_rect.min, pos2(divider_x, body_rect.max.y));
+                    let drag = ui.interact(
+                        drag_rect,
+                        ui.scope_id().with("bar-drag"),
+                        Sense::click_and_drag(),
+                    );
                     if drag.hovered() {
                         ui.ctx().set_cursor_icon(CursorIcon::Grab);
                     }
@@ -3618,7 +4143,7 @@ impl App {
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
                     }
 
-                    let inner = rect.shrink2(vec2(12.0, 12.0));
+                    let inner = body_rect.shrink2(vec2(12.0, 10.0));
                     ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
                         if let Some((elapsed, paused, file_size, fps)) = rec_snap {
                             ui.horizontal_centered(|ui| {
@@ -3651,10 +4176,14 @@ impl App {
                                                     Color32::from_rgb(239, 68, 68)
                                                         .gamma_multiply(0.55 + 0.45 * pulse as f32)
                                                 };
-                                                ui.painter().circle_filled(dot.center(), 5.5, dot_color);
+                                                ui.painter().circle_filled(
+                                                    dot.center(),
+                                                    5.5,
+                                                    dot_color,
+                                                );
                                                 ui.label(
                                                     RichText::new(fmt_duration(elapsed))
-                                                        .font(FontId::monospace(25.0))
+                                                        .font(FontId::monospace(24.0))
                                                         .family(theme::bold())
                                                         .color(if paused {
                                                             Color32::from_rgb(175, 178, 188)
@@ -3698,45 +4227,15 @@ impl App {
                                 // Vertical divider
                                 ui.painter().line_segment(
                                     [
-                                        pos2(divider_x, rect.top() + 14.0),
-                                        pos2(divider_x, rect.bottom() - 14.0),
+                                        pos2(divider_x, body_rect.top() + 12.0),
+                                        pos2(divider_x, body_rect.bottom() - 12.0),
                                     ],
                                     Stroke::new(1.0, Color32::from_rgb(52, 54, 62)),
                                 );
 
-                                // Right zone: Large Camtasia icon-above-label tiles
+                                // Right zone: uniform-size tool tiles
                                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
-
-                                    if camtasia_tile_button(
-                                        ui,
-                                        Icon::Open,
-                                        "",
-                                        Color32::from_rgb(185, 190, 202),
-                                        None,
-                                        None,
-                                        vec2(38.0, 62.0),
-                                    )
-                                    .on_hover_text("Show main window")
-                                    .clicked()
-                                    {
-                                        do_show_root = true;
-                                    }
-
-                                    if camtasia_tile_button(
-                                        ui,
-                                        Icon::WinMinimize,
-                                        "",
-                                        Color32::from_rgb(185, 190, 202),
-                                        None,
-                                        None,
-                                        vec2(38.0, 62.0),
-                                    )
-                                    .on_hover_text("Minimize floating card")
-                                    .clicked()
-                                    {
-                                        do_minimize_bar = true;
-                                    }
 
                                     if camtasia_tile_button(
                                         ui,
@@ -3745,7 +4244,7 @@ impl App {
                                         Color32::from_rgb(239, 68, 68),
                                         None,
                                         None,
-                                        vec2(88.0, 62.0),
+                                        BAR_TILE_SIZE,
                                     )
                                     .on_hover_text("Stop capture and open Video Editor (F9)")
                                     .clicked()
@@ -3780,7 +4279,7 @@ impl App {
                                         p_icon_color,
                                         p_border,
                                         p_bg,
-                                        vec2(88.0, 62.0),
+                                        BAR_TILE_SIZE,
                                     )
                                     .on_hover_text(p_tip)
                                     .clicked()
@@ -3790,12 +4289,27 @@ impl App {
 
                                     if camtasia_tile_button(
                                         ui,
+                                        Icon::Refresh,
+                                        "Re-rec",
+                                        p.caution,
+                                        None,
+                                        None,
+                                        BAR_TILE_SIZE,
+                                    )
+                                    .on_hover_text("Discard current take and restart recording")
+                                    .clicked()
+                                    {
+                                        do_restart = true;
+                                    }
+
+                                    if camtasia_tile_button(
+                                        ui,
                                         Icon::Screenshot,
                                         "Shot",
                                         Color32::from_rgb(228, 228, 234),
                                         None,
                                         None,
-                                        vec2(66.0, 62.0),
+                                        BAR_TILE_SIZE,
                                     )
                                     .on_hover_text("Take Screenshot (F11)")
                                     .clicked()
@@ -3829,13 +4343,31 @@ impl App {
                                         Color32::WHITE,
                                         None,
                                         None,
-                                        vec2(92.0, 58.0),
+                                        BAR_TILE_SIZE,
                                     )
                                     .on_hover_text("Cancel countdown (Esc)")
                                     .clicked()
                                     {
                                         do_cancel_cd = true;
                                     }
+                                });
+                            });
+                        } else if restarting {
+                            ui.horizontal_centered(|ui| {
+                                ui.add(egui::Spinner::new().size(24.0).color(p.caution));
+                                ui.add_space(10.0);
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new("Restarting Recording…")
+                                            .size(15.0)
+                                            .family(theme::bold())
+                                            .color(Color32::WHITE),
+                                    );
+                                    ui.label(
+                                        RichText::new("Discarding previous take and starting fresh")
+                                            .size(12.5)
+                                            .color(Color32::from_rgb(168, 172, 184)),
+                                    );
                                 });
                             });
                         } else if stopping {
@@ -3907,7 +4439,7 @@ impl App {
                                                 );
                                                 ui.label(
                                                     RichText::new("00:00")
-                                                        .font(FontId::monospace(25.0))
+                                                        .font(FontId::monospace(24.0))
                                                         .family(theme::bold())
                                                         .color(Color32::from_rgb(205, 208, 218)),
                                                 );
@@ -3938,8 +4470,8 @@ impl App {
 
                                 ui.painter().line_segment(
                                     [
-                                        pos2(divider_x, rect.top() + 14.0),
-                                        pos2(divider_x, rect.bottom() - 14.0),
+                                        pos2(divider_x, body_rect.top() + 12.0),
+                                        pos2(divider_x, body_rect.bottom() - 12.0),
                                     ],
                                     Stroke::new(1.0, Color32::from_rgb(52, 54, 62)),
                                 );
@@ -3949,32 +4481,17 @@ impl App {
 
                                     if camtasia_tile_button(
                                         ui,
-                                        Icon::Close,
-                                        "",
-                                        Color32::from_rgb(185, 190, 202),
+                                        Icon::Edit,
+                                        "Editor",
+                                        p.accent_hi,
                                         None,
                                         None,
-                                        vec2(38.0, 62.0),
+                                        BAR_TILE_SIZE,
                                     )
-                                    .on_hover_text("Close recorder card")
+                                    .on_hover_text("Open Video Editor")
                                     .clicked()
                                     {
-                                        do_close_bar = true;
-                                    }
-
-                                    if camtasia_tile_button(
-                                        ui,
-                                        Icon::WinMinimize,
-                                        "",
-                                        Color32::from_rgb(185, 190, 202),
-                                        None,
-                                        None,
-                                        vec2(38.0, 62.0),
-                                    )
-                                    .on_hover_text("Minimize floating card")
-                                    .clicked()
-                                    {
-                                        do_minimize_bar = true;
+                                        do_open_editor = true;
                                     }
 
                                     if camtasia_tile_button(
@@ -3984,7 +4501,7 @@ impl App {
                                         Color32::from_rgb(239, 68, 68),
                                         None,
                                         None,
-                                        vec2(90.0, 62.0),
+                                        BAR_TILE_SIZE,
                                     )
                                     .on_hover_text("Start recording (F9)")
                                     .clicked()
@@ -3999,7 +4516,7 @@ impl App {
                                         Color32::from_rgb(228, 228, 234),
                                         None,
                                         None,
-                                        vec2(68.0, 62.0),
+                                        BAR_TILE_SIZE,
                                     )
                                     .on_hover_text("Take Screenshot (F11)")
                                     .clicked()
@@ -4036,7 +4553,7 @@ impl App {
                                         Color32::WHITE,
                                         None,
                                         None,
-                                        vec2(68.0, 58.0),
+                                        BAR_TILE_SIZE,
                                     )
                                     .clicked()
                                     {
@@ -4049,7 +4566,7 @@ impl App {
                                         Color32::WHITE,
                                         None,
                                         None,
-                                        vec2(72.0, 58.0),
+                                        BAR_TILE_SIZE,
                                     )
                                     .clicked()
                                     {
@@ -4062,7 +4579,7 @@ impl App {
                                         p.accent_hi,
                                         None,
                                         None,
-                                        vec2(72.0, 58.0),
+                                        BAR_TILE_SIZE,
                                     )
                                     .clicked()
                                     {
@@ -4078,6 +4595,9 @@ impl App {
             if do_start_rec {
                 live_begin_from_ready(&live);
             }
+            if do_restart {
+                live_restart(&live);
+            }
             if do_pause {
                 live_toggle_pause(&live);
             }
@@ -4090,14 +4610,42 @@ impl App {
             if do_cancel_cd {
                 live.lock().countdown = None;
             }
-            if do_minimize_bar {
-                bctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-            }
-            if do_close_bar {
-                live.lock().ready = None;
+            if do_open_editor {
+                {
+                    let mut l = live.lock();
+                    l.ready = None;
+                    l.bar_saved = None;
+                    l.outcomes.push(LiveOutcome::OpenEditor);
+                }
                 bctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 bctx.request_repaint_of(egui::ViewportId::ROOT);
                 return;
+            }
+            if do_minimize_bar {
+                bctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+            if do_maximize_bar {
+                bctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+            }
+            if do_close_bar {
+                let active_rec = {
+                    let mut l = live.lock();
+                    if l.recording.is_some() {
+                        true
+                    } else {
+                        l.ready = None;
+                        l.bar_saved = None;
+                        l.countdown = None;
+                        false
+                    }
+                };
+                if active_rec {
+                    live_stop(&live);
+                } else {
+                    bctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    bctx.request_repaint_of(egui::ViewportId::ROOT);
+                    return;
+                }
             }
             if do_show_root {
                 live.lock().root_minimized = false;
@@ -4264,6 +4812,18 @@ impl eframe::App for App {
             self.titlebar_themed = true;
         }
         self.handle_close(ctx);
+        if self.caps.portal_source {
+            let ppp = ctx.pixels_per_point();
+            if let Some(ms) = ctx.input(|i| i.viewport().monitor_size) {
+                self.portal_scale = ppp;
+                if self.portal_screen.is_none() {
+                    self.portal_screen = Some((
+                        (ms.x * ppp).round().max(2.0) as u32,
+                        (ms.y * ppp).round().max(2.0) as u32,
+                    ));
+                }
+            }
+        }
         self.poll_tasks(ctx);
         self.update_window_title(ctx);
         self.autosave_prefs();
@@ -4697,14 +5257,16 @@ pub(crate) fn icon_button_sized(
     response.on_hover_text(tooltip)
 }
 
-fn window_ctrl_button(
+fn window_ctrl_button_sized(
     ui: &mut egui::Ui,
     icon: Icon,
     tooltip: &str,
     close: bool,
+    size: Vec2,
+    icon_size: f32,
 ) -> egui::Response {
     let p = pal();
-    let (rect, response) = ui.allocate_exact_size(vec2(38.0, 30.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let hovered = response.hovered();
     if hovered {
         let fill = if close { p.danger } else { p.surface_hover };
@@ -4720,11 +5282,29 @@ fn window_ctrl_button(
     };
     icons::paint(
         ui.painter(),
-        Rect::from_center_size(rect.center(), Vec2::splat(12.0)),
+        Rect::from_center_size(rect.center(), Vec2::splat(icon_size)),
         icon,
         fg,
     );
     response.on_hover_text(tooltip)
+}
+
+fn bar_ctrl_button(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    tooltip: &str,
+    close: bool,
+) -> egui::Response {
+    window_ctrl_button_sized(ui, icon, tooltip, close, vec2(30.0, 26.0), 10.5)
+}
+
+fn window_ctrl_button(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    tooltip: &str,
+    close: bool,
+) -> egui::Response {
+    window_ctrl_button_sized(ui, icon, tooltip, close, vec2(38.0, 30.0), 12.0)
 }
 
 fn handle_window_resize(ctx: &egui::Context) {
@@ -5411,10 +5991,17 @@ fn load_prefs() -> Prefs {
     let Some(dir) = util::config_dir() else {
         return Prefs::default();
     };
-    std::fs::read_to_string(dir.join("config.json"))
+    let mut prefs: Prefs = std::fs::read_to_string(dir.join("config.json"))
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if prefs.prefs_version < 2 {
+        if prefs.quality == 1 {
+            prefs.quality = 4;
+        }
+        prefs.prefs_version = 2;
+    }
+    prefs
 }
 
 fn load_logo_texture(ctx: &egui::Context) -> egui::TextureHandle {
