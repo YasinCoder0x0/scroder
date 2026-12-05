@@ -120,6 +120,11 @@ enum FolderKind {
 enum Task {
     Idle,
     PickingFolder(Receiver<Option<PathBuf>>, FolderKind),
+    GrabbingRegion {
+        monitor: DisplaySource,
+        fullscreen: bool,
+        rx: Receiver<Result<PreviewFrame, String>>,
+    },
 }
 
 struct ShotSpec {
@@ -573,13 +578,17 @@ struct RegionPicker {
     current: Option<egui::Pos2>,
     result: Option<Region>,
     cancelled: bool,
-    preview_rx: Option<Receiver<Result<PreviewFrame, String>>>,
     preview_texture: Option<egui::TextureHandle>,
+}
+
+fn legacy_prefs_version() -> u8 {
+    0
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq)]
 #[serde(default)]
 struct Prefs {
+    #[serde(default = "legacy_prefs_version")]
     prefs_version: u8,
     fps: u32,
     quality: u8,
@@ -1213,6 +1222,9 @@ impl App {
     }
 
     fn start_region_picker(&mut self, ctx: &egui::Context) {
+        if matches!(self.task, Task::GrabbingRegion { .. }) || self.region_picker.is_some() {
+            return;
+        }
         let (monitor, target, fullscreen) = if self.caps.portal_source {
             let (pw, ph) = self.portal_screen.unwrap_or((1920, 1080));
             let scale = self.portal_scale.max(0.1);
@@ -1246,50 +1258,17 @@ impl App {
             wake.request_repaint();
         });
 
-        self.region_picker = Some(RegionPicker {
-            viewport_id: egui::ViewportId::from_hash_of("scroder-region-picker"),
+        self.task = Task::GrabbingRegion {
             monitor,
             fullscreen,
-            start: None,
-            current: None,
-            result: None,
-            cancelled: false,
-            preview_rx: Some(rx),
-            preview_texture: None,
-        });
+            rx,
+        };
     }
 
     fn drive_region_picker(&mut self, ctx: &egui::Context) {
         let Some(mut picker) = self.region_picker.take() else {
             return;
         };
-
-        if picker.preview_texture.is_none() {
-            let received = picker.preview_rx.as_ref().map(|rx| rx.try_recv());
-            match received {
-                Some(Ok(Ok(frame))) => {
-                    if self.caps.portal_source {
-                        self.portal_screen = Some((frame.width, frame.height));
-                        picker.monitor.width = frame.width;
-                        picker.monitor.height = frame.height;
-                    }
-                    let image = egui::ColorImage::from_rgba_unmultiplied(
-                        [frame.width as usize, frame.height as usize],
-                        &frame.rgba,
-                    );
-                    picker.preview_texture = Some(ctx.load_texture(
-                        "region-picker-preview",
-                        image,
-                        egui::TextureOptions::LINEAR,
-                    ));
-                    picker.preview_rx = None;
-                }
-                Some(Ok(Err(_))) | Some(Err(TryRecvError::Disconnected)) => {
-                    picker.preview_rx = None;
-                }
-                _ => {}
-            }
-        }
 
         let (px, py) = picker.monitor.logical_position();
         let (sw, sh) = picker.monitor.logical_size();
@@ -1298,7 +1277,7 @@ impl App {
             .with_decorations(false)
             .with_resizable(false)
             .with_always_on_top()
-            .with_transparent(true)
+            .with_transparent(picker.preview_texture.is_none())
             .with_icon(window_icon());
         builder = if picker.fullscreen {
             builder.with_fullscreen(true)
@@ -1459,11 +1438,7 @@ impl App {
                 painter.rect_filled(screen, 0.0, dim);
             }
 
-            let hint = if picker.preview_texture.is_none() && picker.preview_rx.is_some() {
-                "Preparing preview…   Drag to select region   ·   Esc to cancel"
-            } else {
-                "Drag to select recording region   ·   Esc or right-click to cancel"
-            };
+            let hint = "Drag to select recording region   ·   Esc or right-click to cancel";
             let galley = painter.layout_no_wrap(
                 hint.to_string(),
                 FontId::proportional(14.5),
@@ -1667,6 +1642,57 @@ impl App {
                 Ok(Some(path)) => self.set_folder(kind, path),
                 Ok(None) | Err(TryRecvError::Disconnected) => {}
                 Err(TryRecvError::Empty) => self.task = Task::PickingFolder(rx, kind),
+            },
+            Task::GrabbingRegion {
+                mut monitor,
+                fullscreen,
+                rx,
+            } => match rx.try_recv() {
+                Ok(Ok(frame)) => {
+                    if self.caps.portal_source {
+                        self.portal_screen = Some((frame.width, frame.height));
+                        monitor.width = frame.width;
+                        monitor.height = frame.height;
+                    }
+                    let image = egui::ColorImage::from_rgba_unmultiplied(
+                        [frame.width as usize, frame.height as usize],
+                        &frame.rgba,
+                    );
+                    let tex = ctx.load_texture(
+                        "region-picker-preview",
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.region_picker = Some(RegionPicker {
+                        viewport_id: egui::ViewportId::from_hash_of("scroder-region-picker"),
+                        monitor,
+                        fullscreen,
+                        start: None,
+                        current: None,
+                        result: None,
+                        cancelled: false,
+                        preview_texture: Some(tex),
+                    });
+                }
+                Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
+                    self.region_picker = Some(RegionPicker {
+                        viewport_id: egui::ViewportId::from_hash_of("scroder-region-picker"),
+                        monitor,
+                        fullscreen,
+                        start: None,
+                        current: None,
+                        result: None,
+                        cancelled: false,
+                        preview_texture: None,
+                    });
+                }
+                Err(TryRecvError::Empty) => {
+                    self.task = Task::GrabbingRegion {
+                        monitor,
+                        fullscreen,
+                        rx,
+                    };
+                }
             },
             Task::Idle => {}
         }
@@ -2939,6 +2965,8 @@ impl App {
                             ("Capturing Frame", "Writing PNG screenshot")
                         } else if matches!(self.task, Task::PickingFolder(..)) {
                             ("Select Folder", "Waiting for folder dialog")
+                        } else if matches!(self.task, Task::GrabbingRegion { .. }) {
+                            ("Preparing Region", "Capturing screen preview for selection")
                         } else {
                             ("Working", "Please wait")
                         };
@@ -5987,14 +6015,8 @@ fn folder_or(value: &str, fallback: fn() -> PathBuf) -> PathBuf {
     }
 }
 
-fn load_prefs() -> Prefs {
-    let Some(dir) = util::config_dir() else {
-        return Prefs::default();
-    };
-    let mut prefs: Prefs = std::fs::read_to_string(dir.join("config.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default();
+fn migrate_prefs_json(text: &str) -> Prefs {
+    let mut prefs: Prefs = serde_json::from_str(text).unwrap_or_default();
     if prefs.prefs_version < 2 {
         if prefs.quality == 1 {
             prefs.quality = 4;
@@ -6002,6 +6024,16 @@ fn load_prefs() -> Prefs {
         prefs.prefs_version = 2;
     }
     prefs
+}
+
+fn load_prefs() -> Prefs {
+    let Some(dir) = util::config_dir() else {
+        return Prefs::default();
+    };
+    match std::fs::read_to_string(dir.join("config.json")) {
+        Ok(text) => migrate_prefs_json(&text),
+        Err(_) => Prefs::default(),
+    }
 }
 
 fn load_logo_texture(ctx: &egui::Context) -> egui::TextureHandle {
@@ -6104,5 +6136,15 @@ mod tests {
             &rgba[off..off + 4],
             &[brand.r(), brand.g(), brand.b(), 255]
         );
+    }
+
+    #[test]
+    fn legacy_prefs_upgrade_default_quality_to_maximum() {
+        let migrated = migrate_prefs_json(r#"{"fps":60,"quality":1}"#);
+        assert_eq!(migrated.prefs_version, 2);
+        assert_eq!(migrated.quality, 4);
+        // Explicit user choice after migration is preserved
+        let kept = migrate_prefs_json(r#"{"prefs_version":2,"quality":1}"#);
+        assert_eq!(kept.quality, 1);
     }
 }

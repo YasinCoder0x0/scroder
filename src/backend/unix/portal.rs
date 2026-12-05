@@ -6,7 +6,7 @@
 //! `gst-launch-1.0 pipewiresrc` process, whose y4m output is piped into
 //! ffmpeg.
 
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Sender};
@@ -234,12 +234,33 @@ fn prepare_with_token(
     })
 }
 
-/// Starts `gst-launch-1.0` streaming the PipeWire node as y4m on stdout.
-pub fn spawn_producer(portal: &Portal, node_id: u32, fps: u32) -> Result<Child> {
+/// Spawned GStreamer PipeWire capture child and dedicated Y4M output pipe.
+pub struct Producer {
+    pub child: Child,
+    pub video_pipe: OwnedFd,
+}
+
+fn pipe_cloexec() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [-1i32; 2];
+    #[cfg(target_os = "linux")]
+    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+    #[cfg(not(target_os = "linux"))]
+    let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    unsafe { Ok((OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))) }
+}
+
+/// Starts `gst-launch-1.0` streaming the PipeWire node as Y4M on a dedicated FD.
+pub fn spawn_producer(portal: &Portal, node_id: u32, fps: u32) -> Result<Producer> {
     let gst = ffmpeg::find_tool("gst-launch-1.0")
         .ok_or_else(|| anyhow!("gst-launch-1.0 was not found"))?;
     let remote = portal.open_remote()?;
-    let raw = remote.as_raw_fd();
+    let raw_pw = remote.as_raw_fd();
+    let (read_pipe, write_pipe) =
+        pipe_cloexec().context("failed to create PipeWire video pipe")?;
+    let raw_out = write_pipe.as_raw_fd();
 
     let mut command = Command::new(gst);
     command
@@ -259,12 +280,12 @@ pub fn spawn_producer(portal: &Portal, node_id: u32, fps: u32) -> Result<Child> 
             "videoconvert",
             "n-threads=0",
             "!",
-            "video/x-raw,format=Y444",
+            "video/x-raw,format=I420",
             "!",
             "y4menc",
             "!",
             "fdsink",
-            "fd=1",
+            "fd=4",
             "sync=false",
         ])
         .stdin(Stdio::null())
@@ -274,12 +295,35 @@ pub fn spawn_producer(portal: &Portal, node_id: u32, fps: u32) -> Result<Child> 
     unsafe {
         use std::os::unix::process::CommandExt;
         command.pre_exec(move || {
-            // Hand the PipeWire remote to the child as fd 3.
-            if raw == 3 {
+            // Hand the PipeWire remote to the child as fd 3, and the Y4M sink as fd 4.
+            let mut pw_fd = raw_pw;
+            let mut out_fd = raw_out;
+            if pw_fd == 4 {
+                let duped = libc::dup(pw_fd);
+                if duped == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                pw_fd = duped;
+            }
+            if out_fd == 3 {
+                let duped = libc::dup(out_fd);
+                if duped == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                out_fd = duped;
+            }
+            if pw_fd == 3 {
                 if libc::fcntl(3, libc::F_SETFD, 0) == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
-            } else if libc::dup2(raw, 3) == -1 {
+            } else if libc::dup2(pw_fd, 3) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if out_fd == 4 {
+                if libc::fcntl(4, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            } else if libc::dup2(out_fd, 4) == -1 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
@@ -288,7 +332,11 @@ pub fn spawn_producer(portal: &Portal, node_id: u32, fps: u32) -> Result<Child> 
     let child = super::spawn_managed(command)
         .context("failed to start the PipeWire capture (gst-launch-1.0)")?;
     drop(remote);
-    Ok(child)
+    drop(write_pipe);
+    Ok(Producer {
+        child,
+        video_pipe: read_pipe,
+    })
 }
 
 fn gst_has_element(name: &str) -> bool {

@@ -367,13 +367,9 @@ impl Segment {
         match (&plan.video, session) {
             #[cfg(target_os = "linux")]
             (VideoInput::PipeWire { node_id }, Some(SessionHandle::Portal(portal))) => {
-                let mut child = portal::spawn_producer(portal, *node_id, plan.fps)?;
-                let stdout = child
-                    .stdout
-                    .take()
-                    .ok_or_else(|| anyhow!("the PipeWire capture produced no output"))?;
-                command.stdin(Stdio::from(stdout));
-                producer = Some(child);
+                let spawned = portal::spawn_producer(portal, *node_id, plan.fps)?;
+                command.stdin(Stdio::from(spawned.video_pipe));
+                producer = Some(spawned.child);
             }
             (VideoInput::PipeWire { .. }, _) => bail!("screen sharing session is not available"),
             _ => {
@@ -410,6 +406,9 @@ impl Segment {
         }
         if let Some(stderr) = ffmpeg.stderr.take() {
             readers.push(spawn_log_reader(stderr, log.clone()));
+        }
+        if let Some(stdout) = producer.as_mut().and_then(|p| p.stdout.take()) {
+            readers.push(spawn_log_reader(stdout, log.clone()));
         }
         if let Some(stderr) = producer.as_mut().and_then(|p| p.stderr.take()) {
             readers.push(spawn_log_reader(stderr, log.clone()));
