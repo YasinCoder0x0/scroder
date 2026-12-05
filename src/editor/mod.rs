@@ -32,7 +32,17 @@ use crate::util;
 
 const MIN_CLIP: f64 = 0.1;
 const PANEL_GAP: f32 = 4.0;
+const SPLITTER_GAP: f32 = 6.0;
 const PANEL_TAB_H: f32 = 28.0;
+const DEFAULT_BOTTOM_FRAC: f32 = 0.42;
+const DEFAULT_INSPECTOR_FRAC: f32 = 0.28;
+const DEFAULT_PROJECT_FRAC: f32 = 0.24;
+const MIN_TOP_H: f32 = 180.0;
+const MIN_BOTTOM_H: f32 = 160.0;
+const MIN_INSPECTOR_W: f32 = 200.0;
+const MIN_PROGRAM_W: f32 = 240.0;
+const MIN_PROJECT_W: f32 = 190.0;
+const MIN_TIMELINE_W: f32 = 280.0;
 const TOOL_DOCK_W: f32 = 38.0;
 const HEADER_W: f32 = 148.0;
 const RULER_H: f32 = 26.0;
@@ -295,6 +305,11 @@ pub struct Editor {
     preview_muted: bool,
     tools_ok: bool,
     notice: Option<String>,
+
+    // User-adjustable 4-quadrant split ratios (persisted cleanly without SidePanel feedback)
+    split_bottom_frac: f32,
+    split_inspector_frac: f32,
+    split_project_frac: f32,
 }
 
 impl Editor {
@@ -345,6 +360,9 @@ impl Editor {
             preview_muted: false,
             tools_ok: crate::tools::ffmpeg().is_some() && crate::tools::ffprobe().is_some(),
             notice: None,
+            split_bottom_frac: DEFAULT_BOTTOM_FRAC,
+            split_inspector_frac: DEFAULT_INSPECTOR_FRAC,
+            split_project_frac: DEFAULT_PROJECT_FRAC,
         }
     }
 
@@ -1307,97 +1325,86 @@ impl Editor {
         self.handle_keys(&ctx);
         self.drive_playback(&ctx);
 
-        let total_w = ctx.content_rect().width().max(800.0);
-        let total_h = root.available_height().max(400.0);
-        let gap = PANEL_GAP as i8;
-
-        // Adobe Premiere Pro bottom row: Project + Tools Dock + Timeline
-        let default_bottom_h = (total_h * 0.43).clamp(220.0, 340.0);
-        let project_default_w = (total_w * 0.24).clamp(210.0, 320.0);
-        let source_default_w = (total_w * 0.28).clamp(240.0, 340.0);
-
-        egui::Panel::bottom("editor_timeline")
-            .resizable(true)
-            .default_size(default_bottom_h)
-            .min_size(180.0)
-            .max_size((total_h * 0.65).max(240.0))
-            .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin {
-                left: gap,
-                right: gap,
-                top: 0,
-                bottom: gap,
-            }))
-            .show_separator_line(true)
-            .show(root, |ui| {
-                egui::Panel::left("editor_project")
-                    .resizable(true)
-                    .default_size(project_default_w)
-                    .min_size(200.0)
-                    .max_size((total_w * 0.45).max(260.0))
-                    .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin {
-                        left: 0,
-                        right: gap,
-                        top: 0,
-                        bottom: 0,
-                    }))
-                    .show_separator_line(true)
-                    .show(ui, |ui| {
-                        let focused = self.active_panel == ActivePanel::Project;
-                        if dock_panel(ui, focused, |ui| self.project_panel(ui)) {
-                            self.active_panel = ActivePanel::Project;
-                        }
-                    });
-
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::NONE)
-                    .show(ui, |ui| {
-                        let focused = self.active_panel == ActivePanel::Timeline;
-                        if dock_panel(ui, focused, |ui| self.timeline_panel(ui)) {
-                            self.active_panel = ActivePanel::Timeline;
-                        }
-                    });
-            });
-
-        // Adobe Premiere Pro top row: Source / Effect Controls (left) + Program Monitor (right)
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin {
-                left: gap,
-                right: gap,
-                top: gap,
-                bottom: gap,
-            }))
+            .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin::same(PANEL_GAP as i8)))
             .show(root, |ui| {
-                egui::Panel::left("editor_inspector")
-                    .resizable(true)
-                    .default_size(source_default_w)
-                    .min_size(220.0)
-                    .max_size((total_w * 0.58).max(280.0))
-                    .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin {
-                        left: 0,
-                        right: gap,
-                        top: 0,
-                        bottom: 0,
-                    }))
-                    .show_separator_line(true)
-                    .show(ui, |ui| {
-                        let focused = self.active_panel == ActivePanel::SourceEffects;
-                        if dock_panel(ui, focused, |ui| self.inspector_panel(ui)) {
-                            self.active_panel = ActivePanel::SourceEffects;
-                        }
-                    });
+                let workspace = ui.max_rect();
+                let layout = compute_workspace_rects(
+                    workspace,
+                    self.split_bottom_frac,
+                    self.split_inspector_frac,
+                    self.split_project_frac,
+                );
 
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::NONE)
-                    .show(ui, |ui| {
-                        let focused = self.active_panel == ActivePanel::Program;
-                        if dock_panel(ui, focused, |ui| self.program_panel(ui)) {
-                            self.active_panel = ActivePanel::Program;
-                        }
-                    });
+                // Render all 4 Premiere-style quadrants strictly within their assigned rects
+                // so inner ScrollArea / control widgets never push dividers back.
+                self.render_quadrant(ui, layout.inspector, ActivePanel::SourceEffects, |ed, ui| {
+                    ed.inspector_panel(ui);
+                });
+                self.render_quadrant(ui, layout.program, ActivePanel::Program, |ed, ui| {
+                    ed.program_panel(ui);
+                });
+                self.render_quadrant(ui, layout.project, ActivePanel::Project, |ed, ui| {
+                    ed.project_panel(ui);
+                });
+                self.render_quadrant(ui, layout.timeline, ActivePanel::Timeline, |ed, ui| {
+                    ed.timeline_panel(ui);
+                });
+
+                // Interactive splitters updating persistent user split ratios
+                let top_v_resp = drag_splitter(ui, "editor_top_v_split", layout.top_v_split, true);
+                if top_v_resp.dragged() {
+                    if let Some(pos) = top_v_resp.interact_pointer_pos() {
+                        let avail_w = (workspace.width() - SPLITTER_GAP).max(160.0);
+                        let (min_w, max_w) = split_bounds(avail_w, MIN_INSPECTOR_W, MIN_PROGRAM_W);
+                        let target_w = (pos.x - workspace.left() - SPLITTER_GAP * 0.5).clamp(min_w, max_w);
+                        self.split_inspector_frac = (target_w / avail_w).clamp(0.10, 0.85);
+                    }
+                }
+
+                let bot_v_resp = drag_splitter(ui, "editor_bot_v_split", layout.bottom_v_split, true);
+                if bot_v_resp.dragged() {
+                    if let Some(pos) = bot_v_resp.interact_pointer_pos() {
+                        let avail_w = (workspace.width() - SPLITTER_GAP).max(160.0);
+                        let (min_w, max_w) = split_bounds(avail_w, MIN_PROJECT_W, MIN_TIMELINE_W);
+                        let target_w = (pos.x - workspace.left() - SPLITTER_GAP * 0.5).clamp(min_w, max_w);
+                        self.split_project_frac = (target_w / avail_w).clamp(0.10, 0.75);
+                    }
+                }
+
+                let h_resp = drag_splitter(ui, "editor_h_split", layout.h_split, false);
+                if h_resp.dragged() {
+                    if let Some(pos) = h_resp.interact_pointer_pos() {
+                        let avail_h = (workspace.height() - SPLITTER_GAP).max(120.0);
+                        let (min_h, max_h) = split_bounds(avail_h, MIN_BOTTOM_H, MIN_TOP_H);
+                        let target_bottom_h =
+                            (workspace.bottom() - pos.y - SPLITTER_GAP * 0.5).clamp(min_h, max_h);
+                        self.split_bottom_frac = (target_bottom_h / avail_h).clamp(0.15, 0.78);
+                    }
+                }
             });
 
         self.export_dialog(&ctx);
         events
+    }
+
+    fn render_quadrant(
+        &mut self,
+        parent: &mut egui::Ui,
+        rect: Rect,
+        panel: ActivePanel,
+        draw: impl FnOnce(&mut Self, &mut egui::Ui),
+    ) {
+        let mut child = parent.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .layout(egui::Layout::top_down(Align::Min)),
+        );
+        child.shrink_clip_rect(rect);
+        let focused = self.active_panel == panel;
+        if dock_panel(&mut child, focused, |ui| draw(self, ui)) {
+            self.active_panel = panel;
+        }
     }
 
     fn setup_view(&mut self, ui: &mut egui::Ui) {
@@ -2128,17 +2135,16 @@ impl Editor {
         });
 
         let mut open_export = false;
-        let max_w = ui.available_width().max(180.0);
+        let avail_w = ui.available_width().max(120.0);
         egui::ScrollArea::vertical()
             .id_salt("inspector_scroll")
-            .min_scrolled_width(max_w)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.set_max_width(max_w);
+                ui.set_max_width(avail_w);
                 egui::Frame::new()
                     .inner_margin(Margin::same(10))
                     .show(ui, |ui| {
-                        ui.set_max_width((max_w - 20.0).max(160.0));
+                        ui.set_max_width((avail_w - 20.0).max(100.0));
                         if self.inspector_tab == InspectorTab::Source {
                             self.source_monitor_ui(ui);
                             return;
@@ -4345,6 +4351,112 @@ impl Editor {
 // Premiere-style Panel Primitives & Helpers
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug)]
+struct WorkspaceLayout {
+    inspector: Rect,
+    program: Rect,
+    project: Rect,
+    timeline: Rect,
+    h_split: Rect,
+    top_v_split: Rect,
+    bottom_v_split: Rect,
+}
+
+/// Clamps the primary pane extent so neither pane shrinks below its usable minimum.
+fn split_bounds(avail: f32, min_primary: f32, min_secondary: f32) -> (f32, f32) {
+    let min_p = min_primary.min(avail * 0.45);
+    let max_p = (avail - min_secondary.min(avail * 0.45)).max(min_p);
+    (min_p, max_p)
+}
+
+/// Computes the 4-quadrant rects and splitter handles deterministically from user fractions.
+fn compute_workspace_rects(
+    workspace: Rect,
+    bottom_frac: f32,
+    inspector_frac: f32,
+    project_frac: f32,
+) -> WorkspaceLayout {
+    let avail_h = (workspace.height() - SPLITTER_GAP).max(120.0);
+    let (min_bh, max_bh) = split_bounds(avail_h, MIN_BOTTOM_H, MIN_TOP_H);
+    let bottom_h = (avail_h * bottom_frac).clamp(min_bh, max_bh);
+    let top_h = (avail_h - bottom_h).max(60.0);
+
+    let split_y = workspace.top() + top_h;
+    let top_row = Rect::from_min_max(workspace.min, pos2(workspace.right(), split_y));
+    let h_split = Rect::from_min_max(
+        pos2(workspace.left(), split_y),
+        pos2(workspace.right(), split_y + SPLITTER_GAP),
+    );
+    let bottom_row = Rect::from_min_max(
+        pos2(workspace.left(), split_y + SPLITTER_GAP),
+        workspace.max,
+    );
+
+    let top_avail_w = (top_row.width() - SPLITTER_GAP).max(160.0);
+    let (min_iw, max_iw) = split_bounds(top_avail_w, MIN_INSPECTOR_W, MIN_PROGRAM_W);
+    let insp_w = (top_avail_w * inspector_frac).clamp(min_iw, max_iw);
+    let top_split_x = top_row.left() + insp_w;
+    let inspector = Rect::from_min_max(top_row.min, pos2(top_split_x, top_row.bottom()));
+    let top_v_split = Rect::from_min_max(
+        pos2(top_split_x, top_row.top()),
+        pos2(top_split_x + SPLITTER_GAP, top_row.bottom()),
+    );
+    let program = Rect::from_min_max(pos2(top_split_x + SPLITTER_GAP, top_row.top()), top_row.max);
+
+    let bot_avail_w = (bottom_row.width() - SPLITTER_GAP).max(160.0);
+    let (min_pw, max_pw) = split_bounds(bot_avail_w, MIN_PROJECT_W, MIN_TIMELINE_W);
+    let proj_w = (bot_avail_w * project_frac).clamp(min_pw, max_pw);
+    let bot_split_x = bottom_row.left() + proj_w;
+    let project = Rect::from_min_max(bottom_row.min, pos2(bot_split_x, bottom_row.bottom()));
+    let bottom_v_split = Rect::from_min_max(
+        pos2(bot_split_x, bottom_row.top()),
+        pos2(bot_split_x + SPLITTER_GAP, bottom_row.bottom()),
+    );
+    let timeline = Rect::from_min_max(
+        pos2(bot_split_x + SPLITTER_GAP, bottom_row.top()),
+        bottom_row.max,
+    );
+
+    WorkspaceLayout {
+        inspector,
+        program,
+        project,
+        timeline,
+        h_split,
+        top_v_split,
+        bottom_v_split,
+    }
+}
+
+/// Interactive resize divider with cursor feedback and subtle highlight on hover/drag.
+fn drag_splitter(ui: &mut egui::Ui, id: &str, rect: Rect, vertical_bar: bool) -> egui::Response {
+    let p = pal();
+    let resp = ui.interact(rect, ui.scope_id().with(id), Sense::drag());
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(if vertical_bar {
+            CursorIcon::ResizeHorizontal
+        } else {
+            CursorIcon::ResizeVertical
+        });
+    }
+    let (color, width) = if resp.dragged() {
+        (p.accent, 2.0)
+    } else if resp.hovered() {
+        (p.border_hi, 2.0)
+    } else {
+        (p.border_soft.gamma_multiply(0.45), 1.0)
+    };
+    let line = if vertical_bar {
+        let x = rect.center().x;
+        [pos2(x, rect.top() + 4.0), pos2(x, rect.bottom() - 4.0)]
+    } else {
+        let y = rect.center().y;
+        [pos2(rect.left() + 4.0, y), pos2(rect.right() - 4.0, y)]
+    };
+    ui.painter().line_segment(line, Stroke::new(width, color));
+    resp
+}
+
 fn dock_panel<R>(ui: &mut egui::Ui, focused: bool, add: impl FnOnce(&mut egui::Ui) -> R) -> bool {
     let p = pal();
     let max_w = ui.available_width();
@@ -4354,8 +4466,8 @@ fn dock_panel<R>(ui: &mut egui::Ui, focused: bool, add: impl FnOnce(&mut egui::U
         .stroke(Stroke::new(1.0, if focused { p.accent } else { p.border }))
         .corner_radius(CornerRadius::same(theme::RADIUS_PANEL))
         .show(ui, |ui| {
-            // Fill vertically without feeding current width back into SidePanel min_size
-            ui.set_min_height(min_h);
+            // Lock panel frame strictly to its allocated split rect so child widgets never resize it
+            ui.set_min_size(vec2(max_w, min_h));
             ui.set_max_width(max_w);
             add(ui)
         });
@@ -4745,5 +4857,23 @@ mod tests {
         // On V2 (v_track=1), 3.0 does not overlap V1 and stays at 3.0
         let t_v2 = ed.non_overlapping_start(1, 1, false, 3.0, 2.0, 2);
         assert!((t_v2 - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn workspace_layout_preserves_user_split_ratios() {
+        let workspace = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0 + SPLITTER_GAP, 720.0 + SPLITTER_GAP));
+        let layout = compute_workspace_rects(workspace, 0.40, 0.25, 0.20);
+        assert!((layout.inspector.width() - 320.0).abs() < 1e-3);
+        assert!((layout.program.width() - 960.0).abs() < 1e-3);
+        assert!((layout.project.width() - 256.0).abs() < 1e-3);
+        assert!((layout.timeline.width() - 1024.0).abs() < 1e-3);
+        assert!((layout.timeline.height() - 288.0).abs() < 1e-3);
+        assert!((layout.program.height() - 432.0).abs() < 1e-3);
+
+        // User drags Effect Controls wider and Timeline shorter; exact ratios hold
+        let custom = compute_workspace_rects(workspace, 0.30, 0.45, 0.30);
+        assert!((custom.inspector.width() - 576.0).abs() < 1e-3);
+        assert!((custom.program.width() - 704.0).abs() < 1e-3);
+        assert!((custom.timeline.height() - 216.0).abs() < 1e-3);
     }
 }
