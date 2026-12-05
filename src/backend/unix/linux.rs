@@ -695,8 +695,8 @@ fn grab_command(area: (i32, i32, u32, u32)) -> Result<Command> {
 }
 
 pub fn screenshot(target: &CaptureTarget, region: Option<Region>, output: &Path) -> Result<()> {
-    if let CaptureTarget::Portal { .. } = target {
-        return portal::screenshot(output, region);
+    if let CaptureTarget::Portal { window } = target {
+        return portal::screenshot(output, region, *window && region.is_none());
     }
     let area = x11_area_for(target, region)?;
     let out = grab_command(area)?

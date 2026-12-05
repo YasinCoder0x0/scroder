@@ -90,6 +90,22 @@ pub fn clear_saved_source(window: bool) {
 /// Opens the system screen-sharing dialog (or silently restores the previous
 /// choice) and prepares a PipeWire video input.
 pub fn prepare(window: bool, cursor: bool, region: Option<Region>) -> Result<PreparedVideo> {
+    prepare_inner(window, cursor, region).map(|(prepared, _)| prepared)
+}
+
+/// Immediately opens the system screen or window chooser dialog, saves the
+/// restore token for subsequent recordings, and returns the chosen dimensions.
+pub fn pick_source(window: bool, cursor: bool) -> Result<(u32, u32)> {
+    clear_saved_source(window);
+    let (_prepared, size) = prepare_with_token(window, cursor, None, None)?;
+    Ok(size)
+}
+
+fn prepare_inner(
+    window: bool,
+    cursor: bool,
+    region: Option<Region>,
+) -> Result<(PreparedVideo, (u32, u32))> {
     if let Some(missing) = missing_dependencies().into_iter().next() {
         bail!("{} {}", missing.title, missing.detail);
     }
@@ -112,7 +128,7 @@ fn prepare_with_token(
     cursor: bool,
     token: Option<String>,
     region: Option<Region>,
-) -> Result<PreparedVideo> {
+) -> Result<(PreparedVideo, (u32, u32))> {
     let (ready_tx, ready_rx) = mpsc::channel::<Result<Started, String>>();
     let (cmd_tx, cmd_rx) = mpsc::channel::<PortalCommand>();
 
@@ -223,15 +239,18 @@ fn prepare_with_token(
     };
     let out_height = crop.map(|c| c.height).unwrap_or(started.height);
 
-    Ok(PreparedVideo {
-        input: VideoInput::PipeWire {
-            node_id: started.node_id,
+    Ok((
+        PreparedVideo {
+            input: VideoInput::PipeWire {
+                node_id: started.node_id,
+            },
+            crop,
+            out_height,
+            session: Some(SessionHandle::Portal(portal)),
+            warnings: Vec::new(),
         },
-        crop,
-        out_height,
-        session: Some(SessionHandle::Portal(portal)),
-        warnings: Vec::new(),
-    })
+        (started.width, started.height),
+    ))
 }
 
 /// Spawned GStreamer PipeWire capture child and dedicated Y4M output pipe.
@@ -407,11 +426,11 @@ fn png_dimensions(path: &Path) -> Option<(u32, u32)> {
     None
 }
 
-fn capture_portal_png(output: &Path) -> Result<()> {
+fn capture_portal_png(output: &Path, interactive: bool) -> Result<()> {
     let uri = pollster::block_on(async {
         let response = Screenshot::request()
-            .interactive(false)
-            .modal(false)
+            .interactive(interactive)
+            .modal(interactive)
             .send()
             .await?
             .response()?;
@@ -431,15 +450,15 @@ fn capture_portal_png(output: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Takes a screenshot through the portal (optionally cropped to `region`) and
-/// writes it to `output`.
-pub fn screenshot(output: &Path, region: Option<Region>) -> Result<()> {
+/// Takes a screenshot through the portal (optionally cropped to `region`, or
+/// opening GNOME's interactive Window/Area picker when `interactive` is true).
+pub fn screenshot(output: &Path, region: Option<Region>, interactive: bool) -> Result<()> {
     let Some(region) = region else {
-        return capture_portal_png(output);
+        return capture_portal_png(output, interactive);
     };
 
     let tmp = output.with_extension("portal-full.png");
-    capture_portal_png(&tmp)?;
+    capture_portal_png(&tmp, false)?;
     let cropped = (|| -> Result<()> {
         let (w, h) = png_dimensions(&tmp)
             .ok_or_else(|| anyhow!("could not determine screenshot size"))?;
@@ -476,7 +495,7 @@ pub fn screenshot(output: &Path, region: Option<Region>) -> Result<()> {
 pub fn grab() -> Result<PreviewFrame> {
     let tmp = std::env::temp_dir().join(format!("scroder-portal-grab-{}.png", std::process::id()));
     let res = (|| {
-        capture_portal_png(&tmp)?;
+        capture_portal_png(&tmp, false)?;
         let (w, h) = png_dimensions(&tmp)
             .ok_or_else(|| anyhow!("could not read portal screenshot dimensions"))?;
         super::decode_image(&tmp, w, h)

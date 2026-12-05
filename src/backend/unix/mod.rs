@@ -65,11 +65,16 @@ pub fn has_saved_portal_source(window: bool) -> bool {
     }
 }
 
-pub fn clear_saved_portal_source(window: bool) {
+pub fn pick_portal_source(window: bool, cursor: bool) -> Result<(u32, u32)> {
     #[cfg(target_os = "linux")]
-    portal::clear_saved_source(window);
+    {
+        portal::pick_source(window, cursor)
+    }
     #[cfg(not(target_os = "linux"))]
-    let _ = window;
+    {
+        let _ = (window, cursor);
+        bail!("portal source picker is only supported on Linux Wayland");
+    }
 }
 
 pub fn capabilities() -> Capabilities {

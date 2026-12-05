@@ -1313,8 +1313,8 @@ impl Editor {
 
         // Adobe Premiere Pro bottom row: Project + Tools Dock + Timeline
         let default_bottom_h = (total_h * 0.43).clamp(220.0, 340.0);
-        let project_default_w = (total_w * 0.25).clamp(230.0, 340.0);
-        let source_default_w = (total_w * 0.44).clamp(320.0, 580.0);
+        let project_default_w = (total_w * 0.24).clamp(210.0, 320.0);
+        let source_default_w = (total_w * 0.28).clamp(240.0, 340.0);
 
         egui::Panel::bottom("editor_timeline")
             .resizable(true)
@@ -1370,8 +1370,8 @@ impl Editor {
                 egui::Panel::left("editor_inspector")
                     .resizable(true)
                     .default_size(source_default_w)
-                    .min_size(260.0)
-                    .max_size((total_w * 0.65).max(340.0))
+                    .min_size(220.0)
+                    .max_size((total_w * 0.58).max(280.0))
                     .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin {
                         left: 0,
                         right: gap,
@@ -1724,21 +1724,18 @@ impl Editor {
         let total = self.total();
         let ctx = ui.ctx().clone();
 
-        let title = format!(
-            "Program: {}{}",
-            self.project_name(),
-            if self.dirty && !self.clips.is_empty() {
-                "*"
-            } else {
-                ""
-            }
-        );
+        let title = if self.dirty && !self.clips.is_empty() {
+            "Program*"
+        } else {
+            "Program"
+        };
 
         let mut open_proj = false;
         let mut save_proj = false;
         let mut open_export = false;
         panel_tab_bar(ui, |ui| {
-            panel_tab(ui, &title, true);
+            panel_tab(ui, title, true);
+            let show_dims = ui.available_width() > 360.0;
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 let enabled = !self.clips.is_empty() && !self.is_exporting();
                 ui.add_enabled_ui(enabled, |ui| {
@@ -1747,7 +1744,7 @@ impl Editor {
                         Some(Icon::Export),
                         "Export Media",
                         ButtonKind::Primary,
-                        108.0,
+                        104.0,
                         22.0,
                     )
                     .on_hover_text("Render sequence to MP4")
@@ -1774,12 +1771,14 @@ impl Editor {
                 if icon_button_sized(ui, Icon::Folder, open_tip, 22.0).clicked() {
                     open_proj = true;
                 }
-                let (pw, ph) = self.project_size();
-                ui.label(
-                    RichText::new(format!("{pw}×{ph} · {}fps", self.export_fps))
-                        .font(FontId::monospace(11.0))
-                        .color(p.muted_dim),
-                );
+                if show_dims {
+                    let (pw, ph) = self.project_size();
+                    ui.label(
+                        RichText::new(format!("{pw}×{ph} · {}fps", self.export_fps))
+                            .font(FontId::monospace(11.0))
+                            .color(p.muted_dim),
+                    );
+                }
                 let scale_label = if self.scale_mode == ScaleMode::Fit {
                     "Fit"
                 } else {
@@ -1984,26 +1983,38 @@ impl Editor {
                     p.muted_dim,
                 );
                 let tc_x = row.left() + 2.0;
+                let show_tot = row.width() >= 420.0;
                 ui.painter().galley(
                     pos2(tc_x, row.center().y - cur_galley.size().y / 2.0),
                     cur_galley.clone(),
                     p.timecode,
                 );
-                ui.painter().galley(
-                    pos2(
-                        tc_x + cur_galley.size().x,
-                        row.center().y - tot_galley.size().y / 2.0 + 0.5,
-                    ),
-                    tot_galley.clone(),
-                    p.muted_dim,
-                );
-                let time_w = cur_galley.size().x + tot_galley.size().x + 8.0;
+                if show_tot {
+                    ui.painter().galley(
+                        pos2(
+                            tc_x + cur_galley.size().x,
+                            row.center().y - tot_galley.size().y / 2.0 + 0.5,
+                        ),
+                        tot_galley.clone(),
+                        p.muted_dim,
+                    );
+                }
+                let time_w = cur_galley.size().x
+                    + if show_tot { tot_galley.size().x } else { 0.0 }
+                    + 8.0;
 
-                // Centered transport buttons (Premiere Program Monitor transport bar)
-                let btn_gap = 2.0;
-                let controls_w = 7.0 * 28.0 + 6.0 * btn_gap + 10.0;
+                // Centered transport buttons (adaptive width so controls never clip on narrow Program Monitor)
+                let btn_gap = 2.0f32;
+                let show_edits = row.width() >= 460.0;
+                let btn_count: f32 = if show_edits { 7.0 } else { 5.0 };
+                let controls_w: f32 = (btn_count * 28.0
+                    + (btn_count - 1.0) * btn_gap
+                    + if show_edits { 10.0 } else { 0.0 })
+                .min((row.width() - time_w - 38.0).max(120.0));
                 let centered = row.center().x - controls_w / 2.0;
-                let left = centered.max(row.left() + time_w + 8.0);
+                let left = centered
+                    .max(row.left() + time_w + 6.0)
+                    .min((row.right() - 36.0 - controls_w).max(row.left() + time_w + 4.0));
                 let controls =
                     Rect::from_min_size(pos2(left, row.top()), vec2(controls_w, row.height()));
                 let mut transport = ui.new_child(
@@ -2034,14 +2045,16 @@ impl Editor {
                     if icon_button_sized(ui, Icon::SkipEnd, "Go to end (End)", 28.0).clicked() {
                         self.seek(total);
                     }
-                    separator(ui);
-                    if icon_button_sized(ui, Icon::Marker, "Add marker (M)", 28.0).clicked() {
-                        self.add_marker();
-                    }
-                    if icon_button_sized(ui, Icon::Scissors, "Split at playhead (S)", 28.0)
-                        .clicked()
-                    {
-                        self.split();
+                    if show_edits {
+                        separator(ui);
+                        if icon_button_sized(ui, Icon::Marker, "Add marker (M)", 28.0).clicked() {
+                            self.add_marker();
+                        }
+                        if icon_button_sized(ui, Icon::Scissors, "Split at playhead (S)", 28.0)
+                            .clicked()
+                        {
+                            self.split();
+                        }
                     }
                 });
 
@@ -2115,13 +2128,17 @@ impl Editor {
         });
 
         let mut open_export = false;
+        let max_w = ui.available_width().max(180.0);
         egui::ScrollArea::vertical()
             .id_salt("inspector_scroll")
+            .min_scrolled_width(max_w)
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                ui.set_max_width(max_w);
                 egui::Frame::new()
                     .inner_margin(Margin::same(10))
                     .show(ui, |ui| {
+                        ui.set_max_width((max_w - 20.0).max(160.0));
                         if self.inspector_tab == InspectorTab::Source {
                             self.source_monitor_ui(ui);
                             return;
@@ -2574,7 +2591,19 @@ impl Editor {
         ui.add_space(8.0);
         ui.label(RichText::new("Resolution").size(11.5).color(p.muted));
         let res_opts = self.resolution_options();
-        segmented(ui, "seq_resolution", &mut self.resolution, &res_opts);
+        let res_pairs: Vec<(Resolution, &str)> = res_opts.iter().map(|(r, _, l)| (*r, *l)).collect();
+        let res_label = res_pairs
+            .iter()
+            .find(|(r, _)| *r == self.resolution)
+            .map(|(_, l)| *l)
+            .unwrap_or("Original");
+        select_enum(
+            ui,
+            "seq_resolution",
+            res_label,
+            &res_pairs,
+            &mut self.resolution,
+        );
 
         ui.add_space(8.0);
         ui.label(RichText::new("Frame Rate").size(11.5).color(p.muted));
@@ -2582,7 +2611,7 @@ impl Editor {
             ui,
             "seq_fps",
             &mut self.export_fps,
-            &[(24u32, None, "24 fps"), (30, None, "30 fps"), (60, None, "60 fps")],
+            &[(24u32, None, "24"), (30, None, "30"), (60, None, "60")],
         );
 
         ui.add_space(10.0);
@@ -2597,11 +2626,14 @@ impl Editor {
 
         ui.add_space(8.0);
         ui.label(RichText::new("Export Quality").size(11.5).color(p.muted));
-        segmented(
+        let qual_pairs: Vec<(ExportQuality, &str)> =
+            ExportQuality::ALL.iter().map(|q| (*q, q.label())).collect();
+        select_enum(
             ui,
             "seq_quality",
+            self.quality.label(),
+            &qual_pairs,
             &mut self.quality,
-            &ExportQuality::ALL.map(|q| (q, None, q.label())),
         );
 
         ui.add_space(10.0);
@@ -4315,12 +4347,16 @@ impl Editor {
 
 fn dock_panel<R>(ui: &mut egui::Ui, focused: bool, add: impl FnOnce(&mut egui::Ui) -> R) -> bool {
     let p = pal();
+    let max_w = ui.available_width();
+    let min_h = ui.available_height();
     let frame = egui::Frame::new()
         .fill(p.surface)
         .stroke(Stroke::new(1.0, if focused { p.accent } else { p.border }))
         .corner_radius(CornerRadius::same(theme::RADIUS_PANEL))
         .show(ui, |ui| {
-            ui.set_min_size(ui.available_size());
+            // Fill vertically without feeding current width back into SidePanel min_size
+            ui.set_min_height(min_h);
+            ui.set_max_width(max_w);
             add(ui)
         });
     let panel_rect = frame.response.rect;
@@ -4334,7 +4370,6 @@ fn panel_tab_bar<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> 
         .fill(p.panel_header)
         .inner_margin(Margin::symmetric(8, 3))
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
             ui.set_height(PANEL_TAB_H - 6.0);
             ui.horizontal_centered(add).inner
         });

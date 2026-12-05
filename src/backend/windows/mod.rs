@@ -630,4 +630,6 @@ pub fn has_saved_portal_source(_window: bool) -> bool {
     false
 }
 
-pub fn clear_saved_portal_source(_window: bool) {}
+pub fn pick_portal_source(_window: bool, _cursor: bool) -> Result<(u32, u32)> {
+    bail!("portal source picker is only supported on Linux Wayland");
+}
