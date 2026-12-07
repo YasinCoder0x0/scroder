@@ -6228,11 +6228,13 @@ fn drag_splitter(ui: &mut egui::Ui, id: &str, rect: Rect, vertical_bar: bool) ->
 
 fn dock_panel<R>(ui: &mut egui::Ui, focused: bool, add: impl FnOnce(&mut egui::Ui) -> R) -> bool {
     let p = pal();
+    // The slot this panel owns; the border is painted inside it so the clip
+    // rect never cuts off the right or bottom edge.
+    let outer = ui.max_rect();
     let max_w = ui.available_width();
     let min_h = ui.available_height();
-    let frame = egui::Frame::new()
+    egui::Frame::new()
         .fill(p.surface)
-        .stroke(Stroke::new(1.0, if focused { p.accent } else { p.border }))
         .corner_radius(CornerRadius::same(theme::RADIUS_PANEL))
         .show(ui, |ui| {
             // Lock panel frame strictly to its allocated split rect so child widgets never resize it
@@ -6240,7 +6242,18 @@ fn dock_panel<R>(ui: &mut egui::Ui, focused: bool, add: impl FnOnce(&mut egui::U
             ui.set_max_width(max_w);
             add(ui)
         });
-    let panel_rect = frame.response.rect;
+    let border = if focused {
+        Stroke::new(1.0, p.accent.gamma_multiply(0.5))
+    } else {
+        Stroke::new(1.0, p.border)
+    };
+    ui.painter().rect_stroke(
+        outer,
+        CornerRadius::same(theme::RADIUS_PANEL),
+        border,
+        StrokeKind::Inside,
+    );
+    let panel_rect = outer;
     ui.ctx().input(|i| {
         i.pointer.any_pressed()
             && i.pointer

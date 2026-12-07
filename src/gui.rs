@@ -25,6 +25,10 @@ use crate::theme::{self, pal};
 use crate::util;
 
 const HISTORY_PREVIEW: usize = 6;
+mod capture_ui;
+
+use capture_ui::{CardActions, CardInfo, CardRequest, CardView};
+
 const RECORDING_BAR_TITLE: &str = "Scroder recording controls";
 const PANEL_GAP: f32 = 4.0;
 const PANEL_TAB_H: f32 = 28.0;
@@ -161,7 +165,6 @@ enum LiveOutcome {
     ScreenshotSaved(PathBuf),
     ScreenshotError(String),
     Notice(String),
-    OpenEditor,
 }
 
 struct LiveCapture {
@@ -189,6 +192,10 @@ struct LiveCapture {
     bar_saved: Option<(PathBuf, f64)>,
     quit_after_stop: bool,
     outcomes: Vec<LiveOutcome>,
+    /// Changes asked for on the floating card, applied by the main window.
+    card_requests: Vec<CardRequest>,
+    /// What the floating card shows about the capture setup.
+    card: CardInfo,
 }
 
 impl Default for LiveCapture {
@@ -218,6 +225,8 @@ impl Default for LiveCapture {
             bar_saved: None,
             quit_after_stop: false,
             outcomes: Vec::new(),
+            card_requests: Vec::new(),
+            card: CardInfo::default(),
         }
     }
 }
@@ -757,6 +766,8 @@ pub struct App {
     portal_screen: Option<(u32, u32)>,
     portal_scale: f32,
     snapshot: Option<crate::snapshot::Snapshot>,
+    /// When the waiting capture card's options were last refreshed.
+    card_refresh: Instant,
 }
 
 impl App {
@@ -768,6 +779,7 @@ impl App {
         let logo_texture = load_logo_texture(&cc.egui_ctx);
 
         let mut app = Self {
+            card_refresh: Instant::now(),
             snapshot: crate::snapshot::Snapshot::from_env(),
             page: Page::Record,
             editor: Editor::new(&cc.egui_ctx),
@@ -1705,10 +1717,6 @@ impl App {
                 LiveOutcome::Notice(msg) => {
                     self.error = Some(msg);
                 }
-                LiveOutcome::OpenEditor => {
-                    self.page = Page::Edit;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                }
             }
         }
 
@@ -2186,7 +2194,7 @@ impl App {
         };
 
         studio_panel(ui, |ui| {
-            studio_tab_bar(ui, "Preview", Some(&meta));
+            studio_tab_bar(ui, "Capture Source", Some(&meta));
             egui::Frame::new()
                 .inner_margin(Margin::same(8))
                 .show(ui, |ui| {
@@ -2438,28 +2446,11 @@ impl App {
 
     fn source_toolbar(&mut self, ui: &mut egui::Ui) {
         let p = pal();
+        // What to capture: whole screen, one window or a drawn region. The
+        // choice applies to recordings and screenshots alike.
+        self.capture_mode_tiles(ui);
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
-            if self.caps.window_capture {
-                let before = self.mode;
-                segmented_sized(
-                    ui,
-                    "target_mode",
-                    &mut self.mode,
-                    &[
-                        (TargetMode::Monitor, Some(Icon::Monitor), "Display"),
-                        (TargetMode::Window, Some(Icon::Window), "Window"),
-                    ],
-                    vec2(176.0, CONTROL_H),
-                );
-                if before != self.mode
-                    && self.mode == TargetMode::Window
-                    && !self.caps.portal_source
-                {
-                    self.refresh_windows();
-                }
-            }
-
-            let mut open_picker = false;
             let mut pick_portal: Option<bool> = None;
             if self.caps.portal_source {
                 let is_window = self.mode == TargetMode::Window;
@@ -2476,26 +2467,6 @@ impl App {
                     .color(p.muted),
                 );
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if !is_window && self.caps.region_capture {
-                        let kind = if self.region_enabled {
-                            ButtonKind::Primary
-                        } else {
-                            ButtonKind::Secondary
-                        };
-                        if button_sized(ui, Some(Icon::Crop), "Region", kind, 86.0, CONTROL_H)
-                            .on_hover_text(if self.region_enabled {
-                                "Turn off Region and use full screen"
-                            } else {
-                                "Select a screen region to capture"
-                            })
-                            .clicked()
-                        {
-                            self.region_enabled = !self.region_enabled;
-                            if self.region_enabled {
-                                open_picker = true;
-                            }
-                        }
-                    }
                     let btn_label = if has_saved {
                         format!("Change {what}…")
                     } else {
@@ -2518,9 +2489,6 @@ impl App {
                 if let Some(win) = pick_portal {
                     self.start_pick_portal_source(win, ui.ctx());
                 }
-                if open_picker {
-                    self.start_region_picker(ui.ctx());
-                }
             } else {
                 match self.mode {
                     TargetMode::Monitor => {
@@ -2529,8 +2497,7 @@ impl App {
                             .get(self.selected_monitor)
                             .cloned()
                             .unwrap_or_else(|| "No displays detected".to_string());
-                        let region_reserved = if self.caps.region_capture { 96.0 } else { 0.0 };
-                        let picker_w = (ui.available_width() - 34.0 - region_reserved).max(120.0);
+                        let picker_w = (ui.available_width() - 34.0).max(120.0);
                         ui.allocate_ui_with_layout(
                             vec2(picker_w, CONTROL_H),
                             egui::Layout::left_to_right(Align::Center),
@@ -2542,21 +2509,6 @@ impl App {
                             .clicked()
                         {
                             self.refresh_sources();
-                        }
-                        if self.caps.region_capture {
-                            let kind = if self.region_enabled {
-                                ButtonKind::Primary
-                            } else {
-                                ButtonKind::Secondary
-                            };
-                            if button_sized(ui, Some(Icon::Crop), "Region", kind, 86.0, CONTROL_H)
-                                .clicked()
-                            {
-                                self.region_enabled = !self.region_enabled;
-                                if self.region_enabled {
-                                    open_picker = true;
-                                }
-                            }
                         }
                     }
                     TargetMode::Window => {
@@ -2579,9 +2531,6 @@ impl App {
                             self.refresh_windows();
                         }
                     }
-                }
-                if open_picker {
-                    self.start_region_picker(ui.ctx());
                 }
             }
         });
@@ -2682,7 +2631,7 @@ impl App {
     fn mixer_panel(&mut self, ui: &mut egui::Ui) {
         let p = pal();
         studio_panel(ui, |ui| {
-            studio_tab_bar(ui, "Audio & Camera Mixer", None);
+            studio_tab_bar(ui, "Inputs", None);
             egui::Frame::new()
                 .inner_margin(Margin::same(8))
                 .show(ui, |ui| {
@@ -2833,7 +2782,7 @@ impl App {
     fn settings_panel(&mut self, ui: &mut egui::Ui) {
         let p = pal();
         studio_panel(ui, |ui| {
-            studio_tab_bar(ui, "Capture Settings", None);
+            studio_tab_bar(ui, "Recording Settings", None);
             egui::Frame::new()
                 .inner_margin(Margin::same(10))
                 .show(ui, |ui| {
@@ -2976,7 +2925,7 @@ impl App {
         };
 
         studio_panel(ui, |ui| {
-            studio_tab_bar(ui, "Controls", None);
+            studio_tab_bar(ui, "Record", None);
             egui::Frame::new()
                 .inner_margin(Margin::same(10))
                 .show(ui, |ui| {
@@ -3156,12 +3105,12 @@ impl App {
         let card_ready = self.live.lock().ready.is_some();
         ui.add_enabled_ui(!blocked, |ui| {
             let rec_label = if card_ready {
-                "Show Recorder Card"
+                "Show Capture Card"
             } else {
-                "Recorder"
+                "New Recording"
             };
-            if studio_record_action(ui, rec_label, 36.0)
-                .on_hover_text("Open the floating recorder card to start capture")
+            if studio_record_action(ui, rec_label, 44.0)
+                .on_hover_text("Open the capture card to choose what to record and start (F9)")
                 .clicked()
             {
                 open_card = true;
@@ -3177,7 +3126,7 @@ impl App {
                 Some(Icon::Screenshot),
                 shot_label,
                 ButtonKind::Secondary,
-                30.0,
+                34.0,
             )
             .clicked()
             {
@@ -3621,7 +3570,7 @@ impl App {
     fn destination_panel(&mut self, ui: &mut egui::Ui) {
         let p = pal();
         studio_panel(ui, |ui| {
-            studio_tab_bar(ui, "Output Paths", None);
+            studio_tab_bar(ui, "Save Locations", None);
             egui::Frame::new()
                 .inner_margin(Margin::same(8))
                 .show(ui, |ui| {
@@ -3968,7 +3917,7 @@ impl App {
             .iter()
             .find(|m| m.primary)
             .or_else(|| self.monitors.first());
-        let size = vec2(604.0, 112.0);
+        let size = capture_ui::CARD_SIZE;
         let position = primary
             .map(|m| {
                 let (x, y) = m.logical_position();
@@ -3979,7 +3928,8 @@ impl App {
         let builder = egui::ViewportBuilder::default()
             .with_title(RECORDING_BAR_TITLE)
             .with_decorations(false)
-            .with_resizable(true)
+            .with_resizable(false)
+            .with_transparent(true)
             .with_min_inner_size(size)
             .with_always_on_top()
             .with_taskbar(true)
@@ -4118,654 +4068,95 @@ impl App {
                 )
             };
 
-            let maximized = bctx.input(|i| i.viewport().maximized.unwrap_or(false));
-            let mut do_start_rec = false;
-            let mut do_restart = false;
-            let mut do_pause = false;
-            let mut do_stop = false;
-            let mut do_shot = false;
-            let mut do_open_editor = false;
-            let mut do_minimize_bar = false;
-            let mut do_maximize_bar = false;
-            let mut do_close_bar = false;
-            let mut do_show_root = false;
-            let mut do_cancel_cd = false;
-            let mut open_saved: Option<(PathBuf, bool)> = None;
-            let mut dismiss_saved = false;
+            let view = if let Some((elapsed, paused, size, fps)) = rec_snap {
+                CardView::Recording {
+                    elapsed,
+                    paused,
+                    size,
+                    fps,
+                }
+            } else if let Some(secs) = countdown_secs {
+                CardView::Countdown(secs)
+            } else if restarting {
+                CardView::Busy {
+                    title: "Restarting recording…",
+                    detail: "Discarding this take and starting again",
+                }
+            } else if stopping {
+                CardView::Busy {
+                    title: "Saving recording…",
+                    detail: "Finishing the video and opening the editor",
+                }
+            } else if starting {
+                CardView::Busy {
+                    title: if portal_mode {
+                        "Waiting for screen sharing…"
+                    } else {
+                        "Starting capture…"
+                    },
+                    detail: if portal_mode {
+                        "Choose a screen or window in the system dialog"
+                    } else {
+                        "Preparing the encoder and audio"
+                    },
+                }
+            } else if let Some((summary, fps)) = ready_snap {
+                CardView::Ready { summary, fps }
+            } else if let Some((path, _)) = &saved_snap {
+                CardView::Saved {
+                    name: file_name(path),
+                }
+            } else {
+                CardView::Busy {
+                    title: "Preparing…",
+                    detail: "",
+                }
+            };
+            let info = live.lock().card.clone();
+            let logo_id = egui::Id::NULL.with("capture-card-logo");
+            let logo = match bctx.data(|d| d.get_temp::<egui::TextureHandle>(logo_id)) {
+                Some(logo) => logo,
+                None => {
+                    let logo = load_logo_texture(bctx);
+                    bctx.data_mut(|d| d.insert_temp(logo_id, logo.clone()));
+                    logo
+                }
+            };
 
-            const BAR_HEADER_H: f32 = 26.0;
-            const BAR_TILE_SIZE: Vec2 = vec2(80.0, 62.0);
-
+            let mut acts = CardActions::default();
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(bctx, |ui| {
-                    let p = pal();
                     let rect = ui.ctx().content_rect();
-
-                    // Camtasia-inspired dark charcoal floating card
-                    ui.painter().rect(
-                        rect,
-                        CornerRadius::same(if maximized { 0 } else { 6 }),
-                        p.panel_top,
-                        Stroke::new(1.0, p.border_hi),
-                        StrokeKind::Inside,
-                    );
-
-                    // Small draggable header bar with Exit, Minimize, and Maximize/Restore icons
-                    let header_rect =
-                        Rect::from_min_size(rect.min, vec2(rect.width(), BAR_HEADER_H));
-                    ui.painter().rect_filled(
-                        header_rect,
-                        CornerRadius {
-                            nw: if maximized { 0 } else { 6 },
-                            ne: if maximized { 0 } else { 6 },
-                            sw: 0,
-                            se: 0,
-                        },
-                        p.panel_header,
-                    );
-                    ui.painter().line_segment(
-                        [header_rect.left_bottom(), header_rect.right_bottom()],
-                        Stroke::new(1.0, p.border_soft),
-                    );
-
-                    let ctrls_w = 3.0 * 30.0 + 4.0;
-                    let header_drag_rect = Rect::from_min_max(
-                        header_rect.min,
-                        pos2((header_rect.right() - ctrls_w).max(header_rect.left() + 80.0), header_rect.bottom()),
-                    );
-                    let header_drag = ui.interact(
-                        header_drag_rect,
-                        ui.scope_id().with("bar-header-drag"),
-                        Sense::click_and_drag(),
-                    );
-                    if header_drag.hovered() {
-                        ui.ctx().set_cursor_icon(CursorIcon::Grab);
-                    }
-                    if header_drag.drag_started() {
-                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                    }
-                    if header_drag.double_clicked() {
-                        do_maximize_bar = true;
-                    }
-
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(header_rect), |ui| {
-                        ui.horizontal_centered(|ui| {
-                            ui.add_space(10.0);
-                            let (dot, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                            ui.painter().circle_filled(
-                                dot.center(),
-                                3.5,
-                                if rec_snap.is_some() {
-                                    Color32::from_rgb(239, 68, 68)
-                                } else {
-                                    p.accent
-                                },
-                            );
-                            ui.add_space(2.0);
-                            ui.label(
-                                RichText::new(RECORDING_BAR_TITLE)
-                                    .size(11.0)
-                                    .family(theme::bold())
-                                    .color(p.text_soft),
-                            );
-                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 0.0;
-                                if bar_ctrl_button(
-                                    ui,
-                                    Icon::Close,
-                                    if rec_snap.is_some() {
-                                        "Stop and close recorder"
-                                    } else {
-                                        "Close recorder card"
-                                    },
-                                    true,
-                                )
-                                .clicked()
-                                {
-                                    do_close_bar = true;
-                                }
-                                if bar_ctrl_button(
-                                    ui,
-                                    if maximized {
-                                        Icon::WinRestore
-                                    } else {
-                                        Icon::WinMaximize
-                                    },
-                                    if maximized { "Restore" } else { "Maximize" },
-                                    false,
-                                )
-                                .clicked()
-                                {
-                                    do_maximize_bar = true;
-                                }
-                                if bar_ctrl_button(
-                                    ui,
-                                    Icon::WinMinimize,
-                                    "Minimize floating card",
-                                    false,
-                                )
-                                .clicked()
-                                {
-                                    do_minimize_bar = true;
-                                }
-                            });
-                        });
-                    });
-
-                    // Body region below the small header
-                    let body_rect = Rect::from_min_max(
-                        pos2(rect.left(), header_rect.bottom()),
-                        rect.max,
-                    );
-                    let right_cluster_w = if rec_snap.is_some() {
-                        4.0 * BAR_TILE_SIZE.x + 3.0 * 6.0 + 24.0
-                    } else if ready_snap.is_some() || saved_snap.is_some() {
-                        3.0 * BAR_TILE_SIZE.x + 2.0 * 6.0 + 24.0
-                    } else {
-                        BAR_TILE_SIZE.x + 24.0
-                    };
-                    let divider_x =
-                        (body_rect.right() - right_cluster_w).max(body_rect.left() + 140.0);
-                    let drag_rect =
-                        Rect::from_min_max(body_rect.min, pos2(divider_x, body_rect.max.y));
-                    let drag = ui.interact(
-                        drag_rect,
-                        ui.scope_id().with("bar-drag"),
-                        Sense::click_and_drag(),
-                    );
-                    if drag.hovered() {
-                        ui.ctx().set_cursor_icon(CursorIcon::Grab);
-                    }
-                    if drag.drag_started() {
-                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                    }
-
-                    let inner = body_rect.shrink2(vec2(12.0, 10.0));
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
-                        if let Some((elapsed, paused, file_size, fps)) = rec_snap {
-                            ui.horizontal_centered(|ui| {
-                                ui.spacing_mut().item_spacing.x = 0.0;
-
-                                // Left zone: 6-dot drag grip + large timer & telemetry
-                                let left_w = (divider_x - inner.left() - 8.0).max(160.0);
-                                ui.allocate_ui_with_layout(
-                                    vec2(left_w, inner.height()),
-                                    egui::Layout::left_to_right(Align::Center),
-                                    |ui| {
-                                        paint_drag_grip(ui);
-                                        ui.add_space(6.0);
-
-                                        ui.vertical(|ui| {
-                                            ui.spacing_mut().item_spacing.y = 3.0;
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 7.0;
-                                                let pulse = (ui.ctx().input(|i| i.time) * 2.2)
-                                                    .sin()
-                                                    * 0.5
-                                                    + 0.5;
-                                                let (dot, _) = ui.allocate_exact_size(
-                                                    Vec2::splat(13.0),
-                                                    Sense::hover(),
-                                                );
-                                                let dot_color = if paused {
-                                                    p.caution
-                                                } else {
-                                                    Color32::from_rgb(239, 68, 68)
-                                                        .gamma_multiply(0.55 + 0.45 * pulse as f32)
-                                                };
-                                                ui.painter().circle_filled(
-                                                    dot.center(),
-                                                    5.5,
-                                                    dot_color,
-                                                );
-                                                ui.label(
-                                                    RichText::new(fmt_duration(elapsed))
-                                                        .font(FontId::monospace(24.0))
-                                                        .family(theme::bold())
-                                                        .color(if paused {
-                                                            Color32::from_rgb(175, 178, 188)
-                                                        } else {
-                                                            Color32::WHITE
-                                                        }),
-                                                );
-                                                ui.label(
-                                                    RichText::new(if paused {
-                                                        "PAUSED"
-                                                    } else {
-                                                        "REC"
-                                                    })
-                                                    .size(11.5)
-                                                    .family(theme::bold())
-                                                    .color(if paused {
-                                                        p.caution
-                                                    } else {
-                                                        Color32::from_rgb(239, 68, 68)
-                                                    }),
-                                                );
-                                            });
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 7.0;
-                                                let meta = if fps >= 1.0 {
-                                                    format!("{fps:.0} fps · {file_size}")
-                                                } else {
-                                                    format!("Live · {file_size}")
-                                                };
-                                                ui.label(
-                                                    RichText::new(meta)
-                                                        .font(FontId::monospace(12.0))
-                                                        .color(Color32::from_rgb(168, 172, 184)),
-                                                );
-                                                paint_audio_badges(ui, audio_sys, audio_mic);
-                                            });
-                                        });
-                                    },
-                                );
-
-                                // Vertical divider
-                                ui.painter().line_segment(
-                                    [
-                                        pos2(divider_x, body_rect.top() + 12.0),
-                                        pos2(divider_x, body_rect.bottom() - 12.0),
-                                    ],
-                                    Stroke::new(1.0, Color32::from_rgb(52, 54, 62)),
-                                );
-
-                                // Right zone: uniform-size tool tiles
-                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-
-                                    if camtasia_tile_button(
-                                        ui,
-                                        Icon::Stop,
-                                        "Stop",
-                                        Color32::from_rgb(239, 68, 68),
-                                        None,
-                                        None,
-                                        BAR_TILE_SIZE,
-                                    )
-                                    .on_hover_text("Stop capture and open Video Editor (F9)")
-                                    .clicked()
-                                    {
-                                        do_stop = true;
-                                    }
-
-                                    let (p_icon, p_label, p_tip, p_icon_color, p_bg, p_border) =
-                                        if paused {
-                                            (
-                                                Icon::Play,
-                                                "Resume",
-                                                "Resume recording (F10)",
-                                                Color32::from_rgb(74, 222, 128),
-                                                Some(Color32::from_rgb(24, 52, 36)),
-                                                Some(Color32::from_rgb(34, 197, 94)),
-                                            )
-                                        } else {
-                                            (
-                                                Icon::Pause,
-                                                "Pause",
-                                                "Pause recording (F10)",
-                                                Color32::WHITE,
-                                                None,
-                                                None,
-                                            )
-                                        };
-                                    if camtasia_tile_button(
-                                        ui,
-                                        p_icon,
-                                        p_label,
-                                        p_icon_color,
-                                        p_border,
-                                        p_bg,
-                                        BAR_TILE_SIZE,
-                                    )
-                                    .on_hover_text(p_tip)
-                                    .clicked()
-                                    {
-                                        do_pause = true;
-                                    }
-
-                                    if camtasia_tile_button(
-                                        ui,
-                                        Icon::Refresh,
-                                        "Re-rec",
-                                        p.caution,
-                                        None,
-                                        None,
-                                        BAR_TILE_SIZE,
-                                    )
-                                    .on_hover_text("Discard current take and restart recording")
-                                    .clicked()
-                                    {
-                                        do_restart = true;
-                                    }
-
-                                    if camtasia_tile_button(
-                                        ui,
-                                        Icon::Screenshot,
-                                        "Shot",
-                                        Color32::from_rgb(228, 228, 234),
-                                        None,
-                                        None,
-                                        BAR_TILE_SIZE,
-                                    )
-                                    .on_hover_text("Take Screenshot (F11)")
-                                    .clicked()
-                                    {
-                                        do_shot = true;
-                                    }
-                                });
-                            });
-                        } else if let Some(secs) = countdown_secs {
-                            ui.horizontal_centered(|ui| {
-                                let (dot, _) =
-                                    ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                                ui.painter().circle_filled(dot.center(), 6.0, p.caution);
-                                ui.label(
-                                    RichText::new("Starting recording in")
-                                        .size(15.0)
-                                        .family(theme::bold())
-                                        .color(Color32::WHITE),
-                                );
-                                ui.label(
-                                    RichText::new(format!("{secs}"))
-                                        .font(FontId::monospace(28.0))
-                                        .family(theme::bold())
-                                        .color(p.caution),
-                                );
-                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                    if camtasia_tile_button(
-                                        ui,
-                                        Icon::Close,
-                                        "Cancel",
-                                        Color32::WHITE,
-                                        None,
-                                        None,
-                                        BAR_TILE_SIZE,
-                                    )
-                                    .on_hover_text("Cancel countdown (Esc)")
-                                    .clicked()
-                                    {
-                                        do_cancel_cd = true;
-                                    }
-                                });
-                            });
-                        } else if restarting {
-                            ui.horizontal_centered(|ui| {
-                                ui.add(egui::Spinner::new().size(24.0).color(p.caution));
-                                ui.add_space(10.0);
-                                ui.vertical(|ui| {
-                                    ui.label(
-                                        RichText::new("Restarting Recording…")
-                                            .size(15.0)
-                                            .family(theme::bold())
-                                            .color(Color32::WHITE),
-                                    );
-                                    ui.label(
-                                        RichText::new("Discarding previous take and starting fresh")
-                                            .size(12.5)
-                                            .color(Color32::from_rgb(168, 172, 184)),
-                                    );
-                                });
-                            });
-                        } else if stopping {
-                            ui.horizontal_centered(|ui| {
-                                ui.add(egui::Spinner::new().size(24.0).color(p.accent_hi));
-                                ui.add_space(10.0);
-                                ui.vertical(|ui| {
-                                    ui.label(
-                                        RichText::new("Saving Recording…")
-                                            .size(15.0)
-                                            .family(theme::bold())
-                                            .color(Color32::WHITE),
-                                    );
-                                    ui.label(
-                                        RichText::new("Finalizing MP4 and opening Video Editor")
-                                            .size(12.5)
-                                            .color(Color32::from_rgb(168, 172, 184)),
-                                    );
-                                });
-                            });
-                        } else if starting {
-                            ui.horizontal_centered(|ui| {
-                                ui.add(egui::Spinner::new().size(24.0).color(p.accent_hi));
-                                ui.add_space(10.0);
-                                ui.vertical(|ui| {
-                                    ui.label(
-                                        RichText::new(if portal_mode {
-                                            "Waiting for Screen Share…"
-                                        } else {
-                                            "Starting Capture…"
-                                        })
-                                        .size(15.0)
-                                        .family(theme::bold())
-                                        .color(Color32::WHITE),
-                                    );
-                                    ui.label(
-                                        RichText::new(if portal_mode {
-                                            "Select a display or window in the system dialog"
-                                        } else {
-                                            "Initializing video encoder and audio capture"
-                                        })
-                                        .size(12.5)
-                                        .color(Color32::from_rgb(168, 172, 184)),
-                                    );
-                                });
-                            });
-                        } else if let Some((source_name, target_fps)) = ready_snap {
-                            ui.horizontal_centered(|ui| {
-                                ui.spacing_mut().item_spacing.x = 0.0;
-                                let left_w = (divider_x - inner.left() - 8.0).max(160.0);
-                                ui.allocate_ui_with_layout(
-                                    vec2(left_w, inner.height()),
-                                    egui::Layout::left_to_right(Align::Center),
-                                    |ui| {
-                                        paint_drag_grip(ui);
-                                        ui.add_space(6.0);
-                                        ui.vertical(|ui| {
-                                            ui.spacing_mut().item_spacing.y = 3.0;
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 7.0;
-                                                let (dot, _) = ui.allocate_exact_size(
-                                                    Vec2::splat(13.0),
-                                                    Sense::hover(),
-                                                );
-                                                ui.painter().circle_filled(
-                                                    dot.center(),
-                                                    5.0,
-                                                    p.success,
-                                                );
-                                                ui.label(
-                                                    RichText::new("00:00")
-                                                        .font(FontId::monospace(24.0))
-                                                        .family(theme::bold())
-                                                        .color(Color32::from_rgb(205, 208, 218)),
-                                                );
-                                                ui.label(
-                                                    RichText::new("READY")
-                                                        .size(11.5)
-                                                        .family(theme::bold())
-                                                        .color(p.success_text),
-                                                );
-                                            });
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 7.0;
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(format!(
-                                                            "{target_fps} fps · {source_name}"
-                                                        ))
-                                                        .size(12.0)
-                                                        .color(Color32::from_rgb(168, 172, 184)),
-                                                    )
-                                                    .truncate(),
-                                                );
-                                                paint_audio_badges(ui, audio_sys, audio_mic);
-                                            });
-                                        });
-                                    },
-                                );
-
-                                ui.painter().line_segment(
-                                    [
-                                        pos2(divider_x, body_rect.top() + 12.0),
-                                        pos2(divider_x, body_rect.bottom() - 12.0),
-                                    ],
-                                    Stroke::new(1.0, Color32::from_rgb(52, 54, 62)),
-                                );
-
-                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-
-                                    if camtasia_tile_button(
-                                        ui,
-                                        Icon::Edit,
-                                        "Editor",
-                                        p.accent_hi,
-                                        None,
-                                        None,
-                                        BAR_TILE_SIZE,
-                                    )
-                                    .on_hover_text("Open Video Editor")
-                                    .clicked()
-                                    {
-                                        do_open_editor = true;
-                                    }
-
-                                    if camtasia_tile_button(
-                                        ui,
-                                        Icon::Record,
-                                        "Record",
-                                        Color32::from_rgb(239, 68, 68),
-                                        None,
-                                        None,
-                                        BAR_TILE_SIZE,
-                                    )
-                                    .on_hover_text("Start recording (F9)")
-                                    .clicked()
-                                    {
-                                        do_start_rec = true;
-                                    }
-
-                                    if camtasia_tile_button(
-                                        ui,
-                                        Icon::Screenshot,
-                                        "Shot",
-                                        Color32::from_rgb(228, 228, 234),
-                                        None,
-                                        None,
-                                        BAR_TILE_SIZE,
-                                    )
-                                    .on_hover_text("Take Screenshot (F11)")
-                                    .clicked()
-                                    {
-                                        do_shot = true;
-                                    }
-                                });
-                            });
-                        } else if let Some((path, _dur)) = saved_snap {
-                            ui.horizontal_centered(|ui| {
-                                let (ic, _) =
-                                    ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
-                                icons::paint(ui.painter(), ic, Icon::Check, p.success_text);
-                                ui.add_space(6.0);
-                                ui.vertical(|ui| {
-                                    ui.label(
-                                        RichText::new("Recording Saved · Ready in Editor")
-                                            .size(14.0)
-                                            .family(theme::bold())
-                                            .color(p.success_text),
-                                    );
-                                    ui.label(
-                                        RichText::new(file_name(&path))
-                                            .size(12.0)
-                                            .color(Color32::from_rgb(175, 178, 188)),
-                                    );
-                                });
-                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    if camtasia_tile_button(
-                                        ui,
-                                        Icon::Close,
-                                        "Close",
-                                        Color32::WHITE,
-                                        None,
-                                        None,
-                                        BAR_TILE_SIZE,
-                                    )
-                                    .clicked()
-                                    {
-                                        dismiss_saved = true;
-                                    }
-                                    if camtasia_tile_button(
-                                        ui,
-                                        Icon::Folder,
-                                        "Folder",
-                                        Color32::WHITE,
-                                        None,
-                                        None,
-                                        BAR_TILE_SIZE,
-                                    )
-                                    .clicked()
-                                    {
-                                        open_saved = Some((path.clone(), true));
-                                    }
-                                    if camtasia_tile_button(
-                                        ui,
-                                        Icon::Edit,
-                                        "Edit",
-                                        p.accent_hi,
-                                        None,
-                                        None,
-                                        BAR_TILE_SIZE,
-                                    )
-                                    .clicked()
-                                    {
-                                        do_show_root = true;
-                                        dismiss_saved = true;
-                                    }
-                                });
-                            });
-                        }
-                    });
+                    acts = capture_ui::card(ui, rect, &view, &info, (audio_sys, audio_mic), &logo);
                 });
 
-            if do_start_rec {
+            if let Some(request) = acts.request {
+                live.lock().card_requests.push(request);
+                bctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
+            if acts.start {
                 live_begin_from_ready(&live);
             }
-            if do_restart {
+            if acts.restart {
                 live_restart(&live);
             }
-            if do_pause {
+            if acts.pause {
                 live_toggle_pause(&live);
             }
-            if do_stop {
+            if acts.stop {
                 live_stop(&live);
             }
-            if do_shot {
+            if acts.shot {
                 live_screenshot(&live, None);
             }
-            if do_cancel_cd {
+            if acts.cancel_countdown {
                 live.lock().countdown = None;
             }
-            if do_open_editor {
-                {
-                    let mut l = live.lock();
-                    l.ready = None;
-                    l.bar_saved = None;
-                    l.outcomes.push(LiveOutcome::OpenEditor);
-                }
-                bctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                bctx.request_repaint_of(egui::ViewportId::ROOT);
-                return;
-            }
-            if do_minimize_bar {
+            if acts.minimize {
                 bctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             }
-            if do_maximize_bar {
-                bctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
-            }
-            if do_close_bar {
+            if acts.close {
                 let active_rec = {
                     let mut l = live.lock();
                     if l.recording.is_some() {
@@ -4785,7 +4176,8 @@ impl App {
                     return;
                 }
             }
-            if do_show_root {
+            let mut dismiss_saved = acts.dismiss;
+            if acts.edit {
                 live.lock().root_minimized = false;
                 bctx.send_viewport_cmd_to(
                     egui::ViewportId::ROOT,
@@ -4793,12 +4185,11 @@ impl App {
                 );
                 bctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
                 bctx.request_repaint_of(egui::ViewportId::ROOT);
+                dismiss_saved = true;
             }
-            if let Some((path, reveal)) = open_saved {
-                if reveal {
-                    let _ = shell::reveal_path(&path);
-                } else {
-                    let _ = shell::open_path(&path);
+            if acts.reveal {
+                if let Some((path, _)) = &saved_snap {
+                    let _ = shell::reveal_path(path);
                 }
                 dismiss_saved = true;
             }
@@ -4981,7 +4372,10 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.drive_region_picker(&ctx);
+        self.sync_capture_card(&ctx);
         self.recording_bar(&ctx);
+        let card_info = self.live.lock().card.clone();
+        capture_ui::snapshot_preview(ui, &card_info);
         if cfg!(not(target_os = "macos")) {
             handle_window_resize(&ctx);
         }
@@ -5100,7 +4494,7 @@ fn studio_panel<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R
     let p = pal();
     egui::Frame::new()
         .fill(p.surface)
-        .corner_radius(CornerRadius::same(theme::RADIUS_PANEL))
+        .corner_radius(CornerRadius::same(8))
         .stroke(Stroke::new(1.0, p.border))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -5109,18 +4503,30 @@ fn studio_panel<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R
         .inner
 }
 
+/// A section header: a short accent mark, the title, and optional details on
+/// the right.
 fn studio_tab_bar(ui: &mut egui::Ui, title: &str, right_meta: Option<&str>) {
     let p = pal();
     let frame = egui::Frame::new()
-        .fill(p.panel_header)
-        .inner_margin(Margin::symmetric(10, 4))
+        .fill(p.panel_top)
+        .corner_radius(CornerRadius {
+            nw: 8,
+            ne: 8,
+            sw: 0,
+            se: 0,
+        })
+        .inner_margin(Margin::symmetric(12, 6))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.set_height(PANEL_TAB_H - 8.0);
+            ui.set_height(PANEL_TAB_H - 6.0);
             ui.horizontal_centered(|ui| {
+                let (mark, _) = ui.allocate_exact_size(vec2(3.0, 12.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(mark, CornerRadius::same(1), p.accent);
+                ui.add_space(4.0);
                 ui.label(
                     RichText::new(title)
-                        .size(12.0)
+                        .size(12.5)
                         .family(theme::bold())
                         .color(p.text),
                 );
@@ -5128,7 +4534,7 @@ fn studio_tab_bar(ui: &mut egui::Ui, title: &str, right_meta: Option<&str>) {
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
                             RichText::new(meta)
-                                .font(FontId::monospace(11.0))
+                                .font(FontId::monospace(10.5))
                                 .color(p.muted),
                         );
                     });
@@ -5149,15 +4555,25 @@ fn panel_header_with_action(
 ) {
     let p = pal();
     let frame = egui::Frame::new()
-        .fill(p.panel_header)
-        .inner_margin(Margin::symmetric(10, 3))
+        .fill(p.panel_top)
+        .corner_radius(CornerRadius {
+            nw: 8,
+            ne: 8,
+            sw: 0,
+            se: 0,
+        })
+        .inner_margin(Margin::symmetric(12, 6))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.set_height(PANEL_TAB_H - 6.0);
             ui.horizontal_centered(|ui| {
+                let (mark, _) = ui.allocate_exact_size(vec2(3.0, 12.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(mark, CornerRadius::same(1), p.accent);
+                ui.add_space(4.0);
                 ui.label(
                     RichText::new(title)
-                        .size(12.0)
+                        .size(12.5)
                         .family(theme::bold())
                         .color(p.text),
                 );
@@ -5276,32 +4692,28 @@ fn studio_record_action(ui: &mut egui::Ui, label: &str, height: f32) -> egui::Re
         ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
     let enabled = ui.is_enabled();
     let hovered = response.hovered() && enabled;
-    let (fill, stroke, fg) = if !enabled {
-        (p.surface_elevated, p.border_soft, p.muted_dim)
+    let fill = if !enabled {
+        p.surface_elevated
     } else if hovered {
-        (p.danger_hi, p.danger_hi, Color32::WHITE)
+        p.danger_hi
     } else {
-        (p.danger, p.danger, Color32::WHITE)
+        p.danger
     };
-    ui.painter().rect(
-        rect,
-        CornerRadius::same(theme::RADIUS),
-        fill,
-        Stroke::new(1.0, stroke),
-        StrokeKind::Inside,
-    );
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(8), fill);
+    let fg = if enabled { Color32::WHITE } else { p.muted_dim };
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), FontId::new(13.0, theme::bold()), fg);
-    let total_w = 14.0 + galley.size().x;
+        .layout_no_wrap(label.to_string(), FontId::new(14.0, theme::bold()), fg);
+    let ring = 9.0;
+    let total_w = ring * 2.0 + 10.0 + galley.size().x;
     let start_x = rect.center().x - total_w / 2.0;
-    ui.painter().circle_filled(
-        pos2(start_x + 4.0, rect.center().y),
-        4.5,
-        if enabled { Color32::WHITE } else { p.muted_dim },
-    );
+    let dot = pos2(start_x + ring, rect.center().y);
+    ui.painter()
+        .circle_stroke(dot, ring, Stroke::new(1.5, fg.gamma_multiply(0.85)));
+    ui.painter().circle_filled(dot, ring * 0.5, fg);
     ui.painter().galley(
-        pos2(start_x + 14.0, rect.center().y - galley.size().y / 2.0),
+        pos2(start_x + ring * 2.0 + 10.0, rect.center().y - galley.size().y / 2.0),
         galley,
         fg,
     );
@@ -5429,15 +4841,6 @@ fn window_ctrl_button_sized(
         fg,
     );
     response.on_hover_text(tooltip)
-}
-
-fn bar_ctrl_button(
-    ui: &mut egui::Ui,
-    icon: Icon,
-    tooltip: &str,
-    close: bool,
-) -> egui::Response {
-    window_ctrl_button_sized(ui, icon, tooltip, close, vec2(30.0, 26.0), 10.5)
 }
 
 fn window_ctrl_button(
@@ -5713,127 +5116,6 @@ pub(crate) fn wide_button(
     height: f32,
 ) -> egui::Response {
     button_sized(ui, icon, label, kind, ui.available_width(), height)
-}
-
-fn paint_drag_grip(ui: &mut egui::Ui) {
-    let (grip, _) = ui.allocate_exact_size(vec2(12.0, 32.0), Sense::hover());
-    for row in 0..3 {
-        for col in 0..2 {
-            let pt = pos2(
-                grip.left() + 3.0 + col as f32 * 5.0,
-                grip.center().y - 6.0 + row as f32 * 6.0,
-            );
-            ui.painter()
-                .circle_filled(pt, 1.3, Color32::from_rgb(92, 95, 108));
-        }
-    }
-}
-
-fn paint_audio_badges(ui: &mut egui::Ui, audio_sys: bool, audio_mic: bool) {
-    let p = pal();
-    let (sr, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-    icons::paint(
-        ui.painter(),
-        sr,
-        Icon::Speaker,
-        if audio_sys { p.accent_hi } else { p.muted_dim },
-    );
-    let (mr, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-    icons::paint(
-        ui.painter(),
-        mr,
-        Icon::Microphone,
-        if audio_mic { p.accent_hi } else { p.muted_dim },
-    );
-}
-
-fn camtasia_tile_button(
-    ui: &mut egui::Ui,
-    icon: Icon,
-    label: &str,
-    icon_color: Color32,
-    border_hover: Option<Color32>,
-    bg_override: Option<Color32>,
-    size: Vec2,
-) -> egui::Response {
-    let p = pal();
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    let enabled = ui.is_enabled();
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
-    let hovered = response.hovered() && enabled;
-    let down = response.is_pointer_button_down_on() && enabled;
-
-    let fill = if !enabled {
-        p.surface
-    } else if down {
-        p.input_bg
-    } else if let Some(bg) = bg_override {
-        if hovered {
-            bg.gamma_multiply(1.18)
-        } else {
-            bg
-        }
-    } else if hovered {
-        Color32::from_rgb(52, 54, 64)
-    } else {
-        Color32::from_rgb(38, 40, 48)
-    };
-    let stroke_color = if !enabled {
-        p.border_soft
-    } else if hovered {
-        border_hover.unwrap_or(p.border_hi)
-    } else {
-        Color32::from_rgb(62, 65, 76)
-    };
-
-    ui.painter().rect(
-        rect,
-        CornerRadius::same(5),
-        fill,
-        Stroke::new(1.0, stroke_color),
-        StrokeKind::Inside,
-    );
-    focus_ring(ui, &response, rect, 5);
-    if hovered {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-
-    let shift = if down { 1.0 } else { 0.0 };
-    if label.is_empty() {
-        icons::paint(
-            ui.painter(),
-            Rect::from_center_size(rect.center() + vec2(0.0, shift), Vec2::splat(20.0)),
-            icon,
-            if enabled { icon_color } else { p.muted_dim },
-        );
-    } else {
-        let icon_center = pos2(rect.center().x, rect.top() + rect.height() * 0.36 + shift);
-        icons::paint(
-            ui.painter(),
-            Rect::from_center_size(icon_center, Vec2::splat(22.0)),
-            icon,
-            if enabled { icon_color } else { p.muted_dim },
-        );
-        let text_color = if enabled {
-            Color32::WHITE
-        } else {
-            p.muted_dim
-        };
-        let galley = ui.painter().layout_no_wrap(
-            label.to_string(),
-            FontId::new(13.0, theme::bold()),
-            text_color,
-        );
-        ui.painter().galley(
-            pos2(
-                rect.center().x - galley.size().x / 2.0,
-                rect.bottom() - 13.0 - galley.size().y / 2.0 + shift,
-            ),
-            galley,
-            text_color,
-        );
-    }
-    response
 }
 
 fn paint_button(
