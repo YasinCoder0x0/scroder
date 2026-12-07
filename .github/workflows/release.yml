@@ -102,7 +102,9 @@ jobs:
 
   macos:
     name: macOS (universal .dmg)
-    runs-on: macos-14
+    # Apple Silicon runner; Intel slices are cross-compiled. GitHub retires
+    # versioned macOS images over time, so follow the current one.
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
