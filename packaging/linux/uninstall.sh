@@ -6,4 +6,5 @@ rm -f "$prefix/bin/scroder" \
       "$prefix/share/applications/scroder.desktop" \
       "$prefix/share/icons/hicolor/256x256/apps/scroder.png" \
       "$prefix/share/metainfo/scroder.metainfo.xml"
+rm -rf "$prefix/lib/scroder" "$prefix/share/doc/scroder"
 echo "Scroder removed from $prefix"

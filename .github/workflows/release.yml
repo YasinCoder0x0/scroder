@@ -3,6 +3,9 @@ name: Build & release
 # Builds installable packages for Windows, macOS and Linux on every push and
 # pull request. Pushing a tag such as `v0.2.0` also publishes a GitHub release
 # with all packages attached.
+#
+# Every package includes FFmpeg (built from pinned sources on Linux and macOS
+# by scripts/build-ffmpeg.sh), so users install nothing else.
 on:
   push:
     branches: [main]
@@ -54,7 +57,18 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
-            libxkbcommon-dev libwayland-dev libgl1-mesa-dev libegl1-mesa-dev
+            libxkbcommon-dev libwayland-dev libgl1-mesa-dev libegl1-mesa-dev \
+            nasm zlib1g-dev libxcb1-dev libxcb-shm0-dev libxcb-xfixes0-dev \
+            libxcb-shape0-dev libpulse-dev
+      - name: Cache FFmpeg
+        id: ffmpeg-cache
+        uses: actions/cache@v4
+        with:
+          path: target/ffmpeg/linux
+          key: ffmpeg-linux-x86_64-${{ hashFiles('scripts/build-ffmpeg.sh') }}
+      - name: Build FFmpeg
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        run: sh scripts/build-ffmpeg.sh target/ffmpeg/linux
       - name: Build
         run: cargo build --release
       - name: Test
@@ -72,7 +86,10 @@ jobs:
           cp target/release/scroder "$staging/scroder"
           cp packaging/linux/scroder.desktop packaging/linux/install.sh packaging/linux/uninstall.sh "$staging/"
           cp resources/icon_256.png "$staging/scroder.png"
-          chmod +x "$staging/install.sh" "$staging/uninstall.sh" "$staging/scroder"
+          cp packaging/linux/scroder.metainfo.xml "$staging/"
+          cp -R target/ffmpeg/linux "$staging/ffmpeg"
+          chmod +x "$staging/install.sh" "$staging/uninstall.sh" "$staging/scroder" \
+            "$staging/ffmpeg/ffmpeg" "$staging/ffmpeg/ffprobe"
           tar -czf "dist/$staging.tar.gz" "$staging"
       - uses: actions/upload-artifact@v4
         with:
@@ -92,6 +109,13 @@ jobs:
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
+      - name: Cache FFmpeg
+        uses: actions/cache@v4
+        with:
+          path: |
+            target/ffmpeg/macos-arm64
+            target/ffmpeg/macos-x86_64
+          key: ffmpeg-macos-${{ hashFiles('scripts/build-ffmpeg.sh') }}
       - name: Build universal app and disk image
         run: sh packaging/macos/bundle.sh --universal
       - uses: actions/upload-artifact@v4

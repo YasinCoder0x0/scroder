@@ -147,6 +147,15 @@ impl Args {
 }
 
 fn main() {
+    // Wayland capture hosts its GStreamer pipeline in a child copy of Scroder.
+    #[cfg(target_os = "linux")]
+    {
+        let raw: Vec<String> = std::env::args().skip(1).collect();
+        if let Some(code) = backend::gst::dispatch(&raw) {
+            std::process::exit(code);
+        }
+    }
+
     let args = parse_args();
 
     if args.help {

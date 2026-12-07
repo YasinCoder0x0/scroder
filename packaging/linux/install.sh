@@ -2,6 +2,8 @@
 # Installs Scroder on Linux from either a release tarball or a source checkout.
 #   ./install.sh            install for the current user (~/.local)
 #   sudo ./install.sh --system   install for all users (/usr/local)
+#
+# Release tarballs include FFmpeg (in ffmpeg/), so nothing else is needed.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -17,6 +19,7 @@ if [ -f "$here/scroder" ]; then
     desktop_src="$here/scroder.desktop"
     icon_src="$here/scroder.png"
     meta_src="$here/scroder.metainfo.xml"
+    ffmpeg_src="$here/ffmpeg"
 else
     root=$(cd "$here/../.." && pwd)
     bin_src="$root/target/release/scroder"
@@ -29,12 +32,26 @@ else
     desktop_src="$here/scroder.desktop"
     icon_src="$root/resources/icon_256.png"
     meta_src="$here/scroder.metainfo.xml"
+    ffmpeg_src="$root/target/ffmpeg/linux"
 fi
 
 install -Dm755 "$bin_src" "$prefix/bin/scroder"
 install -Dm644 "$icon_src" "$prefix/share/icons/hicolor/256x256/apps/scroder.png"
 if [ -f "$meta_src" ]; then
     install -Dm644 "$meta_src" "$prefix/share/metainfo/scroder.metainfo.xml"
+fi
+
+# Private copy of FFmpeg, found by Scroder in <prefix>/lib/scroder.
+bundled_ffmpeg=0
+if [ -x "$ffmpeg_src/ffmpeg" ] && [ -x "$ffmpeg_src/ffprobe" ]; then
+    install -Dm755 "$ffmpeg_src/ffmpeg" "$prefix/lib/scroder/ffmpeg"
+    install -Dm755 "$ffmpeg_src/ffprobe" "$prefix/lib/scroder/ffprobe"
+    for doc in LICENSE.txt README.txt; do
+        if [ -f "$ffmpeg_src/$doc" ]; then
+            install -Dm644 "$ffmpeg_src/$doc" "$prefix/share/doc/scroder/ffmpeg/$doc"
+        fi
+    done
+    bundled_ffmpeg=1
 fi
 
 # Ensure desktop launchers find ~/.local/bin/scroder even if ~/.local/bin was
@@ -66,19 +83,21 @@ if [ "$prefix" = "${HOME}/.local" ]; then
     esac
 fi
 
-if ! command -v ffmpeg >/dev/null 2>&1; then
+if [ "$bundled_ffmpeg" -eq 0 ] && ! command -v ffmpeg >/dev/null 2>&1; then
     echo
-    echo "Scroder needs FFmpeg. Install it with your package manager, e.g.:"
+    echo "This build does not include FFmpeg. Install it with your package manager, e.g.:"
     echo "  sudo apt install ffmpeg        (Debian, Ubuntu, Mint)"
     echo "  sudo dnf install ffmpeg-free   (Fedora)"
     echo "  sudo pacman -S ffmpeg          (Arch)"
+    echo "or build the bundled copy with: sh scripts/build-ffmpeg.sh target/ffmpeg/linux"
 fi
 case "${XDG_SESSION_TYPE:-}" in
     wayland)
-        if ! command -v gst-launch-1.0 >/dev/null 2>&1; then
+        # Wayland capture uses the desktop's GStreamer PipeWire plugin.
+        if ! "$prefix/bin/scroder" --gst-probe pipewiresrc videorate videoconvert y4menc fdsink >/dev/null 2>&1; then
             echo
-            echo "On Wayland Scroder also needs GStreamer with PipeWire support, e.g.:"
-            echo "  sudo apt install gstreamer1.0-tools gstreamer1.0-pipewire gstreamer1.0-plugins-good"
+            echo "Wayland screen recording needs the GStreamer PipeWire plugin, e.g.:"
+            echo "  sudo apt install gstreamer1.0-pipewire gstreamer1.0-plugins-good"
         fi
         ;;
 esac

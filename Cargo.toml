@@ -2,7 +2,7 @@
 name = "scroder"
 version = "0.2.0"
 edition = "2021"
-description = "A fast, minimal, high-quality screen recorder for Windows, macOS and Linux"
+description = "Screen recorder and video editor for Windows, macOS and Linux"
 authors = ["Scroder"]
 license = "MIT"
 build = "build.rs"
@@ -75,6 +75,9 @@ strip = true
 
 # ---------------------------------------------------------------------------
 # Linux packages (cargo deb / cargo generate-rpm)
+#
+# Both include the FFmpeg built by `sh scripts/build-ffmpeg.sh target/ffmpeg/linux`
+# in /usr/lib/scroder, so every distribution gets the same codecs and filters.
 # ---------------------------------------------------------------------------
 [package.metadata.deb]
 name = "scroder"
@@ -83,17 +86,23 @@ copyright = "2026, Scroder"
 license-file = ["LICENSE", "0"]
 extended-description = """\
 Scroder records your screen, a single window or a region with system audio, \
-microphone and an optional webcam overlay. On Wayland desktops it uses the \
-standard screen-sharing portal."""
+microphone and an optional webcam overlay, and edits the result in a \
+multi-track video editor with transitions, titles, color correction, \
+keyframes and audio effects. On Wayland desktops it uses the standard \
+screen-sharing portal."""
 section = "video"
 priority = "optional"
-depends = "$auto, ffmpeg"
-recommends = "gstreamer1.0-tools, gstreamer1.0-pipewire, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, pulseaudio-utils | pipewire-pulse, xdg-desktop-portal"
+depends = "$auto, libxcb1, libxcb-shm0, libxcb-xfixes0, libxcb-shape0, libpulse0, zlib1g"
+recommends = "gstreamer1.0-pipewire, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, pulseaudio-utils | pipewire-pulse, xdg-desktop-portal"
 assets = [
     ["target/release/scroder", "usr/bin/scroder", "755"],
     ["packaging/linux/scroder.desktop", "usr/share/applications/scroder.desktop", "644"],
     ["resources/icon_256.png", "usr/share/icons/hicolor/256x256/apps/scroder.png", "644"],
     ["packaging/linux/scroder.metainfo.xml", "usr/share/metainfo/scroder.metainfo.xml", "644"],
+    ["target/ffmpeg/linux/ffmpeg", "usr/lib/scroder/ffmpeg", "755"],
+    ["target/ffmpeg/linux/ffprobe", "usr/lib/scroder/ffprobe", "755"],
+    ["target/ffmpeg/linux/LICENSE.txt", "usr/share/doc/scroder/ffmpeg/LICENSE.txt", "644"],
+    ["target/ffmpeg/linux/README.txt", "usr/share/doc/scroder/ffmpeg/README.txt", "644"],
 ]
 
 [package.metadata.generate-rpm]
@@ -103,8 +112,14 @@ assets = [
     { source = "packaging/linux/scroder.desktop", dest = "/usr/share/applications/scroder.desktop", mode = "644" },
     { source = "resources/icon_256.png", dest = "/usr/share/icons/hicolor/256x256/apps/scroder.png", mode = "644" },
     { source = "packaging/linux/scroder.metainfo.xml", dest = "/usr/share/metainfo/scroder.metainfo.xml", mode = "644" },
+    { source = "target/ffmpeg/linux/ffmpeg", dest = "/usr/lib/scroder/ffmpeg", mode = "755" },
+    { source = "target/ffmpeg/linux/ffprobe", dest = "/usr/lib/scroder/ffprobe", mode = "755" },
+    { source = "target/ffmpeg/linux/LICENSE.txt", dest = "/usr/share/doc/scroder/ffmpeg/LICENSE.txt", mode = "644", doc = true },
+    { source = "target/ffmpeg/linux/README.txt", dest = "/usr/share/doc/scroder/ffmpeg/README.txt", mode = "644", doc = true },
 ]
 
-[package.metadata.generate-rpm.requires]
-# File dependency: satisfied by both Fedora's ffmpeg-free and RPM Fusion's ffmpeg.
-"/usr/bin/ffmpeg" = "*"
+# Wayland capture uses the desktop's GStreamer PipeWire plugin.
+[package.metadata.generate-rpm.recommends]
+pipewire-gstreamer = "*"
+gstreamer1-plugins-good = "*"
+xdg-desktop-portal = "*"

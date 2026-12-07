@@ -40,20 +40,27 @@ fn is_executable(path: &Path) -> bool {
     }
 }
 
-/// Finds an executable: next to Scroder (bundled), on `PATH`, then in the
+/// Finds an executable: the copy bundled with Scroder, then `PATH`, then the
 /// usual package manager locations. GUI apps on macOS do not inherit the
 /// shell's `PATH` and Windows apps keep the `PATH` they started with, so
 /// common install folders are probed explicitly.
+///
+/// Bundled locations, relative to the Scroder executable:
+/// * `ffmpeg/` — Windows installer and portable zip, Linux tarball
+/// * `../lib/scroder/` — Linux packages and `install.sh` (`/usr/bin` next to
+///   `/usr/lib/scroder`), checked before the executable's own folder so a
+///   distribution FFmpeg in `/usr/bin` does not shadow the bundled one
+/// * the executable's folder — macOS app bundle (`Contents/MacOS`)
 pub fn find_tool(name: &str) -> Option<PathBuf> {
     let file = format!("{name}{EXE}");
     let mut dirs: Vec<PathBuf> = Vec::new();
 
     if let Ok(exe) = std::env::current_exe() {
+        let exe = exe.canonicalize().unwrap_or(exe);
         if let Some(dir) = exe.parent() {
-            dirs.push(dir.to_path_buf());
             dirs.push(dir.join("ffmpeg"));
-            dirs.push(dir.join("../Resources"));
             dirs.push(dir.join("../lib/scroder"));
+            dirs.push(dir.to_path_buf());
         }
     }
     if let Some(path) = std::env::var_os("PATH") {

@@ -4,6 +4,9 @@
 #   packaging/macos/bundle.sh                 # native architecture
 #   packaging/macos/bundle.sh --universal     # Intel + Apple Silicon
 #
+# FFmpeg is built once by scripts/build-ffmpeg.sh into target/ffmpeg/ and
+# shipped inside the app, so users do not need to install it.
+#
 # The app is ad-hoc signed. For distribution outside your own machines, sign
 # it with a Developer ID and notarize it (see README).
 set -eu
@@ -27,10 +30,30 @@ else
     arch=$(uname -m)
 fi
 
+# Bundled FFmpeg (cached in target/ffmpeg between builds).
+build_ffmpeg() { # dir arch
+    [ -x "$1/ffmpeg" ] && [ -x "$1/ffprobe" ] || sh scripts/build-ffmpeg.sh "$1" --arch "$2"
+}
+ffmpeg_dir=target/ffmpeg/macos-$arch
+if [ "$arch" = universal ]; then
+    build_ffmpeg target/ffmpeg/macos-arm64 arm64
+    build_ffmpeg target/ffmpeg/macos-x86_64 x86_64
+    mkdir -p "$ffmpeg_dir"
+    for tool in ffmpeg ffprobe; do
+        lipo -create -output "$ffmpeg_dir/$tool" \
+            "target/ffmpeg/macos-arm64/$tool" "target/ffmpeg/macos-x86_64/$tool"
+    done
+    cp target/ffmpeg/macos-arm64/LICENSE.txt target/ffmpeg/macos-arm64/README.txt "$ffmpeg_dir/"
+else
+    build_ffmpeg "$ffmpeg_dir" "$arch"
+fi
+
 app=dist/Scroder.app
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/FFmpeg"
 cp "$binary" "$app/Contents/MacOS/Scroder"
+cp "$ffmpeg_dir/ffmpeg" "$ffmpeg_dir/ffprobe" "$app/Contents/MacOS/"
+cp "$ffmpeg_dir/LICENSE.txt" "$ffmpeg_dir/README.txt" "$app/Contents/Resources/FFmpeg/"
 sed "s/@VERSION@/$version/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
 
 # Icon: the 1024 px master scaled into every .icns slot.
@@ -43,7 +66,9 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns "$iconset" -o "$app/Contents/Resources/Scroder.icns"
 
-codesign --force --deep --sign - "$app"
+# Helpers first, then the bundle that seals them.
+codesign --force --sign - "$app/Contents/MacOS/ffmpeg" "$app/Contents/MacOS/ffprobe"
+codesign --force --sign - "$app"
 
 dmg="dist/Scroder-$version-macOS-$arch.dmg"
 staging=$(mktemp -d)

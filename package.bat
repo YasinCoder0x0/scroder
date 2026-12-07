@@ -28,6 +28,13 @@ mkdir "dist\Scroder"
 copy /y "target\release\scroder.exe" "dist\Scroder\Scroder.exe" >nul
 copy /y "resources\Scroder.ico" "dist\Scroder\Scroder.ico" >nul
 
+echo [Scroder] Bundling FFmpeg for the editor ...
+powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\fetch-ffmpeg.ps1" -Destination "dist\Scroder\ffmpeg"
+if errorlevel 1 (
+    echo [Scroder] Could not bundle FFmpeg.
+    exit /b 1
+)
+
 echo [Scroder] Portable files assembled in dist\Scroder
 
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
@@ -63,7 +70,7 @@ if defined ISCC (
 
 echo.
 echo [Scroder] Done.
-echo   Portable app : dist\Scroder\Scroder.exe
+echo   Portable app : dist\Scroder\Scroder.exe  (FFmpeg in dist\Scroder\ffmpeg)
 echo   Portable zip : dist\Scroder-Portable-!VERSION!.zip
 if exist "dist\Scroder-Setup-!VERSION!.exe" echo   Installer    : dist\Scroder-Setup-!VERSION!.exe
 echo.

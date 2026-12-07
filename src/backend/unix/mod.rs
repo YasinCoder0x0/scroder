@@ -4,13 +4,15 @@
 //!
 //! * Linux / X11  – `x11grab` video, PulseAudio/PipeWire audio, V4L2 webcam
 //! * Linux / Wayland – xdg-desktop-portal ScreenCast → PipeWire → GStreamer
-//!   (`pipewiresrc`) piped into ffmpeg
+//!   (`pipewiresrc`, hosted by Scroder itself, see `gst`) piped into ffmpeg
 //! * macOS – `avfoundation` video, audio and webcam
 //!
 //! Pausing finishes the current segment; resuming starts a new one. When the
 //! recording stops, all segments are joined losslessly into the final MP4.
 
 mod ffmpeg;
+#[cfg(target_os = "linux")]
+pub mod gst;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]

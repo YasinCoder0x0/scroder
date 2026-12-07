@@ -3,8 +3,9 @@
 //!
 //! A ScreenCast session lives on its own worker thread. Every recording
 //! segment asks the worker for a fresh PipeWire remote and hands it to a
-//! `gst-launch-1.0 pipewiresrc` process, whose y4m output is piped into
-//! ffmpeg.
+//! GStreamer `pipewiresrc` pipeline process, whose y4m output is piped into
+//! ffmpeg. The pipeline runs in `gst-launch-1.0` when the GStreamer tools are
+//! installed, and otherwise in Scroder itself (see `gst`).
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
@@ -19,7 +20,7 @@ use ashpd::desktop::screenshot::Screenshot;
 use ashpd::desktop::PersistMode;
 use ashpd::enumflags2::BitFlags;
 
-use super::{ffmpeg, linux, PreparedVideo, SessionHandle, VideoInput};
+use super::{ffmpeg, gst, linux, PreparedVideo, SessionHandle, VideoInput};
 use crate::media::{MissingDependency, PreviewFrame, Region};
 
 enum PortalCommand {
@@ -271,42 +272,84 @@ fn pipe_cloexec() -> std::io::Result<(OwnedFd, OwnedFd)> {
     unsafe { Ok((OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))) }
 }
 
-/// Starts `gst-launch-1.0` streaming the PipeWire node as Y4M on a dedicated FD.
+/// GStreamer elements the Wayland capture pipeline needs.
+const PIPELINE_ELEMENTS: [&str; 5] = ["pipewiresrc", "videorate", "videoconvert", "y4menc", "fdsink"];
+
+/// The capture pipeline: the PipeWire remote arrives as fd 3 and the Y4M
+/// stream leaves on fd 4.
+fn pipeline_args(node_id: u32, fps: u32) -> Vec<String> {
+    [
+        "pipewiresrc",
+        "fd=3",
+        &format!("path={node_id}"),
+        "do-timestamp=true",
+        "keepalive-time=1000",
+        "!",
+        "videorate",
+        "!",
+        &format!("video/x-raw,framerate={fps}/1"),
+        "!",
+        "videoconvert",
+        "n-threads=0",
+        "!",
+        "video/x-raw,format=I420",
+        "!",
+        "y4menc",
+        "!",
+        "fdsink",
+        "fd=4",
+        "sync=false",
+    ]
+    .iter()
+    .map(|arg| arg.to_string())
+    .collect()
+}
+
+/// How the GStreamer pipeline is hosted.
+enum Host {
+    /// `gst-launch-1.0` from the GStreamer tools package.
+    Launcher(PathBuf),
+    /// Scroder itself, linking the GStreamer libraries at run time.
+    Builtin(PathBuf),
+}
+
+impl Host {
+    fn find() -> Option<Self> {
+        if let Some(launcher) = ffmpeg::find_tool("gst-launch-1.0") {
+            return Some(Host::Launcher(launcher));
+        }
+        std::env::current_exe().ok().map(Host::Builtin)
+    }
+
+    fn command(&self, node_id: u32, fps: u32) -> Command {
+        let pipeline = pipeline_args(node_id, fps);
+        match self {
+            Host::Launcher(path) => {
+                let mut command = Command::new(path);
+                command.args(["-q", "-e"]).args(pipeline);
+                command
+            }
+            Host::Builtin(exe) => {
+                let mut command = Command::new(exe);
+                command.arg(gst::RUN_ARG).arg(pipeline.join(" "));
+                command
+            }
+        }
+    }
+}
+
+/// Starts the GStreamer pipeline streaming the PipeWire node as Y4M on a
+/// dedicated FD.
 pub fn spawn_producer(portal: &Portal, node_id: u32, fps: u32) -> Result<Producer> {
-    let gst = ffmpeg::find_tool("gst-launch-1.0")
-        .ok_or_else(|| anyhow!("gst-launch-1.0 was not found"))?;
+    let host = Host::find().ok_or_else(|| anyhow!("GStreamer was not found"))?;
     let remote = portal.open_remote()?;
     let raw_pw = remote.as_raw_fd();
     let (read_pipe, write_pipe) =
         pipe_cloexec().context("failed to create PipeWire video pipe")?;
     let raw_out = write_pipe.as_raw_fd();
 
-    let mut command = Command::new(gst);
+    let mut command = host.command(node_id, fps);
     command
-        .args([
-            "-q",
-            "-e",
-            "pipewiresrc",
-            "fd=3",
-            &format!("path={node_id}"),
-            "do-timestamp=true",
-            "keepalive-time=1000",
-            "!",
-            "videorate",
-            "!",
-            &format!("video/x-raw,framerate={fps}/1"),
-            "!",
-            "videoconvert",
-            "n-threads=0",
-            "!",
-            "video/x-raw,format=I420",
-            "!",
-            "y4menc",
-            "!",
-            "fdsink",
-            "fd=4",
-            "sync=false",
-        ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -349,7 +392,7 @@ pub fn spawn_producer(portal: &Portal, node_id: u32, fps: u32) -> Result<Produce
         });
     }
     let child = super::spawn_managed(command)
-        .context("failed to start the PipeWire capture (gst-launch-1.0)")?;
+        .context("failed to start the PipeWire capture (GStreamer)")?;
     drop(remote);
     drop(write_pipe);
     Ok(Producer {
@@ -358,7 +401,7 @@ pub fn spawn_producer(portal: &Portal, node_id: u32, fps: u32) -> Result<Produce
     })
 }
 
-fn gst_has_element(name: &str) -> bool {
+fn launcher_has_element(name: &str) -> bool {
     match ffmpeg::find_tool("gst-inspect-1.0") {
         Some(inspect) => Command::new(inspect)
             .arg(name)
@@ -373,25 +416,45 @@ fn gst_has_element(name: &str) -> bool {
     }
 }
 
+/// Asks a short-lived `scroder --gst-probe` child whether the GStreamer
+/// libraries and plugins are installed, keeping GStreamer out of the GUI
+/// process.
+fn builtin_has_elements() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    Command::new(exe)
+        .arg(gst::PROBE_ARG)
+        .args(PIPELINE_ELEMENTS)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
 pub fn missing_dependencies() -> Vec<MissingDependency> {
-    let launch = ffmpeg::find_tool("gst-launch-1.0").is_some();
-    let plugins = launch
-        && ["pipewiresrc", "videorate", "videoconvert", "y4menc"]
+    let ready = match Host::find() {
+        Some(Host::Launcher(_)) => PIPELINE_ELEMENTS
             .iter()
-            .all(|element| gst_has_element(element));
-    if launch && plugins {
+            .all(|element| launcher_has_element(element)),
+        Some(Host::Builtin(_)) => builtin_has_elements(),
+        None => false,
+    };
+    if ready {
         return Vec::new();
     }
     vec![MissingDependency {
         title: "GStreamer PipeWire support is required".into(),
         detail: "On Wayland, Scroder receives the screen through PipeWire using GStreamer. \
-                 Install the GStreamer tools and PipeWire plugin, then click Check again."
+                 Install the GStreamer PipeWire plugin, then click Check again."
             .into(),
         install_command: linux::install_command(
-            "gstreamer1.0-tools gstreamer1.0-pipewire gstreamer1.0-plugins-good",
-            "gstreamer1 pipewire-gstreamer gstreamer1-plugins-good",
-            "gstreamer gst-plugin-pipewire gst-plugins-good",
-            "gstreamer gstreamer-plugin-pipewire gstreamer-plugins-good",
+            "gstreamer1.0-pipewire gstreamer1.0-plugins-good",
+            "pipewire-gstreamer gstreamer1-plugins-good",
+            "gst-plugin-pipewire gst-plugins-good",
+            "gstreamer-plugin-pipewire gstreamer-plugins-good",
         ),
     }]
 }

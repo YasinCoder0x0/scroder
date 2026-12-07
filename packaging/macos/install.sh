@@ -29,9 +29,4 @@ rm -rf "$dest_dir/Scroder.app"
 cp -R "dist/Scroder.app" "$dest_dir/Scroder.app"
 echo "Scroder installed to $dest_dir/Scroder.app"
 
-if ! command -v ffmpeg >/dev/null 2>&1 && [ ! -x /opt/homebrew/bin/ffmpeg ] && [ ! -x /usr/local/bin/ffmpeg ]; then
-    echo
-    echo "Scroder needs FFmpeg on macOS. Install it with Homebrew:"
-    echo "  brew install ffmpeg"
-fi
 echo "On first launch, allow Scroder under System Settings > Privacy & Security > Screen & System Audio Recording."
