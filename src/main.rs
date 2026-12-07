@@ -6,6 +6,7 @@ mod hotkey;
 mod icons;
 mod media;
 mod shell;
+mod snapshot;
 mod theme;
 mod tools;
 mod util;

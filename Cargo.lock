@@ -2578,6 +2578,7 @@ dependencies = [
  "global-hotkey",
  "libc",
  "parking_lot 0.13.0",
+ "png",
  "pollster",
  "rfd",
  "serde",

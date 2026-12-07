@@ -756,6 +756,7 @@ pub struct App {
     recorder_preview_h: f32,
     portal_screen: Option<(u32, u32)>,
     portal_scale: f32,
+    snapshot: Option<crate::snapshot::Snapshot>,
 }
 
 impl App {
@@ -767,6 +768,7 @@ impl App {
         let logo_texture = load_logo_texture(&cc.egui_ctx);
 
         let mut app = Self {
+            snapshot: crate::snapshot::Snapshot::from_env(),
             page: Page::Record,
             editor: Editor::new(&cc.egui_ctx),
             monitors: Vec::new(),
@@ -4941,6 +4943,9 @@ impl App {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(snapshot) = &mut self.snapshot {
+            snapshot.tick(ctx);
+        }
         if !self.titlebar_themed {
             ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(egui::SystemTheme::Dark));
             let c = pal().panel_header;

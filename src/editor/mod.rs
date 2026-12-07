@@ -5,9 +5,13 @@
 //! (vertical tool dock with Selection/Razor tools, V1/A1 track headers,
 //! filmstrip + waveform clips, and magnetic snapping).
 
+mod browser;
 pub mod export;
+pub mod fx;
+mod inspector;
 mod media;
 mod player;
+pub mod render;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -18,12 +22,14 @@ use egui::{
     Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2,
 };
 
-use self::export::{ExportClip, ExportHandle, ExportJob, ExportQuality, ScaleMode};
+use self::export::{ExportFormat, ExportHandle, ExportJob, ExportQuality, ScaleMode};
+use self::fx::{AudioFx, Transition, VideoFx};
 use self::media::MediaInfo;
 use self::player::{AudioPreview, FrameRequest, FrameWorker, VideoStream, PREVIEW_FPS};
+use self::render::{RenderClip, Request};
 use crate::gui::{
     button_sized, command_box, file_name, icon_button_sized, info_note, keycap, segmented,
-    select_enum, toggle_row, wide_button, ButtonKind, HoverIf,
+    select_enum, wide_button, ButtonKind, HoverIf,
 };
 use crate::icons::{self, Icon};
 use crate::media::AspectRatio;
@@ -80,6 +86,11 @@ pub fn is_project(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case(PROJECT_EXTENSION))
 }
 
+/// Current `.srproj` format. Version 1 had no timeline positions, version 2
+/// added tracks; version 3 adds effects, transitions, speed, markers and
+/// sequence settings. Older files open with defaults for the new fields.
+const PROJECT_VERSION: u32 = 3;
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ProjectFile {
     version: u32,
@@ -89,6 +100,26 @@ struct ProjectFile {
     video_tracks: usize,
     #[serde(default)]
     audio_tracks: usize,
+    #[serde(default)]
+    tracks: Option<ProjectTracks>,
+    #[serde(default)]
+    markers: Vec<Marker>,
+    #[serde(default)]
+    sequence: Option<SequenceSettings>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ProjectTracks {
+    video: Vec<TrackState>,
+    audio: Vec<TrackState>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct SequenceSettings {
+    aspect_ratio: AspectRatio,
+    resolution: Resolution,
+    fps: u32,
+    fill: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -106,12 +137,28 @@ struct ProjectClip {
     volume: f32,
     #[serde(default)]
     muted: bool,
+    #[serde(default = "one_f64")]
+    speed: f64,
+    #[serde(default = "yes")]
+    video_on: bool,
+    #[serde(default = "yes")]
+    audio_on: bool,
+    #[serde(default, skip_serializing_if = "VideoFx::is_default")]
+    vfx: VideoFx,
+    #[serde(default, skip_serializing_if = "AudioFx::is_default")]
+    afx: AudioFx,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transition_in: Option<Transition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transition_out: Option<Transition>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct TrackState {
     locked: bool,
     active: bool,
+    #[serde(default)]
+    solo: bool,
 }
 
 impl TrackState {
@@ -119,12 +166,80 @@ impl TrackState {
         Self {
             locked: false,
             active: true,
+            solo: false,
+        }
+    }
+}
+
+/// A named, colored point (or range) on the sequence ruler.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Marker {
+    t: f64,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    color: MarkerColor,
+    /// Range markers span `duration` seconds.
+    #[serde(default)]
+    duration: f64,
+    #[serde(default)]
+    notes: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum MarkerColor {
+    #[default]
+    Green,
+    Red,
+    Orange,
+    Yellow,
+    Blue,
+    Purple,
+}
+
+impl MarkerColor {
+    const ALL: [MarkerColor; 6] = [
+        MarkerColor::Green,
+        MarkerColor::Red,
+        MarkerColor::Orange,
+        MarkerColor::Yellow,
+        MarkerColor::Blue,
+        MarkerColor::Purple,
+    ];
+
+    fn color(self) -> Color32 {
+        match self {
+            MarkerColor::Green => Color32::from_rgb(74, 196, 112),
+            MarkerColor::Red => Color32::from_rgb(232, 84, 84),
+            MarkerColor::Orange => Color32::from_rgb(240, 150, 60),
+            MarkerColor::Yellow => Color32::from_rgb(232, 204, 72),
+            MarkerColor::Blue => Color32::from_rgb(70, 150, 240),
+            MarkerColor::Purple => Color32::from_rgb(170, 110, 230),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            MarkerColor::Green => "Green",
+            MarkerColor::Red => "Red",
+            MarkerColor::Orange => "Orange",
+            MarkerColor::Yellow => "Yellow",
+            MarkerColor::Blue => "Blue",
+            MarkerColor::Purple => "Purple",
         }
     }
 }
 
 fn one() -> f32 {
     1.0
+}
+
+fn one_f64() -> f64 {
+    1.0
+}
+
+fn yes() -> bool {
+    true
 }
 
 struct Source {
@@ -141,6 +256,7 @@ struct Source {
 struct Clip {
     id: u64,
     source: usize,
+    /// Source in and out points, seconds.
     start: f64,
     end: f64,
     timeline_start: f64,
@@ -148,15 +264,51 @@ struct Clip {
     a_track: usize,
     volume: f32,
     muted: bool,
+    /// Playback rate: 2.0 plays twice as fast and takes half the time.
+    speed: f64,
+    /// Picture and sound switch off separately once a clip is unlinked.
+    video_on: bool,
+    audio_on: bool,
+    vfx: VideoFx,
+    afx: AudioFx,
+    transition_in: Option<Transition>,
+    transition_out: Option<Transition>,
 }
 
 impl Clip {
+    fn new(id: u64, source: usize, start: f64, end: f64, timeline_start: f64) -> Self {
+        Self {
+            id,
+            source,
+            start,
+            end,
+            timeline_start,
+            v_track: 0,
+            a_track: 0,
+            volume: 1.0,
+            muted: false,
+            speed: 1.0,
+            video_on: true,
+            audio_on: true,
+            vfx: VideoFx::default(),
+            afx: AudioFx::default(),
+            transition_in: None,
+            transition_out: None,
+        }
+    }
+
+    /// Length on the timeline.
     fn len(&self) -> f64 {
-        (self.end - self.start).max(0.0)
+        ((self.end - self.start) / self.speed.max(0.01)).max(0.0)
     }
 
     fn timeline_end(&self) -> f64 {
         self.timeline_start + self.len()
+    }
+
+    /// Source time shown at timeline time `t`.
+    fn source_time(&self, t: f64) -> f64 {
+        self.start + (t - self.timeline_start) * self.speed
     }
 }
 
@@ -167,11 +319,48 @@ enum Loaded {
 }
 
 struct Playing {
-    started: Instant,
+    /// Set when the first frame arrives; the playback clock starts then.
+    started: Option<Instant>,
     origin: f64,
-    clip_id: Option<u64>,
     stream: Option<VideoStream>,
-    _audio: Option<AudioPreview>,
+    /// The following window, started a little early so playback is seamless.
+    next: Option<VideoStream>,
+    audio: Option<AudioPreview>,
+    audio_end: f64,
+}
+
+/// Seconds of sequence each preview stream renders before the next one takes
+/// over (keeps the number of open inputs small on long timelines).
+const STREAM_WINDOW: f64 = 15.0;
+const STREAM_PREFETCH: f64 = 3.0;
+const AUDIO_WINDOW: f64 = 300.0;
+
+/// Program monitor playback resolution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlaybackQuality {
+    Full,
+    Half,
+    Quarter,
+}
+
+impl PlaybackQuality {
+    const ALL: [PlaybackQuality; 3] = [PlaybackQuality::Full, PlaybackQuality::Half, PlaybackQuality::Quarter];
+
+    fn factor(self) -> f64 {
+        match self {
+            PlaybackQuality::Full => 1.0,
+            PlaybackQuality::Half => 0.5,
+            PlaybackQuality::Quarter => 0.25,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            PlaybackQuality::Full => "Full",
+            PlaybackQuality::Half => "1/2",
+            PlaybackQuality::Quarter => "1/4",
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -192,6 +381,8 @@ enum ActivePanel {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ProjectTab {
     Project,
+    Effects,
+    Markers,
     Shortcuts,
 }
 
@@ -223,9 +414,12 @@ enum Drag {
     Playhead,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Resolution {
     Source,
+    #[serde(rename = "P2160")]
+    P2160,
+    P1440,
     P1080,
     P720,
     P480,
@@ -235,6 +429,8 @@ impl Resolution {
     fn height(self) -> Option<u32> {
         match self {
             Resolution::Source => None,
+            Resolution::P2160 => Some(2160),
+            Resolution::P1440 => Some(1440),
             Resolution::P1080 => Some(1080),
             Resolution::P720 => Some(720),
             Resolution::P480 => Some(480),
@@ -278,7 +474,12 @@ pub struct Editor {
     project_tab: ProjectTab,
     inspector_tab: InspectorTab,
     preview_source: Option<usize>,
-    markers: Vec<f64>,
+    clipboard: Option<Clip>,
+    markers: Vec<Marker>,
+    /// Sequence In and Out points (I / O), used for range export.
+    in_point: Option<f64>,
+    out_point: Option<f64>,
+    ctx: egui::Context,
 
     pps: f32,
     scroll: f64,
@@ -288,8 +489,9 @@ pub struct Editor {
 
     frames: FrameWorker,
     preview: Option<TextureHandle>,
-    frame_key: Option<(usize, i64)>,
+    frame_key: Option<i64>,
     frame_gen: u64,
+    playback_quality: PlaybackQuality,
 
     loader_tx: Sender<Loaded>,
     loader_rx: Receiver<Loaded>,
@@ -300,6 +502,9 @@ pub struct Editor {
     resolution: Resolution,
     export_fps: u32,
     quality: ExportQuality,
+    export_format: ExportFormat,
+    export_formats: Vec<ExportFormat>,
+    export_in_out: bool,
 
     audio_preview: bool,
     preview_muted: bool,
@@ -310,6 +515,7 @@ pub struct Editor {
     split_bottom_frac: f32,
     split_inspector_frac: f32,
     split_project_frac: f32,
+    snapshot_setup_done: bool,
 }
 
 impl Editor {
@@ -338,7 +544,11 @@ impl Editor {
             project_tab: ProjectTab::Project,
             inspector_tab: InspectorTab::EffectControls,
             preview_source: None,
+            clipboard: None,
             markers: Vec::new(),
+            in_point: None,
+            out_point: None,
+            ctx: ctx.clone(),
             pps: 40.0,
             scroll: 0.0,
             timeline_v_scroll: 0.0,
@@ -348,6 +558,7 @@ impl Editor {
             preview: None,
             frame_key: None,
             frame_gen: 0,
+            playback_quality: PlaybackQuality::Half,
             loader_tx,
             loader_rx,
             export: ExportState::Closed,
@@ -356,6 +567,9 @@ impl Editor {
             resolution: Resolution::Source,
             export_fps: 30,
             quality: ExportQuality::Balanced,
+            export_format: ExportFormat::H264,
+            export_formats: Vec::new(),
+            export_in_out: false,
             audio_preview: AudioPreview::available(),
             preview_muted: false,
             tools_ok: crate::tools::ffmpeg().is_some() && crate::tools::ffprobe().is_some(),
@@ -363,6 +577,7 @@ impl Editor {
             split_bottom_frac: DEFAULT_BOTTOM_FRAC,
             split_inspector_frac: DEFAULT_INSPECTOR_FRAC,
             split_project_frac: DEFAULT_PROJECT_FRAC,
+            snapshot_setup_done: false,
         }
     }
 
@@ -403,8 +618,27 @@ impl Editor {
                 path
             }
         };
-        let file = ProjectFile {
-            version: 2,
+        let file = self.project_file();
+        let result = serde_json::to_string_pretty(&file)
+            .map_err(|e| e.to_string())
+            .and_then(|text| write_atomically(&path, text.as_bytes()).map_err(|e| e.to_string()));
+        match result {
+            Ok(()) => {
+                self.project_path = Some(path);
+                self.dirty = false;
+                self.notice = None;
+                true
+            }
+            Err(err) => {
+                self.notice = Some(format!("Could not save the project: {err}"));
+                false
+            }
+        }
+    }
+
+    fn project_file(&self) -> ProjectFile {
+        ProjectFile {
+            version: PROJECT_VERSION,
             sources: self
                 .sources
                 .iter()
@@ -412,6 +646,17 @@ impl Editor {
                 .collect(),
             video_tracks: self.video_tracks.len(),
             audio_tracks: self.audio_tracks.len(),
+            tracks: Some(ProjectTracks {
+                video: self.video_tracks.clone(),
+                audio: self.audio_tracks.clone(),
+            }),
+            markers: self.markers.clone(),
+            sequence: Some(SequenceSettings {
+                aspect_ratio: self.aspect_ratio,
+                resolution: self.resolution,
+                fps: self.export_fps,
+                fill: self.scale_mode == ScaleMode::Fill,
+            }),
             clips: self
                 .clips
                 .iter()
@@ -424,23 +669,15 @@ impl Editor {
                     a_track: c.a_track,
                     volume: c.volume,
                     muted: c.muted,
+                    speed: c.speed,
+                    video_on: c.video_on,
+                    audio_on: c.audio_on,
+                    vfx: c.vfx.clone(),
+                    afx: c.afx.clone(),
+                    transition_in: c.transition_in,
+                    transition_out: c.transition_out,
                 })
                 .collect(),
-        };
-        let result = serde_json::to_string_pretty(&file)
-            .map_err(|e| e.to_string())
-            .and_then(|text| std::fs::write(&path, text).map_err(|e| e.to_string()));
-        match result {
-            Ok(()) => {
-                self.project_path = Some(path);
-                self.dirty = false;
-                self.notice = None;
-                true
-            }
-            Err(err) => {
-                self.notice = Some(format!("Could not save the project: {err}"));
-                false
-            }
         }
     }
 
@@ -476,27 +713,36 @@ impl Editor {
         let mut seq_cursor = 0.0;
         self.clips = file
             .clips
-            .iter()
+            .into_iter()
             .filter(|c| c.source < self.sources.len() && c.end > c.start)
             .map(|c| {
                 let ts = c.timeline_start.unwrap_or(seq_cursor).max(0.0);
-                seq_cursor = ts + (c.end - c.start);
+                let speed = if c.speed.is_finite() { c.speed.clamp(0.05, 20.0) } else { 1.0 };
+                seq_cursor = ts + (c.end - c.start) / speed;
+                self.next_id += 1;
                 Clip {
-                    id: {
-                        self.next_id += 1;
-                        self.next_id
-                    },
-                    source: c.source,
-                    start: c.start,
-                    end: c.end,
-                    timeline_start: ts,
                     v_track: c.v_track,
                     a_track: c.a_track,
                     volume: c.volume,
                     muted: c.muted,
+                    speed,
+                    video_on: c.video_on,
+                    audio_on: c.audio_on,
+                    vfx: c.vfx,
+                    afx: c.afx,
+                    transition_in: c.transition_in,
+                    transition_out: c.transition_out,
+                    ..Clip::new(self.next_id, c.source, c.start, c.end, ts)
                 }
             })
             .collect();
+        self.markers = file.markers;
+        if let Some(seq) = file.sequence {
+            self.aspect_ratio = seq.aspect_ratio;
+            self.resolution = seq.resolution;
+            self.export_fps = seq.fps.clamp(1, 240);
+            self.scale_mode = if seq.fill { ScaleMode::Fill } else { ScaleMode::Fit };
+        }
         let min_v = file
             .video_tracks
             .max(self.clips.iter().map(|c| c.v_track + 1).max().unwrap_or(2))
@@ -507,6 +753,14 @@ impl Editor {
             .max(2);
         self.video_tracks = (0..min_v).map(|_| TrackState::new()).collect();
         self.audio_tracks = (0..min_a).map(|_| TrackState::new()).collect();
+        if let Some(tracks) = file.tracks {
+            for (state, saved) in self.video_tracks.iter_mut().zip(tracks.video) {
+                *state = saved;
+            }
+            for (state, saved) in self.audio_tracks.iter_mut().zip(tracks.audio) {
+                *state = saved;
+            }
+        }
         self.project_path = Some(path.to_path_buf());
         self.fit_pending = true;
     }
@@ -797,15 +1051,9 @@ impl Editor {
             0.0
         });
         self.clips.push(Clip {
-            id,
-            source,
-            start: 0.0,
-            end: info.duration,
-            timeline_start: start_at,
             v_track,
             a_track,
-            volume: 1.0,
-            muted: false,
+            ..Clip::new(id, source, 0.0, info.duration, start_at)
         });
         self.selected = Some(id);
         self.fit_pending = true;
@@ -847,29 +1095,7 @@ impl Editor {
                     .min((clip.len() - 1.0 / PREVIEW_FPS).max(0.0));
                 let replace = best.is_none_or(|(_, best_v, _)| clip.v_track >= best_v);
                 if replace {
-                    best = Some((i, clip.v_track, clip.start + offset));
-                }
-            }
-        }
-        best.map(|(i, _, st)| (i, st))
-    }
-
-    fn locate_audio(&self, t: f64) -> Option<(usize, f64)> {
-        let mut best: Option<(usize, usize, f64)> = None;
-        for (i, clip) in self.clips.iter().enumerate() {
-            if clip.muted
-                || clip.volume <= 0.0
-                || !self.clip_has_audio(clip)
-                || !self.track_audio_audible(clip.a_track)
-            {
-                continue;
-            }
-            if t >= clip.timeline_start && t < clip.timeline_end() {
-                let offset = (t - clip.timeline_start).max(0.0);
-                // Prefer lowest track index (A1 primary) on ties
-                let replace = best.is_none_or(|(_, best_a, _)| clip.a_track <= best_a);
-                if replace {
-                    best = Some((i, clip.a_track, clip.start + offset));
+                    best = Some((i, clip.v_track, clip.start + offset * clip.speed));
                 }
             }
         }
@@ -983,14 +1209,14 @@ impl Editor {
         if let Some(sel) = self.selected.and_then(|id| self.index_of(id)) {
             let c = &self.clips[sel];
             if timeline_time > c.timeline_start && timeline_time < c.timeline_end() {
-                return Some((sel, c.start + (timeline_time - c.timeline_start)));
+                return Some((sel, c.source_time(timeline_time)));
             }
         }
         let mut best: Option<(usize, usize, f64)> = None;
         for (i, c) in self.clips.iter().enumerate() {
             if timeline_time > c.timeline_start && timeline_time < c.timeline_end() {
                 if best.is_none_or(|(_, bv, _)| c.v_track >= bv) {
-                    best = Some((i, c.v_track, c.start + (timeline_time - c.timeline_start)));
+                    best = Some((i, c.v_track, c.source_time(timeline_time)));
                 }
             }
         }
@@ -1017,16 +1243,9 @@ impl Editor {
         self.notice = None;
         self.push_undo();
         let id = self.new_id();
-        self.clips[index].end = source_time;
-        self.clips.insert(
-            index + 1,
-            Clip {
-                id,
-                start: source_time,
-                timeline_start: clip.timeline_start + (source_time - clip.start),
-                ..clip
-            },
-        );
+        let (left, right) = split_clip(&clip, source_time, id);
+        self.clips[index] = left;
+        self.clips.insert(index + 1, right);
         self.selected = Some(id);
         self.after_edit();
     }
@@ -1058,6 +1277,122 @@ impl Editor {
         if self.clips.is_empty() {
             self.preview = None;
         }
+    }
+
+    fn run_clip_menu(&mut self, action: ClipMenu) {
+        let Some(index) = self.selected.and_then(|id| self.index_of(id)) else {
+            return;
+        };
+        let edit = |ed: &mut Self, f: &dyn Fn(&mut Clip)| {
+            if ed.clip_locked(&ed.clips[index]) {
+                ed.notice = Some("Unlock the clip's tracks to change it.".into());
+                return;
+            }
+            ed.push_undo();
+            let old_len = ed.clips[index].len();
+            let old_end = ed.clips[index].timeline_end();
+            f(&mut ed.clips[index]);
+            let delta = ed.clips[index].len() - old_len;
+            if delta.abs() > 1e-6 {
+                let (v, a, id) = (ed.clips[index].v_track, ed.clips[index].a_track, ed.clips[index].id);
+                ed.ripple_tracks(v, a, old_end - 1e-6, delta, Some(id));
+            }
+            ed.after_edit();
+        };
+        match action {
+            ClipMenu::Split => self.split(),
+            ClipMenu::Copy => self.copy_selected(),
+            ClipMenu::Duplicate => self.duplicate_selected(),
+            ClipMenu::Delete => self.delete_selected(),
+            ClipMenu::RippleDelete => self.ripple_delete_selected(),
+            ClipMenu::Speed(speed) => edit(self, &|c| c.speed = speed),
+            ClipMenu::Transition(kind, at_end) => {
+                self.apply_browser_item(index, browser::BrowserItem::Transition(kind), at_end)
+            }
+            ClipMenu::ClearTransitions => edit(self, &|c| {
+                c.transition_in = None;
+                c.transition_out = None;
+            }),
+            ClipMenu::EnhanceVoice => edit(self, &|c| c.afx.enhance_voice()),
+            ClipMenu::ToggleMute => edit(self, &|c| c.muted = !c.muted),
+            ClipMenu::TogglePicture => edit(self, &|c| c.video_on = !c.video_on),
+            ClipMenu::ResetEffects => edit(self, &|c| {
+                c.vfx = VideoFx::default();
+                c.afx = AudioFx::default();
+                c.speed = 1.0;
+                c.transition_in = None;
+                c.transition_out = None;
+            }),
+        }
+    }
+
+    /// Moves clips that start at or after `from` on video track `v_track`
+    /// or audio track `a_track` by `delta` seconds.
+    fn ripple_tracks(&mut self, v_track: usize, a_track: usize, from: f64, delta: f64, except: Option<u64>) {
+        let has_audio: Vec<bool> = self.clips.iter().map(|c| self.clip_has_audio(c)).collect();
+        for (clip, audio) in self.clips.iter_mut().zip(has_audio) {
+            if Some(clip.id) == except || clip.timeline_start < from {
+                continue;
+            }
+            if clip.v_track == v_track || (audio && clip.a_track == a_track) {
+                clip.timeline_start = (clip.timeline_start + delta).max(0.0);
+            }
+        }
+    }
+
+    /// Deletes the selected clip and closes the gap it leaves.
+    fn ripple_delete_selected(&mut self) {
+        let Some(index) = self.selected.and_then(|id| self.index_of(id)) else {
+            return;
+        };
+        let clip = self.clips[index].clone();
+        if self.clip_locked(&clip) {
+            self.notice = Some(format!(
+                "Unlock V{} / A{} to delete this clip.",
+                clip.v_track + 1,
+                clip.a_track + 1
+            ));
+            return;
+        }
+        self.push_undo();
+        self.clips.remove(index);
+        self.ripple_tracks(clip.v_track, clip.a_track, clip.timeline_end() - 1e-6, -clip.len(), None);
+        self.selected = self
+            .clips
+            .iter()
+            .filter(|c| c.v_track == clip.v_track && c.timeline_start >= clip.timeline_start - 1e-6)
+            .min_by(|a, b| a.timeline_start.total_cmp(&b.timeline_start))
+            .map(|c| c.id);
+        self.after_edit();
+    }
+
+    /// Removes empty space on every track: each track's clips move left until
+    /// they touch the previous clip.
+    fn close_gaps(&mut self) {
+        if self.clips.is_empty() {
+            return;
+        }
+        self.push_undo();
+        let mut order: Vec<usize> = (0..self.clips.len()).collect();
+        order.sort_by(|&a, &b| self.clips[a].timeline_start.total_cmp(&self.clips[b].timeline_start));
+        let mut v_end = vec![0.0f64; self.video_tracks.len().max(1)];
+        let mut a_end = vec![0.0f64; self.audio_tracks.len().max(1)];
+        for index in order {
+            let audio = self.clip_has_audio(&self.clips[index]);
+            let clip = &mut self.clips[index];
+            if self.video_tracks.get(clip.v_track).is_some_and(|t| t.locked) {
+                continue;
+            }
+            let v = clip.v_track.min(v_end.len() - 1);
+            let a = clip.a_track.min(a_end.len() - 1);
+            let earliest = if audio { v_end[v].max(a_end[a]) } else { v_end[v] };
+            clip.timeline_start = clip.timeline_start.min(earliest);
+            v_end[v] = clip.timeline_end();
+            if audio {
+                a_end[a] = clip.timeline_end();
+            }
+        }
+        self.after_edit();
     }
 
     fn duplicate_selected(&mut self) {
@@ -1114,12 +1449,17 @@ impl Editor {
         if self.playhead >= self.total() - 0.05 {
             self.playhead = 0.0;
         }
+        let origin = self.playhead;
+        let canvas = self.preview_canvas();
+        let stream = self.start_stream(origin, canvas);
+        let (audio, audio_end) = self.start_audio(origin);
         self.playing = Some(Playing {
-            started: Instant::now(),
-            origin: self.playhead,
-            clip_id: None,
-            stream: None,
-            _audio: None,
+            started: None,
+            origin,
+            stream,
+            next: None,
+            audio,
+            audio_end,
         });
     }
 
@@ -1137,12 +1477,101 @@ impl Editor {
         }
     }
 
-    fn preview_size(&self, source: usize) -> (u32, u32) {
-        self.sources[source]
-            .info
-            .as_ref()
-            .map(|i| media::fit(i.width, i.height, PREVIEW_BOX.0, PREVIEW_BOX.1))
-            .unwrap_or((1280, 720))
+    /// The sequence as the renderer sees it, at `fps`.
+    fn render_timeline(&self, fps: u32) -> render::Timeline {
+        let any_solo = self.audio_tracks.iter().any(|t| t.solo);
+        let clips = self
+            .clips
+            .iter()
+            .filter_map(|c| {
+                let source = self.sources.get(c.source)?;
+                let info = source.info.as_ref()?;
+                let video = c.video_on && self.track_video_visible(c.v_track);
+                let audible = self
+                    .audio_tracks
+                    .get(c.a_track)
+                    .is_none_or(|t| t.active && (!any_solo || t.solo));
+                let audio = c.audio_on && info.has_audio && !c.muted && audible;
+                if !video && !audio {
+                    return None;
+                }
+                Some(RenderClip {
+                    path: source.path.clone(),
+                    is_image: info.is_image,
+                    source_size: (info.width, info.height),
+                    source_duration: if info.is_image { 0.0 } else { info.duration },
+                    has_audio: info.has_audio,
+                    start: c.start,
+                    end: c.end,
+                    speed: c.speed,
+                    timeline_start: c.timeline_start,
+                    v_track: c.v_track,
+                    video,
+                    audio,
+                    volume: c.volume,
+                    vfx: c.vfx.clone(),
+                    afx: c.afx.clone(),
+                    transition_in: c.transition_in,
+                    transition_out: c.transition_out,
+                })
+            })
+            .collect();
+        render::Timeline {
+            clips,
+            size: self.project_size(),
+            fps,
+            fill: self.scale_mode == ScaleMode::Fill,
+        }
+    }
+
+    /// Program monitor frame size for the current playback quality.
+    fn preview_canvas(&self) -> (u32, u32) {
+        let (w, h) = self.project_size();
+        let (fw, fh) = media::fit(w, h, PREVIEW_BOX.0, PREVIEW_BOX.1);
+        let k = self.playback_quality.factor();
+        let even = |v: u32| (((v as f64 * k).round() as u32) / 2 * 2).max(2);
+        (even(fw), even(fh))
+    }
+
+    fn start_stream(&self, from: f64, canvas: (u32, u32)) -> Option<VideoStream> {
+        let total = self.total();
+        if from >= total - 1e-3 {
+            return None;
+        }
+        let tl = self.render_timeline(PREVIEW_FPS as u32);
+        let graph = render::build(
+            &tl,
+            Request {
+                start: from,
+                end: (from + STREAM_WINDOW).min(total),
+                canvas,
+                video: true,
+                audio: false,
+            },
+        );
+        VideoStream::start(&graph, from, canvas, self.ctx.clone())
+    }
+
+    fn start_audio(&self, from: f64) -> (Option<AudioPreview>, f64) {
+        let end = (from + AUDIO_WINDOW).min(self.total());
+        if self.preview_muted || !self.audio_preview || end - from < 0.05 {
+            return (None, end);
+        }
+        let tl = self.render_timeline(PREVIEW_FPS as u32);
+        if !tl.clips.iter().any(|c| c.audio) {
+            return (None, end);
+        }
+        let graph = render::build(
+            &tl,
+            Request {
+                start: from,
+                end,
+                canvas: (2, 2),
+                video: false,
+                audio: true,
+            },
+        );
+        (AudioPreview::start(&graph), end)
     }
 
     fn set_preview(&mut self, ctx: &egui::Context, image: egui::ColorImage) {
@@ -1160,68 +1589,82 @@ impl Editor {
     fn drive_playback(&mut self, ctx: &egui::Context) {
         let total = self.total();
         let Some(mut playing) = self.playing.take() else {
-            if let Some((index, source_time)) = self.locate(self.playhead) {
-                let clip = &self.clips[index];
-                let key = (clip.source, (source_time * PREVIEW_FPS).round() as i64);
-                if self.frame_key != Some(key) {
-                    self.frame_key = Some(key);
-                    self.frame_gen += 1;
-                    self.frames.request(FrameRequest {
-                        path: self.sources[clip.source].path.clone(),
-                        time: source_time,
-                        size: self.preview_size(clip.source),
-                        generation: self.frame_gen,
-                    });
-                }
-            } else {
-                self.frame_key = None;
+            if self.clips.is_empty() {
                 self.preview = None;
+                self.frame_key = None;
+                return;
             }
-            if let Some((_, image)) = self.frames.poll() {
-                if self.locate(self.playhead).is_some() {
+            let frame = (self.playhead * PREVIEW_FPS).round() as i64;
+            if self.frame_key != Some(frame) {
+                self.frame_key = Some(frame);
+                self.frame_gen += 1;
+                let canvas = self.preview_canvas();
+                let tl = self.render_timeline(PREVIEW_FPS as u32);
+                // The last frame of the sequence is one frame before its end.
+                let t = self.playhead.min((total - 1.0 / PREVIEW_FPS).max(0.0));
+                let graph = render::build(
+                    &tl,
+                    Request {
+                        start: t,
+                        end: t + 1.0 / PREVIEW_FPS,
+                        canvas,
+                        video: true,
+                        audio: false,
+                    },
+                );
+                self.frames.request(FrameRequest {
+                    graph,
+                    size: canvas,
+                    generation: self.frame_gen,
+                });
+            }
+            if let Some((generation, image)) = self.frames.poll() {
+                if generation == self.frame_gen || self.preview.is_none() {
                     self.set_preview(ctx, image);
                 }
             }
             return;
         };
 
-        let t = playing.origin + playing.started.elapsed().as_secs_f64();
+        // The clock starts with the first rendered frame.
+        let Some(started) = playing.started else {
+            if let Some(frame) = playing.stream.as_mut().and_then(VideoStream::first_frame) {
+                self.set_preview(ctx, frame);
+                playing.started = Some(Instant::now());
+            } else if playing.stream.as_ref().is_none_or(|s| s.ended) {
+                // Nothing could be rendered; stop instead of hanging.
+                self.frame_key = None;
+                return;
+            }
+            self.playing = Some(playing);
+            ctx.request_repaint();
+            return;
+        };
+
+        let t = playing.origin + started.elapsed().as_secs_f64();
         if t >= total {
             self.playhead = total;
             self.frame_key = None;
             return;
         }
         self.playhead = t;
-        if let Some((index, source_time)) = self.locate(t) {
-            let clip = self.clips[index].clone();
-            if playing.clip_id != Some(clip.id) {
-                let source = &self.sources[clip.source];
-                let remaining = clip.end - source_time;
-                let size = self.preview_size(clip.source);
-                playing.stream =
-                    VideoStream::start(&source.path, source_time, remaining, size, ctx.clone());
-                let audio_clip = self.locate_audio(t);
-                playing._audio = audio_clip.and_then(|(ai, ast)| {
-                    let ac = &self.clips[ai];
-                    let asrc = &self.sources[ac.source];
-                    (!self.preview_muted && ac.volume > 0.0)
-                        .then(|| AudioPreview::start(&asrc.path, ast, ac.end - ast, ac.volume))
-                        .flatten()
-                });
-                playing.clip_id = Some(clip.id);
+
+        // Prefetch and hand over to the next window.
+        if let Some(stream) = &playing.stream {
+            if playing.next.is_none() && t > stream.end - STREAM_PREFETCH && stream.end < total - 1e-3 {
+                playing.next = self.start_stream(stream.end, self.preview_canvas());
             }
-            if let Some(frame) = playing
-                .stream
-                .as_mut()
-                .and_then(|s| s.frame_for(source_time))
-            {
-                self.set_preview(ctx, frame);
+            if t >= stream.end {
+                playing.stream = playing.next.take();
             }
-        } else {
-            playing.clip_id = None;
-            playing.stream = None;
-            playing._audio = None;
-            self.preview = None;
+        }
+        if t >= playing.audio_end && playing.audio_end < total {
+            let (audio, end) = self.start_audio(t);
+            playing.audio = audio;
+            playing.audio_end = end;
+        }
+        if let Some(frame) = playing.stream.as_mut().and_then(|s| s.frame_for(t)) {
+            self.set_preview(ctx, frame);
         }
         self.playing = Some(playing);
         ctx.request_repaint();
@@ -1235,68 +1678,245 @@ impl Editor {
         if ctx.egui_wants_keyboard_input() || !matches!(self.export, ExportState::Closed) {
             return;
         }
+        enum Input {
+            Key(egui::Key),
+            Copy,
+            Cut,
+            Paste,
+        }
         let frame = 1.0 / PREVIEW_FPS;
-        let (mods, keys) = ctx.input(|i| {
-            let keys: Vec<egui::Key> = i
+        let (mods, inputs) = ctx.input(|i| {
+            let inputs: Vec<Input> = i
                 .events
                 .iter()
                 .filter_map(|e| match e {
                     egui::Event::Key {
                         key, pressed: true, ..
-                    } => Some(*key),
+                    } => Some(Input::Key(*key)),
+                    egui::Event::Copy => Some(Input::Copy),
+                    egui::Event::Cut => Some(Input::Cut),
+                    egui::Event::Paste(_) => Some(Input::Paste),
                     _ => None,
                 })
                 .collect();
-            (i.modifiers, keys)
+            (i.modifiers, inputs)
         });
-        for key in keys {
+        use egui::Key;
+        for input in inputs {
+            let key = match input {
+                Input::Copy => {
+                    self.copy_selected();
+                    continue;
+                }
+                Input::Cut => {
+                    self.copy_selected();
+                    self.delete_selected();
+                    continue;
+                }
+                Input::Paste => {
+                    self.paste();
+                    continue;
+                }
+                Input::Key(key) => key,
+            };
             match key {
-                egui::Key::Space => self.toggle_play(),
-                egui::Key::K => self.stop(),
-                egui::Key::J => self.seek(self.playhead - if self.playing.is_some() { 1.0 } else { 0.25 }),
-                egui::Key::L => {
+                Key::Space => self.toggle_play(),
+                Key::K if mods.command => self.split(),
+                Key::K => self.stop(),
+                Key::J => self.seek(self.playhead - if self.playing.is_some() { 1.0 } else { 0.25 }),
+                Key::L => {
                     if self.playing.is_none() {
                         self.play();
                     } else {
                         self.seek(self.playhead + 1.0);
                     }
                 }
-                egui::Key::V if !mods.command => self.tool = TimelineTool::Select,
-                egui::Key::A if !mods.command => self.tool = TimelineTool::TrackSelect,
-                egui::Key::C if !mods.command => self.tool = TimelineTool::Razor,
-                egui::Key::S if !mods.command => self.split(),
-                egui::Key::M if !mods.command => self.add_marker(),
-                egui::Key::Delete | egui::Key::Backspace => self.delete_selected(),
-                egui::Key::Z if mods.command && mods.shift => self.redo(),
-                egui::Key::Z if mods.command => self.undo(),
-                egui::Key::Y if mods.command => self.redo(),
-                egui::Key::D if mods.command => self.duplicate_selected(),
-                egui::Key::S if mods.command => {
+                Key::V if !mods.command => self.tool = TimelineTool::Select,
+                Key::A if !mods.command => self.tool = TimelineTool::TrackSelect,
+                Key::C if !mods.command => self.tool = TimelineTool::Razor,
+                Key::S if !mods.command => self.split(),
+                Key::M if mods.shift && mods.command => self.jump_marker(false),
+                Key::M if mods.shift => self.jump_marker(true),
+                Key::M if mods.command => {
+                    self.stop();
+                    self.export = ExportState::Settings;
+                }
+                Key::M => self.add_marker(),
+                Key::I if !mods.command => self.set_in_point(),
+                Key::O if !mods.command => self.set_out_point(),
+                Key::X if mods.command && mods.shift => {
+                    self.in_point = None;
+                    self.out_point = None;
+                }
+                Key::Q if !mods.command => self.ripple_trim_to_playhead(true),
+                Key::W if !mods.command => self.ripple_trim_to_playhead(false),
+                Key::E if mods.command && mods.shift => self.export_frame(),
+                Key::Delete | Key::Backspace if mods.shift => self.ripple_delete_selected(),
+                Key::Delete | Key::Backspace => self.delete_selected(),
+                Key::Z if mods.command && mods.shift => self.redo(),
+                Key::Z if mods.command => self.undo(),
+                Key::Y if mods.command => self.redo(),
+                Key::D if mods.command => self.duplicate_selected(),
+                Key::S if mods.command => {
                     self.save_project(mods.shift);
                 }
-                egui::Key::O if mods.command => self.open_project_dialog(ctx),
-                egui::Key::ArrowLeft => {
+                Key::O if mods.command => self.open_project_dialog(ctx),
+                Key::ArrowLeft => {
                     let step = if mods.shift { 1.0 } else { frame };
                     self.seek(self.playhead - step);
                 }
-                egui::Key::ArrowRight => {
+                Key::ArrowRight => {
                     let step = if mods.shift { 1.0 } else { frame };
                     self.seek(self.playhead + step);
                 }
-                egui::Key::Home => self.seek(0.0),
-                egui::Key::End => self.seek(self.total()),
-                egui::Key::Plus | egui::Key::Equals => self.zoom_by(1.25),
-                egui::Key::Minus => self.zoom_by(0.8),
+                Key::ArrowUp => self.jump_edit(false),
+                Key::ArrowDown => self.jump_edit(true),
+                Key::Home => self.seek(0.0),
+                Key::End => self.seek(self.total()),
+                Key::Plus | Key::Equals => self.zoom_by(1.25),
+                Key::Minus => self.zoom_by(0.8),
+                Key::Backslash => self.fit_pending = true,
                 _ => {}
             }
         }
     }
 
+    /// Edit points: clip starts and ends, plus markers.
+    fn edit_points(&self) -> Vec<f64> {
+        let mut points: Vec<f64> = self
+            .clips
+            .iter()
+            .flat_map(|c| [c.timeline_start, c.timeline_end()])
+            .collect();
+        points.push(0.0);
+        points.sort_by(|a, b| a.total_cmp(b));
+        points.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+        points
+    }
+
+    fn jump_edit(&mut self, forward: bool) {
+        let t = self.playhead;
+        let points = self.edit_points();
+        let target = if forward {
+            points.into_iter().find(|p| *p > t + 1e-3)
+        } else {
+            points.into_iter().rev().find(|p| *p < t - 1e-3)
+        };
+        if let Some(target) = target {
+            self.seek(target);
+        }
+    }
+
+    fn jump_marker(&mut self, forward: bool) {
+        let t = self.playhead;
+        let target = if forward {
+            self.markers.iter().map(|m| m.t).find(|m| *m > t + 1e-3)
+        } else {
+            self.markers.iter().rev().map(|m| m.t).find(|m| *m < t - 1e-3)
+        };
+        if let Some(target) = target {
+            self.seek(target);
+        }
+    }
+
+    fn copy_selected(&mut self) {
+        if let Some(index) = self.selected.and_then(|id| self.index_of(id)) {
+            self.clipboard = Some(self.clips[index].clone());
+        }
+    }
+
+    /// Pastes the copied clip at the playhead on the targeted tracks.
+    fn paste(&mut self) {
+        let Some(mut clip) = self.clipboard.clone() else {
+            return;
+        };
+        if clip.source >= self.sources.len() {
+            return;
+        }
+        clip.v_track = self.target_v.min(self.video_tracks.len().saturating_sub(1));
+        clip.a_track = self.target_a.min(self.audio_tracks.len().saturating_sub(1));
+        if self.clip_locked(&clip) {
+            self.notice = Some("Unlock the target tracks to paste.".into());
+            return;
+        }
+        let has_audio = self.clip_has_audio(&clip);
+        clip.timeline_start =
+            self.non_overlapping_start(clip.v_track, clip.a_track, has_audio, self.playhead, clip.len(), 0);
+        self.push_undo();
+        clip.id = self.new_id();
+        self.selected = Some(clip.id);
+        self.playhead = clip.timeline_end();
+        self.clips.push(clip);
+        self.after_edit();
+    }
+
+    /// Q / W: trims the start (or end) of the clip under the playhead to the
+    /// playhead and closes the gap.
+    fn ripple_trim_to_playhead(&mut self, start: bool) {
+        let t = self.playhead;
+        let Some(index) = self
+            .selected
+            .and_then(|id| self.index_of(id))
+            .filter(|&i| {
+                let c = &self.clips[i];
+                t > c.timeline_start + MIN_CLIP && t < c.timeline_end() - MIN_CLIP
+            })
+            .or_else(|| self.split_target_at(t).map(|(i, _)| i))
+        else {
+            return;
+        };
+        let clip = self.clips[index].clone();
+        if self.clip_locked(&clip) || t <= clip.timeline_start + MIN_CLIP || t >= clip.timeline_end() - MIN_CLIP {
+            return;
+        }
+        self.push_undo();
+        let source_t = clip.source_time(t);
+        if start {
+            let removed = t - clip.timeline_start;
+            self.clips[index].start = source_t;
+            for anim in self.clips[index].vfx.anims_mut() {
+                anim.shift_keys(removed as f32);
+            }
+            self.ripple_tracks(clip.v_track, clip.a_track, clip.timeline_start + 1e-6, -removed, None);
+            self.clips[index].timeline_start = clip.timeline_start;
+            self.playhead = clip.timeline_start;
+        } else {
+            let removed = clip.timeline_end() - t;
+            self.clips[index].end = source_t;
+            self.ripple_tracks(clip.v_track, clip.a_track, clip.timeline_end() - 1e-6, -removed, None);
+            self.playhead = t;
+        }
+        self.after_edit();
+    }
+
+    fn set_in_point(&mut self) {
+        let t = self.playhead.clamp(0.0, self.total());
+        self.in_point = Some(t);
+        if self.out_point.is_some_and(|o| o <= t) {
+            self.out_point = None;
+        }
+    }
+
+    fn set_out_point(&mut self) {
+        let t = self.playhead.clamp(0.0, self.total());
+        self.out_point = Some(t);
+        if self.in_point.is_some_and(|i| i >= t) {
+            self.in_point = None;
+        }
+    }
+
     fn add_marker(&mut self) {
         let t = self.playhead.clamp(0.0, self.total().max(0.0));
-        if !self.markers.iter().any(|&m| (m - t).abs() < 0.05) {
-            self.markers.push(t);
-            self.markers.sort_by(|a, b| a.total_cmp(b));
+        if !self.markers.iter().any(|m| (m.t - t).abs() < 0.05) {
+            self.markers.push(Marker {
+                t,
+                name: format!("Marker {}", self.markers.len() + 1),
+                color: MarkerColor::Green,
+                duration: 0.0,
+                notes: String::new(),
+            });
+            self.markers.sort_by(|a, b| a.t.total_cmp(&b.t));
+            self.dirty = true;
         }
     }
 
@@ -1308,9 +1928,40 @@ impl Editor {
     // Docked Premiere Pro 4-Quadrant Editing Workspace
     // -----------------------------------------------------------------
 
+    /// Applies `SCRODER_UI_SNAPSHOT_EDITOR` once the media has loaded
+    /// (debug builds, for interface snapshots).
+    fn apply_snapshot_setup(&mut self) {
+        if self.snapshot_setup_done || self.sources.iter().any(|s| s.info.is_none() && s.error.is_none()) {
+            return;
+        }
+        self.snapshot_setup_done = true;
+        let Some(setup) = crate::snapshot::editor_setup() else {
+            return;
+        };
+        if let Some(n) = setup.select {
+            self.selected = self.clips.get(n.saturating_sub(1)).map(|c| c.id);
+        }
+        if let Some(t) = setup.playhead {
+            self.playhead = t.clamp(0.0, self.total());
+            self.frame_key = None;
+        }
+        match setup.tab.as_deref() {
+            Some("source") => self.inspector_tab = InspectorTab::Source,
+            Some("sequence") => self.inspector_tab = InspectorTab::Sequence,
+            Some("export") => self.export = ExportState::Settings,
+            Some("effects") => self.project_tab = ProjectTab::Effects,
+            Some("markers") => self.project_tab = ProjectTab::Markers,
+            _ => {}
+        }
+        if setup.play {
+            self.play();
+        }
+    }
+
     pub fn ui(&mut self, root: &mut egui::Ui) -> Vec<EditorEvent> {
         let ctx = root.ctx().clone();
         self.receive_loaded(&ctx);
+        self.apply_snapshot_setup();
         let mut events = Vec::new();
         self.poll_export(&mut events);
         let p = pal();
@@ -1476,39 +2127,40 @@ impl Editor {
         let ctx = ui.ctx().clone();
         let mut do_import = false;
         panel_tab_bar(ui, |ui| {
-            if panel_tab(ui, "Project", self.project_tab == ProjectTab::Project).clicked() {
-                self.project_tab = ProjectTab::Project;
-            }
-            if panel_tab(ui, "Shortcuts", self.project_tab == ProjectTab::Shortcuts).clicked() {
-                self.project_tab = ProjectTab::Shortcuts;
-            }
-            if self.project_tab == ProjectTab::Project && !self.sources.is_empty() {
-                ui.label(
-                    RichText::new(format!("{} items", self.sources.len()))
-                        .size(11.0)
-                        .color(p.muted_dim),
-                );
-            }
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if button_sized(
-                    ui,
-                    Some(Icon::Import),
-                    "Import",
-                    ButtonKind::Secondary,
-                    78.0,
-                    22.0,
-                )
-                .on_hover_text("Import media files")
-                .clicked()
-                {
-                    do_import = true;
+            for (tab, title) in [
+                (ProjectTab::Project, "Project"),
+                (ProjectTab::Effects, "Effects"),
+                (ProjectTab::Markers, "Markers"),
+                (ProjectTab::Shortcuts, "Keys"),
+            ] {
+                if panel_tab(ui, title, self.project_tab == tab).clicked() {
+                    self.project_tab = tab;
                 }
-            });
+            }
+            if self.project_tab == ProjectTab::Project && ui.available_width() > 34.0 {
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    if icon_button_sized(ui, Icon::Import, "Import media files", 22.0).clicked() {
+                        do_import = true;
+                    }
+                });
+            }
         });
         if do_import {
             self.import_dialog(&ctx);
         }
 
+        if self.project_tab == ProjectTab::Effects {
+            egui::Frame::new()
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| self.effects_browser(ui));
+            return;
+        }
+        if self.project_tab == ProjectTab::Markers {
+            egui::Frame::new()
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| self.markers_list(ui));
+            return;
+        }
         if self.project_tab == ProjectTab::Shortcuts {
             egui::ScrollArea::vertical()
                 .id_salt("project_shortcuts_scroll")
@@ -1786,6 +2438,25 @@ impl Editor {
                             .color(p.muted_dim),
                     );
                 }
+                let mut quality = self.playback_quality;
+                egui::ComboBox::from_id_salt("program_quality")
+                    .width(52.0)
+                    .selected_text(RichText::new(quality.label()).size(11.0).color(p.text_soft))
+                    .show_ui(ui, |ui| {
+                        for q in PlaybackQuality::ALL {
+                            ui.selectable_value(&mut quality, q, q.label());
+                        }
+                    })
+                    .response
+                    .on_hover_text("Playback resolution: lower is smoother on slow computers");
+                if quality != self.playback_quality {
+                    self.playback_quality = quality;
+                    self.frame_key = None;
+                    if self.playing.is_some() {
+                        let t = self.playhead;
+                        self.seek(t);
+                    }
+                }
                 let scale_label = if self.scale_mode == ScaleMode::Fit {
                     "Fit"
                 } else {
@@ -2012,8 +2683,8 @@ impl Editor {
 
                 // Centered transport buttons (adaptive width so controls never clip on narrow Program Monitor)
                 let btn_gap = 2.0f32;
-                let show_edits = row.width() >= 460.0;
-                let btn_count: f32 = if show_edits { 7.0 } else { 5.0 };
+                let show_edits = row.width() >= 560.0;
+                let btn_count: f32 = if show_edits { 10.0 } else { 5.0 };
                 let controls_w: f32 = (btn_count * 28.0
                     + (btn_count - 1.0) * btn_gap
                     + if show_edits { 10.0 } else { 0.0 })
@@ -2054,6 +2725,12 @@ impl Editor {
                     }
                     if show_edits {
                         separator(ui);
+                        if text_button(ui, "{", "Mark In (I)").clicked() {
+                            self.set_in_point();
+                        }
+                        if text_button(ui, "}", "Mark Out (O)").clicked() {
+                            self.set_out_point();
+                        }
                         if icon_button_sized(ui, Icon::Marker, "Add marker (M)", 28.0).clicked() {
                             self.add_marker();
                         }
@@ -2061,6 +2738,9 @@ impl Editor {
                             .clicked()
                         {
                             self.split();
+                        }
+                        if icon_button_sized(ui, Icon::Image, "Export frame as PNG", 28.0).clicked() {
+                            self.export_frame();
                         }
                     }
                 });
@@ -2190,262 +2870,7 @@ impl Editor {
                             return;
                         };
 
-                        let mut clip = self.clips[index].clone();
-                        let source = &self.sources[clip.source];
-                        let is_image = source.info.as_ref().is_some_and(|i| i.is_image);
-                        let has_audio = source.info.as_ref().is_some_and(|i| i.has_audio);
-                        let duration = source.info.as_ref().map(|i| i.duration).unwrap_or(clip.end);
-                        let name = source.name.clone();
-                        let mut action = None;
-
-                        let clip_locked = self.clip_locked(&clip);
-                        let audio_locked = self.is_audio_track_locked(clip.a_track);
-
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "Clip {} · V{}{}",
-                                    index + 1,
-                                    clip.v_track + 1,
-                                    if has_audio {
-                                        format!(" / A{}", clip.a_track + 1)
-                                    } else {
-                                        String::new()
-                                    }
-                                ))
-                                .size(11.0)
-                                .family(theme::bold())
-                                .color(p.accent_hi),
-                            );
-                        });
-                        ui.add(
-                            egui::Label::new(RichText::new(&name).size(12.5).color(p.text))
-                                .truncate(),
-                        );
-                        ui.add_space(8.0);
-
-                        nle_section(ui, "Sequence Placement & Track");
-                        ui.add_enabled_ui(!clip_locked, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("Start").size(11.5).color(p.muted));
-                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                    let mut ts = clip.timeline_start;
-                                    ui.add_sized(
-                                        vec2(110.0, 26.0),
-                                        egui::DragValue::new(&mut ts)
-                                            .range(0.0..=36000.0)
-                                            .speed(0.05)
-                                            .fixed_decimals(2)
-                                            .suffix(" s"),
-                                    );
-                                    if (ts - clip.timeline_start).abs() > 1e-4 {
-                                        clip.timeline_start = ts.max(0.0);
-                                    }
-                                });
-                            });
-                            ui.add_space(4.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new("Video Track").size(11.0).color(p.muted_dim));
-                                for v in 0..self.video_tracks.len() {
-                                    let active = clip.v_track == v;
-                                    if pill_choice(ui, &format!("V{}", v + 1), active, p.accent)
-                                        .clicked()
-                                        && !self.is_video_track_locked(v)
-                                    {
-                                        clip.v_track = v;
-                                    }
-                                }
-                            });
-                            if has_audio {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        RichText::new("Audio Track")
-                                            .size(11.0)
-                                            .color(p.muted_dim),
-                                    );
-                                    for a in 0..self.audio_tracks.len() {
-                                        let active = clip.a_track == a;
-                                        if pill_choice(
-                                            ui,
-                                            &format!("A{}", a + 1),
-                                            active,
-                                            p.clip_audio_head,
-                                        )
-                                        .clicked()
-                                            && !self.is_audio_track_locked(a)
-                                        {
-                                            clip.a_track = a;
-                                        }
-                                    }
-                                });
-                            }
-                        });
-                        ui.add_space(8.0);
-
-                        nle_section(ui, if is_image { "Timing" } else { "Source & Trim" });
-                        let (start_max, end_min) = (clip.end - MIN_CLIP, clip.start + MIN_CLIP);
-                        ui.add_enabled_ui(!clip_locked, |ui| {
-                            if is_image {
-                                let mut dur = clip.len();
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new("Duration").size(11.5).color(p.muted));
-                                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                        ui.add_sized(
-                                            vec2(110.0, 26.0),
-                                            egui::DragValue::new(&mut dur)
-                                                .range(MIN_CLIP..=300.0)
-                                                .speed(0.1)
-                                                .fixed_decimals(2)
-                                                .suffix(" s"),
-                                        );
-                                    });
-                                });
-                                if (dur - clip.len()).abs() > 1e-4 {
-                                    clip.start = 0.0;
-                                    clip.end = dur;
-                                }
-                            } else {
-                                ui.columns(2, |columns| {
-                                    for (column, (label, value, range)) in columns.iter_mut().zip([
-                                        ("In Point", &mut clip.start, 0.0..=start_max),
-                                        ("Out Point", &mut clip.end, end_min..=duration),
-                                    ]) {
-                                        column.spacing_mut().item_spacing.y = 3.0;
-                                        column.label(
-                                            RichText::new(label).size(11.0).color(p.muted_dim),
-                                        );
-                                        column.add_sized(
-                                            vec2(column.available_width(), 26.0),
-                                            egui::DragValue::new(value)
-                                                .range(range)
-                                                .speed(0.05)
-                                                .fixed_decimals(2)
-                                                .suffix(" s"),
-                                        );
-                                    }
-                                });
-                            }
-                        });
-                        ui.add_space(4.0);
-                        prop_row(ui, "Clip Duration", &fmt_time(clip.len(), true));
-                        ui.add_space(10.0);
-
-                        nle_section(ui, "Audio");
-                        if !has_audio {
-                            ui.label(
-                                RichText::new("No audio track on this clip.")
-                                    .size(11.5)
-                                    .color(p.muted_dim),
-                            );
-                        } else {
-                            ui.add_enabled_ui(!audio_locked, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new("Level").size(11.5).color(p.muted));
-                                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                        let db_str = if clip.muted || clip.volume <= 0.001 {
-                                            "-∞ dB".to_string()
-                                        } else {
-                                            let db = 20.0 * clip.volume.log10();
-                                            format!("{db:+.1} dB ({:.0}%)", clip.volume * 100.0)
-                                        };
-                                        ui.label(
-                                            RichText::new(db_str)
-                                                .font(FontId::monospace(11.0))
-                                                .color(p.timecode),
-                                        );
-                                    });
-                                });
-                                let mut percent = clip.volume * 100.0;
-                                ui.spacing_mut().slider_width = (ui.available_width() - 54.0).max(60.0);
-                                ui.add_enabled(
-                                    !clip.muted,
-                                    egui::Slider::new(&mut percent, 0.0..=200.0)
-                                        .suffix("%")
-                                        .fixed_decimals(0),
-                                );
-                                clip.volume = percent / 100.0;
-                                toggle_row(ui, Icon::Mute, "Mute Clip", "", &mut clip.muted);
-                            });
-                        }
-                        ui.add_space(8.0);
-
-                        nle_section(ui, "Actions");
-                        ui.add_enabled_ui(!clip_locked, |ui| {
-                            ui.horizontal(|ui| {
-                                let half =
-                                    (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
-                                if button_sized(
-                                    ui,
-                                    Some(Icon::Scissors),
-                                    "Split",
-                                    ButtonKind::Secondary,
-                                    half,
-                                    28.0,
-                                )
-                                .on_hover_text("Split at playhead (S)")
-                                .clicked()
-                                {
-                                    action = Some(0);
-                                }
-                                let dup_tip = if cfg!(target_os = "macos") {
-                                    "Duplicate clip (⌘D)"
-                                } else {
-                                    "Duplicate clip (Ctrl+D)"
-                                };
-                                if button_sized(
-                                    ui,
-                                    Some(Icon::Duplicate),
-                                    "Duplicate",
-                                    ButtonKind::Secondary,
-                                    half,
-                                    28.0,
-                                )
-                                .on_hover_text(dup_tip)
-                                .clicked()
-                                {
-                                    action = Some(1);
-                                }
-                            });
-                            ui.add_space(4.0);
-                            if wide_button(
-                                ui,
-                                Some(Icon::Trash),
-                                "Delete Clip",
-                                ButtonKind::Danger,
-                                28.0,
-                            )
-                            .on_hover_text("Ripple delete (Del)")
-                            .clicked()
-                            {
-                                action = Some(2);
-                            }
-                        });
-
-                        let pointer_down = ui.ctx().input(|i| i.pointer.any_down());
-                        if !pointer_down {
-                            self.inspector_undo_armed = true;
-                        }
-                        if clip != self.clips[index] {
-                            if !pointer_down || self.inspector_undo_armed {
-                                self.undo.push(self.clips.clone());
-                                if self.undo.len() > 200 {
-                                    self.undo.remove(0);
-                                }
-                                self.redo.clear();
-                                self.inspector_undo_armed = false;
-                            }
-                            self.clips[index] = clip;
-                            self.after_edit();
-                            if self.playing.is_some() {
-                                self.stop();
-                            }
-                        }
-                        match action {
-                            Some(0) => self.split(),
-                            Some(1) => self.duplicate_selected(),
-                            Some(2) => self.delete_selected(),
-                            _ => {}
-                        }
+                        self.effect_controls(ui, index);
                     });
             });
         if open_export {
@@ -2567,6 +2992,8 @@ impl Editor {
         let custom_ratio = self.aspect_ratio != AspectRatio::Auto;
         let mut options = vec![(Resolution::Source, None, "Original")];
         for (res, label) in [
+            (Resolution::P2160, "4K (2160p)"),
+            (Resolution::P1440, "1440p"),
             (Resolution::P1080, "1080p"),
             (Resolution::P720, "720p"),
             (Resolution::P480, "480p"),
@@ -3367,6 +3794,7 @@ impl Editor {
         let mut clicked_clip = None;
         let mut razor_cut_t = None;
         let mut new_drag = None;
+        let mut menu_action: Option<(u64, ClipMenu)> = None;
 
         let forward_anchor = if self.tool == TimelineTool::TrackSelect {
             self.selected
@@ -3412,6 +3840,10 @@ impl Editor {
             let any_hovered = v_hovered || a_hovered;
             let any_clicked =
                 v_resp.as_ref().is_some_and(|r| r.clicked()) || a_resp.as_ref().is_some_and(|r| r.clicked());
+            let has_sound = self.clip_has_audio(clip);
+            for resp in v_resp.iter().chain(a_resp.iter()) {
+                resp.context_menu(|ui| clip_menu(ui, clip, has_sound, &mut menu_action));
+            }
 
             if razor {
                 if any_hovered {
@@ -3526,7 +3958,8 @@ impl Editor {
                         while x < strip_rect.right() && tile.x > 4.0 {
                             if x + tile.x >= x0 && x <= rect.right() {
                                 let t = clip.start
-                                    + ((x - strip_rect.left() + tile.x / 2.0) / pps) as f64;
+                                    + ((x - strip_rect.left() + tile.x / 2.0) / pps) as f64
+                                        * clip.speed;
                                 let texture = nearest_thumb(&source.thumbs, t);
                                 clip_painter.image(
                                     texture.id(),
@@ -3552,10 +3985,17 @@ impl Editor {
                         pos2(head_rect.left() + 4.0, head_rect.center().y - 5.5),
                         vec2(16.0, 11.0),
                     );
+                    let has_fx = !clip.vfx.is_default()
+                        || !clip.afx.is_default()
+                        || (clip.speed - 1.0).abs() > 1e-6;
                     clip_painter.rect_filled(
                         fx_rect,
                         CornerRadius::same(2),
-                        Color32::from_black_alpha(120),
+                        if has_fx {
+                            Color32::from_rgb(214, 160, 40)
+                        } else {
+                            Color32::from_black_alpha(120)
+                        },
                     );
                     clip_painter.text(
                         fx_rect.center(),
@@ -3641,7 +4081,7 @@ impl Editor {
                         let mut x = a_rect.left().max(x0);
                         let end = a_rect.right().min(rect.right());
                         while x < end {
-                            let t = clip.start + ((x - a_rect.left()) / pps) as f64;
+                            let t = clip.start + ((x - a_rect.left()) / pps) as f64 * clip.speed;
                             let idx = (t * media::WAVE_RATE) as usize;
                             let peak = (source.wave.get(idx).copied().unwrap_or(0.0) * clip.volume)
                                 .min(1.0);
@@ -3673,6 +4113,83 @@ impl Editor {
                 }
             }
 
+            // Transitions, fades, speed and keyframes on the clip body.
+            let v_area = video_rect.intersect(lanes_viewport);
+            if clip.video_on && v_area.width() > 1.0 && v_area.height() > 4.0 {
+                let overlay = lane_painter.with_clip_rect(v_area);
+                let body = Rect::from_min_max(
+                    pos2(video_rect.left(), video_rect.top() + CLIP_HEAD_H.min(video_rect.height() * 0.45)),
+                    video_rect.max,
+                );
+                let mark_transition = |t: Option<Transition>, at_end: bool| {
+                    let Some(t) = t else { return };
+                    let w = (t.duration as f32 * pps).clamp(6.0, body.width() * 0.5);
+                    let r = if at_end {
+                        Rect::from_min_max(pos2(body.right() - w, body.top()), body.max)
+                    } else {
+                        Rect::from_min_max(body.min, pos2(body.left() + w, body.bottom()))
+                    };
+                    overlay.rect_filled(r, CornerRadius::same(2), Color32::from_rgba_unmultiplied(120, 80, 220, 150));
+                    let (a, b) = if at_end {
+                        (r.left_bottom(), r.right_top())
+                    } else {
+                        (r.left_top(), r.right_bottom())
+                    };
+                    overlay.line_segment([a, b], Stroke::new(1.0, Color32::from_white_alpha(170)));
+                    overlay.rect_stroke(r, CornerRadius::same(2), Stroke::new(1.0, Color32::from_white_alpha(120)), StrokeKind::Inside);
+                };
+                mark_transition(clip.transition_in, false);
+                mark_transition(clip.transition_out, true);
+                let fade_line = |seconds: f32, at_end: bool| {
+                    if seconds <= 0.0 {
+                        return;
+                    }
+                    let w = (seconds * pps).min(body.width());
+                    let (a, b) = if at_end {
+                        (pos2(body.right() - w, body.top() + 1.0), pos2(body.right(), body.bottom()))
+                    } else {
+                        (pos2(body.left(), body.bottom()), pos2(body.left() + w, body.top() + 1.0))
+                    };
+                    overlay.line_segment([a, b], Stroke::new(1.5, Color32::from_white_alpha(220)));
+                };
+                fade_line(clip.vfx.fade_in, false);
+                fade_line(clip.vfx.fade_out, true);
+                if (clip.speed - 1.0).abs() > 1e-6 && video_rect.width() > 70.0 {
+                    let text = format!("{:.0}%", clip.speed * 100.0);
+                    let badge = Rect::from_min_size(pos2(body.right() - 36.0, body.top() + 3.0), vec2(32.0, 12.0));
+                    overlay.rect_filled(badge, CornerRadius::same(2), Color32::from_black_alpha(160));
+                    overlay.text(badge.center(), Align2::CENTER_CENTER, text, FontId::monospace(8.5), Color32::WHITE);
+                }
+                let mut key_times: Vec<f32> = [
+                    &clip.vfx.scale,
+                    &clip.vfx.pos_x,
+                    &clip.vfx.pos_y,
+                    &clip.vfx.rotation,
+                    &clip.vfx.opacity,
+                ]
+                .iter()
+                .flat_map(|a| a.keys.iter().map(|k| k.t))
+                .collect();
+                key_times.sort_by(|a, b| a.total_cmp(b));
+                key_times.dedup_by(|a, b| (*a - *b).abs() < 1e-3);
+                for kt in key_times {
+                    if kt as f64 > clip.len() + 1e-3 {
+                        continue;
+                    }
+                    let c = pos2(video_rect.left() + kt * pps, body.bottom() - 6.0);
+                    overlay.add(egui::Shape::convex_polygon(
+                        vec![c + vec2(0.0, -4.0), c + vec2(4.0, 0.0), c + vec2(0.0, 4.0), c + vec2(-4.0, 0.0)],
+                        Color32::from_rgb(250, 210, 80),
+                        Stroke::new(1.0, Color32::from_black_alpha(160)),
+                    ));
+                }
+                if !clip.video_on {
+                    overlay.rect_filled(v_area, CornerRadius::same(2), Color32::from_black_alpha(140));
+                }
+            } else if !clip.video_on && v_area.width() > 1.0 {
+                lane_painter.rect_filled(v_area, CornerRadius::same(2), Color32::from_black_alpha(150));
+            }
+
             // Borders / selection highlight (Premiere Pro crisp bright selection stroke)
             let border = if selected || forward_selected {
                 Stroke::new(1.5, Color32::WHITE)
@@ -3702,6 +4219,44 @@ impl Editor {
                         CornerRadius::same(1),
                         Color32::from_white_alpha(200),
                     );
+                }
+            }
+        }
+
+        // Effects and transitions dragged from the Effects browser.
+        if let Some(item) = egui::DragAndDrop::payload::<browser::BrowserItem>(ui.ctx()) {
+            if let Some(pos) = hover_pos {
+                let target = self.clips.iter().enumerate().find_map(|(i, clip)| {
+                    let x_a = to_x(clip.timeline_start);
+                    let x_b = to_x(clip.timeline_end());
+                    let lane = v_lanes[clip.v_track.min(v_count - 1)];
+                    let a_lane = a_lanes[clip.a_track.min(a_count - 1)];
+                    let in_x = pos.x >= x_a && pos.x <= x_b;
+                    let in_y = (pos.y >= lane.top() && pos.y <= lane.bottom())
+                        || (self.clip_has_audio(clip) && pos.y >= a_lane.top() && pos.y <= a_lane.bottom());
+                    (in_x && in_y).then(|| {
+                        let at_end = pos.x > (x_a + x_b) / 2.0;
+                        let lane = if pos.y >= a_lane.top() && pos.y <= a_lane.bottom() { a_lane } else { lane };
+                        (i, at_end, Rect::from_min_max(pos2(x_a, lane.top()), pos2(x_b, lane.bottom())))
+                    })
+                });
+                if let Some((index, at_end, area)) = target {
+                    let area = area.intersect(lanes_viewport);
+                    lane_painter.rect_stroke(area, CornerRadius::same(3), Stroke::new(2.0, p.accent_hi), StrokeKind::Inside);
+                    if matches!(*item, browser::BrowserItem::Transition(_)) {
+                        let w = (area.width() * 0.25).clamp(8.0, 60.0);
+                        let edge = if at_end {
+                            Rect::from_min_max(pos2(area.right() - w, area.top()), area.max)
+                        } else {
+                            Rect::from_min_max(area.min, pos2(area.left() + w, area.bottom()))
+                        };
+                        lane_painter.rect_filled(edge, CornerRadius::same(3), p.accent.gamma_multiply(0.45));
+                    }
+                    if ui.input(|i| i.pointer.any_released()) {
+                        if let Some(item) = egui::DragAndDrop::take_payload::<browser::BrowserItem>(ui.ctx()) {
+                            self.apply_browser_item(index, *item, at_end);
+                        }
+                    }
                 }
             }
         }
@@ -3767,6 +4322,35 @@ impl Editor {
         if let Some(t) = razor_cut_t {
             self.split_at(t);
         }
+        if clicked_clip.is_none() {
+            let mut paste = false;
+            let mut close = false;
+            let mut marker = false;
+            response.context_menu(|ui| {
+                if ui.add_enabled(self.clipboard.is_some(), egui::Button::new("Paste at Playhead")).clicked() {
+                    paste = true;
+                }
+                if ui.button("Close All Gaps").clicked() {
+                    close = true;
+                }
+                if ui.button("Add Marker at Playhead").clicked() {
+                    marker = true;
+                }
+            });
+            if paste {
+                self.paste();
+            }
+            if close {
+                self.close_gaps();
+            }
+            if marker {
+                self.add_marker();
+            }
+        }
+        if let Some((id, action)) = menu_action {
+            self.selected = Some(id);
+            self.run_clip_menu(action);
+        }
 
         if let Some(drag) = new_drag {
             self.push_undo();
@@ -3821,17 +4405,31 @@ impl Editor {
                         .as_ref()
                         .map(|i| i.duration)
                         .unwrap_or(end);
-                    let dt = ((pos.x - grab_x) / pps) as f64;
+                    let speed = self.clips[index].speed;
+                    let is_image = self.sources[self.clips[index].source]
+                        .info
+                        .as_ref()
+                        .is_some_and(|i| i.is_image);
+                    // Pointer movement is timeline time; source points move
+                    // `speed` times as far.
+                    let dt = ((pos.x - grab_x) / pps) as f64 * speed;
                     if left {
+                        let lowest = if is_image { f64::MIN } else { 0.0 };
                         let new_start = (start + dt)
-                            .clamp(0.0, end - MIN_CLIP)
-                            .max(start - orig_timeline_start);
-                        let delta = new_start - start;
+                            .clamp(lowest, end - MIN_CLIP)
+                            .max(start - orig_timeline_start * speed);
+                        let delta = (new_start - start) / speed;
                         self.clips[index].start = new_start;
                         self.clips[index].timeline_start = (orig_timeline_start + delta).max(0.0);
+                        if is_image && new_start < 0.0 {
+                            // Stills have no source time; keep `start` at zero.
+                            self.clips[index].end = end - new_start;
+                            self.clips[index].start = 0.0;
+                        }
                         self.playhead = self.clips[index].timeline_start;
                     } else {
-                        self.clips[index].end = (end + dt).clamp(start + MIN_CLIP, duration);
+                        let longest = if is_image { f64::MAX } else { duration };
+                        self.clips[index].end = (end + dt).clamp(start + MIN_CLIP, longest);
                         self.playhead =
                             self.clips[index].timeline_end() - 1.0 / PREVIEW_FPS;
                     }
@@ -3899,9 +4497,23 @@ impl Editor {
             self.drag = None;
         }
 
-        // Timeline markers (green flags on ruler)
-        for &mt in &self.markers {
-            let mx = to_x(mt);
+        // Timeline markers (colored flags on the ruler, ranges as bars)
+        for marker in &self.markers {
+            let mx = to_x(marker.t);
+            let color = marker.color.color();
+            if marker.duration > 0.0 {
+                let mx2 = to_x(marker.t + marker.duration);
+                if mx2 >= x0 && mx <= rect.right() {
+                    painter.rect_filled(
+                        Rect::from_min_max(
+                            pos2(mx.max(x0), ruler.top() + 1.0),
+                            pos2(mx2.min(rect.right()), ruler.top() + 7.0),
+                        ),
+                        CornerRadius::same(1),
+                        color.gamma_multiply(0.55),
+                    );
+                }
+            }
             if mx >= x0 && mx <= rect.right() {
                 painter.add(egui::Shape::convex_polygon(
                     vec![
@@ -3911,9 +4523,36 @@ impl Editor {
                         pos2(mx, ruler.top() + 11.0),
                         pos2(mx - 4.0, ruler.top() + 7.0),
                     ],
-                    p.success,
+                    color,
                     Stroke::NONE,
                 ));
+                if !marker.name.is_empty() && self.pps > 20.0 {
+                    painter.text(
+                        pos2(mx + 6.0, ruler.top() + 1.0),
+                        Align2::LEFT_TOP,
+                        &marker.name,
+                        FontId::proportional(9.5),
+                        color,
+                    );
+                }
+            }
+        }
+        // In / Out range
+        if self.in_point.is_some() || self.out_point.is_some() {
+            let a = self.in_point.unwrap_or(0.0);
+            let b = self.out_point.unwrap_or(total);
+            let (xa, xb) = (to_x(a).max(x0), to_x(b).min(rect.right()));
+            if xb > xa {
+                painter.rect_filled(
+                    Rect::from_min_max(pos2(xa, ruler.bottom() - 5.0), pos2(xb, ruler.bottom())),
+                    CornerRadius::ZERO,
+                    p.accent.gamma_multiply(0.5),
+                );
+                lane_painter.rect_filled(
+                    Rect::from_min_max(pos2(xa, lanes_viewport.top()), pos2(xb, lanes_viewport.bottom())),
+                    CornerRadius::ZERO,
+                    p.accent.gamma_multiply(0.05),
+                );
             }
         }
 
@@ -3988,6 +4627,8 @@ impl Editor {
             Some((rw, rh)) => {
                 let short_base = match self.resolution {
                     Resolution::Source => sw.min(sh).max(480).min(1080),
+                    Resolution::P2160 => 2160,
+                    Resolution::P1440 => 1440,
                     Resolution::P1080 => 1080,
                     Resolution::P720 => 720,
                     Resolution::P480 => 480,
@@ -4005,6 +4646,19 @@ impl Editor {
         }
     }
 
+    /// Timeline range the export covers.
+    fn export_range(&self) -> (f64, f64) {
+        let total = self.total();
+        if self.export_in_out {
+            let a = self.in_point.unwrap_or(0.0).clamp(0.0, total);
+            let b = self.out_point.unwrap_or(total).clamp(a, total);
+            if b - a > 0.05 {
+                return (a, b);
+            }
+        }
+        (0.0, total)
+    }
+
     fn start_export(&mut self, ctx: &egui::Context) {
         let Some(first) = self
             .clips
@@ -4013,10 +4667,11 @@ impl Editor {
         else {
             return;
         };
-        let suggested = export::default_output(&first);
+        let format = self.export_format;
+        let suggested = export::default_output(&first, format);
         let mut dialog = rfd::FileDialog::new()
-            .set_title("Export video")
-            .add_filter("MP4 video", &["mp4"])
+            .set_title("Export")
+            .add_filter(format.label(), &[format.extension()])
             .set_file_name(file_name(&suggested));
         if let Some(dir) = suggested.parent().filter(|d| d.is_dir()) {
             dialog = dialog.set_directory(dir);
@@ -4024,8 +4679,11 @@ impl Editor {
         let Some(mut output) = dialog.save_file() else {
             return;
         };
-        if output.extension().is_none() {
-            output.set_extension("mp4");
+        if !output
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case(format.extension()))
+        {
+            output.set_extension(format.extension());
         }
         if self.sources.iter().any(|s| s.path == output) {
             self.export = ExportState::Done(Err(
@@ -4035,48 +4693,46 @@ impl Editor {
         }
 
         let (width, height) = self.project_size();
-        let mut active_sources = Vec::new();
-        let mut remap = std::collections::HashMap::new();
-        let mut export_clips = Vec::with_capacity(self.clips.len());
-        for c in &self.clips {
-            let has_audio = self.clip_has_audio(c);
-            let video_visible = self.track_video_visible(c.v_track);
-            let audio_audible = has_audio && !c.muted && self.track_audio_audible(c.a_track) && c.volume > 0.0;
-            if !video_visible && !audio_audible {
-                continue;
-            }
-            let new_src = *remap.entry(c.source).or_insert_with(|| {
-                let idx = active_sources.len();
-                active_sources.push(self.sources[c.source].path.clone());
-                idx
-            });
-            export_clips.push(ExportClip {
-                source: new_src,
-                start: c.start,
-                end: c.end,
-                timeline_start: c.timeline_start,
-                v_track: c.v_track,
-                a_track: c.a_track,
-                volume: if c.muted { 0.0 } else { c.volume },
-                has_audio,
-                video_visible,
-                audio_audible,
-            });
-        }
         let job = ExportJob {
-            sources: active_sources,
-            clips: export_clips,
+            timeline: self.render_timeline(self.export_fps),
+            range: self.export_range(),
             width,
             height,
-            fps: self.export_fps,
+            format,
             quality: self.quality,
-            scale_mode: self.scale_mode,
             output,
         };
         self.export = match export::start(job, ctx.clone()) {
             Ok(handle) => ExportState::Running(handle),
             Err(err) => ExportState::Done(Err(format!("{err:#}"))),
         };
+    }
+
+    /// Saves the Program monitor frame at the playhead as a PNG.
+    fn export_frame(&mut self) {
+        if self.clips.is_empty() {
+            return;
+        }
+        let suggested = util::timestamped_path(&util::screenshots_dir(), "png");
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Export frame")
+            .add_filter("PNG image", &["png"])
+            .set_file_name(file_name(&suggested));
+        if let Some(dir) = suggested.parent().filter(|d| d.is_dir()) {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(mut output) = dialog.save_file() else {
+            return;
+        };
+        if output.extension().is_none() {
+            output.set_extension("png");
+        }
+        let t = self.playhead.min((self.total() - 1.0 / self.export_fps as f64).max(0.0));
+        let tl = self.render_timeline(self.export_fps);
+        self.notice = Some(match export::export_frame(&tl, t, self.project_size(), &output) {
+            Ok(()) => format!("Frame saved to {}", file_name(&output)),
+            Err(err) => format!("Could not export the frame: {err:#}"),
+        });
     }
 
     fn export_dialog(&mut self, ctx: &egui::Context) {
@@ -4086,6 +4742,7 @@ impl Editor {
         let p = pal();
         let mut close = false;
         let mut start = false;
+        let mut export_frame = false;
         let mut open: Option<(PathBuf, bool)> = None;
         let (w, h) = self.project_size();
 
@@ -4101,88 +4758,174 @@ impl Editor {
                 ui.set_width(390.0);
                 match &self.export {
                     ExportState::Settings => {
+                        if self.export_formats.is_empty() {
+                            self.export_formats = ExportFormat::available();
+                            if !self.export_formats.contains(&self.export_format) {
+                                if let Some(first) = self.export_formats.first() {
+                                    self.export_format = *first;
+                                }
+                            }
+                        }
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("Export Settings")
+                                RichText::new("Export")
                                     .size(15.0)
                                     .family(theme::bold())
                                     .color(p.text),
                             );
                             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(
-                                    RichText::new("H.264 · MP4 · AAC")
+                                    RichText::new(self.export_format.short())
                                         .font(FontId::monospace(11.0))
                                         .color(p.muted),
                                 );
                             });
                         });
-                        ui.add_space(12.0);
-                        ui.label(RichText::new("Aspect Ratio").size(11.5).color(p.muted));
-                        let ratio_opts: Vec<(AspectRatio, &str)> =
-                            AspectRatio::ALL.iter().map(|r| (*r, r.label())).collect();
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("Preset").size(11.5).color(p.muted));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                            for (label, ratio, res) in [
+                                ("YouTube 1080p", AspectRatio::Ratio16x9, Resolution::P1080),
+                                ("YouTube 4K", AspectRatio::Ratio16x9, Resolution::P2160),
+                                ("Shorts · Reels · TikTok", AspectRatio::Ratio9x16, Resolution::P1080),
+                                ("Square 1080", AspectRatio::Ratio1x1, Resolution::P1080),
+                                ("Original", AspectRatio::Auto, Resolution::Source),
+                            ] {
+                                let active = self.aspect_ratio == ratio && self.resolution == res;
+                                if inspector::chip(ui, label, active).clicked() {
+                                    self.aspect_ratio = ratio;
+                                    self.resolution = res;
+                                    if ratio != AspectRatio::Auto
+                                        && matches!(
+                                            self.export_format,
+                                            ExportFormat::Mp3 | ExportFormat::Wav | ExportFormat::M4a
+                                        )
+                                    {
+                                        self.export_format = ExportFormat::H264;
+                                    }
+                                    self.frame_key = None;
+                                }
+                            }
+                        });
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("Format").size(11.5).color(p.muted));
+                        let formats: Vec<(ExportFormat, &str)> =
+                            self.export_formats.iter().map(|f| (*f, f.label())).collect();
                         select_enum(
                             ui,
-                            "export_aspect_ratio",
-                            self.aspect_ratio.label(),
-                            &ratio_opts,
-                            &mut self.aspect_ratio,
+                            "export_format",
+                            self.export_format.label(),
+                            &formats,
+                            &mut self.export_format,
                         );
+                        if self.export_format.has_video() {
+                            ui.add_space(10.0);
+                            ui.columns(2, |cols| {
+                                cols[0].label(RichText::new("Aspect Ratio").size(11.5).color(p.muted));
+                                let ratio_opts: Vec<(AspectRatio, &str)> =
+                                    AspectRatio::ALL.iter().map(|r| (*r, r.label())).collect();
+                                select_enum(
+                                    &mut cols[0],
+                                    "export_aspect_ratio",
+                                    self.aspect_ratio.label(),
+                                    &ratio_opts,
+                                    &mut self.aspect_ratio,
+                                );
+                                cols[1].label(RichText::new("Resolution").size(11.5).color(p.muted));
+                                let res_opts = self.resolution_options();
+                                let res_pairs: Vec<(Resolution, &str)> =
+                                    res_opts.iter().map(|(r, _, l)| (*r, *l)).collect();
+                                let res_label = res_pairs
+                                    .iter()
+                                    .find(|(r, _)| *r == self.resolution)
+                                    .map(|(_, l)| *l)
+                                    .unwrap_or("Original");
+                                select_enum(
+                                    &mut cols[1],
+                                    "export_resolution",
+                                    res_label,
+                                    &res_pairs,
+                                    &mut self.resolution,
+                                );
+                            });
+                            ui.add_space(10.0);
+                            ui.label(RichText::new("Clip Scaling").size(11.5).color(p.muted));
+                            segmented(
+                                ui,
+                                "export_scale_mode",
+                                &mut self.scale_mode,
+                                &ScaleMode::ALL.map(|m| (m, None, m.label())),
+                            );
+                            ui.add_space(10.0);
+                            ui.label(RichText::new("Frame rate").size(11.5).color(p.muted));
+                            segmented(
+                                ui,
+                                "export_fps",
+                                &mut self.export_fps,
+                                &[
+                                    (24u32, None, "24"),
+                                    (25, None, "25"),
+                                    (30, None, "30"),
+                                    (50, None, "50"),
+                                    (60, None, "60"),
+                                ],
+                            );
+                        }
+                        if !matches!(self.export_format, ExportFormat::Wav | ExportFormat::Gif) {
+                            ui.add_space(10.0);
+                            ui.label(RichText::new("Quality").size(11.5).color(p.muted));
+                            segmented(
+                                ui,
+                                "export_quality",
+                                &mut self.quality,
+                                &ExportQuality::ALL.map(|q| (q, None, q.label())),
+                            );
+                        }
                         ui.add_space(10.0);
-                        ui.label(RichText::new("Resolution").size(11.5).color(p.muted));
-                        let options = self.resolution_options();
-                        segmented(ui, "export_res", &mut self.resolution, &options);
+                        ui.label(RichText::new("Range").size(11.5).color(p.muted));
+                        let has_range = self.in_point.is_some() || self.out_point.is_some();
+                        if !has_range {
+                            self.export_in_out = false;
+                        }
+                        ui.add_enabled_ui(has_range, |ui| {
+                            segmented(
+                                ui,
+                                "export_range",
+                                &mut self.export_in_out,
+                                &[(false, None, "Entire Sequence"), (true, None, "In to Out")],
+                            );
+                        })
+                        .response
+                        .on_disabled_hover_text("Set In (I) and Out (O) points on the timeline to export a range.");
                         ui.add_space(10.0);
-                        ui.label(RichText::new("Clip Scaling").size(11.5).color(p.muted));
-                        segmented(
-                            ui,
-                            "export_scale_mode",
-                            &mut self.scale_mode,
-                            &ScaleMode::ALL.map(|m| (m, None, m.label())),
-                        );
-                        ui.add_space(10.0);
-                        ui.label(RichText::new("Frame rate").size(11.5).color(p.muted));
-                        segmented(
-                            ui,
-                            "export_fps",
-                            &mut self.export_fps,
-                            &[
-                                (24u32, None, "24 fps"),
-                                (30, None, "30 fps"),
-                                (60, None, "60 fps"),
-                            ],
-                        );
-                        ui.add_space(10.0);
-                        ui.label(RichText::new("Quality").size(11.5).color(p.muted));
-                        segmented(
-                            ui,
-                            "export_quality",
-                            &mut self.quality,
-                            &ExportQuality::ALL.map(|q| (q, None, q.label())),
-                        );
-                        ui.add_space(10.0);
-                        prop_row(
-                            ui,
-                            "Estimated output",
-                            &format!(
-                                "{w}×{h} · {} · {} clips",
-                                fmt_time(self.total(), false),
-                                self.clips.len()
-                            ),
-                        );
+                        let (a, b) = self.export_range();
+                        let detail = if self.export_format.has_video() {
+                            format!("{w}×{h} · {} fps · {}", self.export_fps, fmt_time(b - a, false))
+                        } else {
+                            format!("48 kHz stereo · {}", fmt_time(b - a, false))
+                        };
+                        prop_row(ui, "Output", &detail);
                         ui.add_space(14.0);
                         ui.horizontal(|ui| {
-                            let half = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
-                            if button_sized(ui, None, "Cancel", ButtonKind::Secondary, half, 32.0)
+                            let third = (ui.available_width() - 2.0 * ui.spacing().item_spacing.x) / 3.0;
+                            if button_sized(ui, None, "Cancel", ButtonKind::Secondary, third, 32.0)
                                 .clicked()
                             {
                                 close = true;
+                            }
+                            if button_sized(ui, Some(Icon::Image), "Frame", ButtonKind::Secondary, third, 32.0)
+                                .on_hover_text("Save the frame at the playhead as a PNG")
+                                .clicked()
+                            {
+                                export_frame = true;
                             }
                             if button_sized(
                                 ui,
                                 Some(Icon::Export),
                                 "Export…",
                                 ButtonKind::Primary,
-                                half,
+                                third,
                                 32.0,
                             )
                             .clicked()
@@ -4212,8 +4955,12 @@ impl Editor {
                                 .corner_radius(CornerRadius::same(2)),
                         );
                         ui.add_space(6.0);
+                        let eta = handle
+                            .remaining()
+                            .map(|secs| format!(" · about {} left", fmt_time(secs.ceil(), false)))
+                            .unwrap_or_default();
                         ui.label(
-                            RichText::new(format!("{:.0}% complete", fraction * 100.0))
+                            RichText::new(format!("{:.0}% complete{eta}", fraction * 100.0))
                                 .font(FontId::monospace(11.5))
                                 .color(p.timecode),
                         );
@@ -4331,6 +5078,9 @@ impl Editor {
         }
         if start {
             self.start_export(ctx);
+        } else if export_frame {
+            self.export = ExportState::Closed;
+            self.export_frame();
         } else if close {
             self.export = ExportState::Closed;
         }
@@ -4350,6 +5100,149 @@ impl Editor {
 // ---------------------------------------------------------------------------
 // Premiere-style Panel Primitives & Helpers
 // ---------------------------------------------------------------------------
+
+/// Actions from a clip's right-click menu.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ClipMenu {
+    Split,
+    Copy,
+    Duplicate,
+    Delete,
+    RippleDelete,
+    Speed(f64),
+    Transition(fx::TransitionKind, bool),
+    ClearTransitions,
+    EnhanceVoice,
+    ToggleMute,
+    TogglePicture,
+    ResetEffects,
+}
+
+fn clip_menu(ui: &mut egui::Ui, clip: &Clip, has_sound: bool, action: &mut Option<(u64, ClipMenu)>) {
+    let mut pick = |a: ClipMenu| *action = Some((clip.id, a));
+    if ui.button("Split at Playhead").clicked() {
+        pick(ClipMenu::Split);
+    }
+    if ui.button("Copy").clicked() {
+        pick(ClipMenu::Copy);
+    }
+    if ui.button("Duplicate").clicked() {
+        pick(ClipMenu::Duplicate);
+    }
+    ui.separator();
+    ui.menu_button("Speed", |ui| {
+        for (label, speed) in [("25%", 0.25), ("50%", 0.5), ("100%", 1.0), ("150%", 1.5), ("200%", 2.0), ("400%", 4.0)] {
+            if ui.selectable_label((clip.speed - speed).abs() < 1e-6, label).clicked() {
+                pick(ClipMenu::Speed(speed));
+            }
+        }
+    });
+    ui.menu_button("Add Transition", |ui| {
+        for kind in [
+            fx::TransitionKind::CrossDissolve,
+            fx::TransitionKind::DipToBlack,
+            fx::TransitionKind::DipToWhite,
+            fx::TransitionKind::SlideLeft,
+            fx::TransitionKind::WipeLeft,
+            fx::TransitionKind::ZoomIn,
+        ] {
+            ui.menu_button(kind.label(), |ui| {
+                if ui.button("At Start").clicked() {
+                    pick(ClipMenu::Transition(kind, false));
+                }
+                if ui.button("At End").clicked() {
+                    pick(ClipMenu::Transition(kind, true));
+                }
+            });
+        }
+        ui.label(RichText::new("More in the Effects tab").size(10.5));
+    });
+    if (clip.transition_in.is_some() || clip.transition_out.is_some()) && ui.button("Remove Transitions").clicked() {
+        pick(ClipMenu::ClearTransitions);
+    }
+    if has_sound {
+        if ui.button("Enhance Voice").clicked() {
+            pick(ClipMenu::EnhanceVoice);
+        }
+        if ui.button(if clip.muted { "Unmute" } else { "Mute" }).clicked() {
+            pick(ClipMenu::ToggleMute);
+        }
+    }
+    if ui.button(if clip.video_on { "Hide Picture" } else { "Show Picture" }).clicked() {
+        pick(ClipMenu::TogglePicture);
+    }
+    if ui.button("Reset All Effects").clicked() {
+        pick(ClipMenu::ResetEffects);
+    }
+    ui.separator();
+    if ui.button("Delete").clicked() {
+        pick(ClipMenu::Delete);
+    }
+    if ui.button("Ripple Delete").clicked() {
+        pick(ClipMenu::RippleDelete);
+    }
+}
+
+/// Splits `clip` at `source_time` into two clips; the right half gets `id`.
+/// Keyframes move with the picture, and fades and transitions stay on the
+/// edge they belong to.
+fn split_clip(clip: &Clip, source_time: f64, id: u64) -> (Clip, Clip) {
+    let mut left = clip.clone();
+    let mut right = clip.clone();
+    let cut = ((source_time - clip.start) / clip.speed.max(0.01)) as f32;
+    left.end = source_time;
+    left.transition_out = None;
+    left.vfx.fade_out = 0.0;
+    left.afx.fade_out = 0.0;
+    // Keyframes past the new end are kept: they shape the animation up to
+    // the cut and return if the clip is extended again.
+
+    right.id = id;
+    right.start = source_time;
+    right.timeline_start = clip.timeline_start + cut as f64;
+    right.transition_in = None;
+    right.vfx.fade_in = 0.0;
+    right.afx.fade_in = 0.0;
+    for anim in right.vfx.anims_mut() {
+        if anim.animated() {
+            // Keep the value at the cut so the right half starts where the
+            // left half ends.
+            let at_cut = anim.at(cut as f64);
+            anim.shift_keys(cut);
+            if anim.keys.first().is_none_or(|k| k.t > 1e-3) {
+                anim.set_key(0.0, at_cut);
+            }
+        }
+    }
+    let mut volume = fx::Anim {
+        value: clip.volume,
+        keys: std::mem::take(&mut right.afx.volume_keys),
+    };
+    if volume.animated() {
+        let at_cut = volume.at(cut as f64);
+        volume.shift_keys(cut);
+        if volume.keys.first().is_none_or(|k| k.t > 1e-3) {
+            volume.set_key(0.0, at_cut);
+        }
+    }
+    right.afx.volume_keys = volume.keys;
+    (left, right)
+}
+
+/// Writes `bytes` to a temporary file next to `path`, then renames it into
+/// place, so a crash never leaves a half-written project.
+fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension(format!(
+        "{}.tmp",
+        path.extension().and_then(|e| e.to_str()).unwrap_or("save")
+    ));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path).or_else(|_| {
+        // Windows cannot rename over an open file; fall back to a copy.
+        std::fs::copy(&tmp, path)?;
+        std::fs::remove_file(&tmp)
+    })
+}
 
 #[derive(Clone, Copy, Debug)]
 struct WorkspaceLayout {
@@ -4529,10 +5422,11 @@ fn nle_section(ui: &mut egui::Ui, title: &str) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
     ui.painter()
         .rect_filled(rect, CornerRadius::same(2), p.panel_header);
+    disclosure(ui.painter(), pos2(rect.left() + 11.0, rect.center().y), true, p.text_soft);
     ui.painter().text(
-        pos2(rect.left() + 6.0, rect.center().y),
+        pos2(rect.left() + 20.0, rect.center().y),
         Align2::LEFT_CENTER,
-        format!("▾  {title}"),
+        title,
         FontId::new(11.5, theme::bold()),
         p.text_soft,
     );
@@ -4543,6 +5437,16 @@ fn nle_section(ui: &mut egui::Ui, title: &str) {
         p.muted_dim,
     );
     ui.add_space(4.0);
+}
+
+/// A small open (▾) or closed (▸) triangle centred on `center`.
+fn disclosure(painter: &egui::Painter, center: egui::Pos2, open: bool, color: Color32) {
+    let points = if open {
+        vec![center + vec2(-4.0, -2.5), center + vec2(4.0, -2.5), center + vec2(0.0, 3.0)]
+    } else {
+        vec![center + vec2(-2.5, -4.0), center + vec2(3.0, 0.0), center + vec2(-2.5, 4.0)]
+    };
+    painter.add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
 }
 
 fn prop_row(ui: &mut egui::Ui, label: &str, value: &str) {
@@ -4648,6 +5552,23 @@ fn separator(ui: &mut egui::Ui) {
         [rect.center_top(), rect.center_bottom()],
         Stroke::new(1.0, pal().border),
     );
+}
+
+/// A transport button showing a short text glyph.
+fn text_button(ui: &mut egui::Ui, text: &str, tooltip: &str) -> egui::Response {
+    let p = pal();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+    if resp.hovered() && ui.is_enabled() {
+        ui.painter().rect_filled(rect, CornerRadius::same(3), p.surface_hover);
+    }
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        FontId::new(14.0, theme::bold()),
+        if ui.is_enabled() { p.text_soft } else { p.muted_dim },
+    );
+    resp.on_hover_text(tooltip)
 }
 
 fn play_button(ui: &mut egui::Ui, playing: bool) -> egui::Response {
@@ -4807,27 +5728,11 @@ mod tests {
     fn multitrack_overlay_respects_v_track_priority_and_visibility() {
         let mut ed = Editor::new(&egui::Context::default());
         ed.clips = vec![
+            Clip::new(1, 0, 0.0, 5.0, 0.0),
             Clip {
-                id: 1,
-                source: 0,
-                start: 0.0,
-                end: 5.0,
-                timeline_start: 0.0,
-                v_track: 0,
-                a_track: 0,
-                volume: 1.0,
-                muted: false,
-            },
-            Clip {
-                id: 2,
-                source: 1,
-                start: 0.0,
-                end: 2.0,
-                timeline_start: 1.0,
                 v_track: 1,
                 a_track: 1,
-                volume: 1.0,
-                muted: false,
+                ..Clip::new(2, 1, 0.0, 2.0, 1.0)
             },
         ];
         // At t=1.5 both V1 and V2 cover playhead; V2 wins
@@ -4841,22 +5746,66 @@ mod tests {
     #[test]
     fn non_overlapping_start_pushes_past_same_track_clip() {
         let mut ed = Editor::new(&egui::Context::default());
-        ed.clips = vec![Clip {
-            id: 1,
-            source: 0,
-            start: 0.0,
-            end: 4.0,
-            timeline_start: 2.0,
-            v_track: 0,
-            a_track: 0,
-            volume: 1.0,
-            muted: false,
-        }];
+        ed.clips = vec![Clip::new(1, 0, 0.0, 4.0, 2.0)];
         let t = ed.non_overlapping_start(0, 0, false, 3.0, 2.0, 2);
         assert!((t - 6.0).abs() < 1e-9);
         // On V2 (v_track=1), 3.0 does not overlap V1 and stays at 3.0
         let t_v2 = ed.non_overlapping_start(1, 1, false, 3.0, 2.0, 2);
         assert!((t_v2 - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn speed_changes_timeline_length_and_source_mapping() {
+        let mut clip = Clip::new(1, 0, 2.0, 6.0, 10.0);
+        clip.speed = 2.0;
+        assert!((clip.len() - 2.0).abs() < 1e-9);
+        assert!((clip.timeline_end() - 12.0).abs() < 1e-9);
+        assert!((clip.source_time(11.0) - 4.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn split_keeps_effects_on_the_right_halves() {
+        let mut clip = Clip::new(1, 0, 0.0, 4.0, 0.0);
+        clip.vfx.fade_in = 0.5;
+        clip.vfx.fade_out = 0.5;
+        clip.transition_in = Some(Transition::new(fx::TransitionKind::CrossDissolve));
+        clip.vfx.scale.set_key(0.0, 100.0);
+        clip.vfx.scale.set_key(4.0, 200.0);
+        let (left, right) = split_clip(&clip, 1.0, 2);
+        assert_eq!((left.start, left.end, right.start, right.end), (0.0, 1.0, 1.0, 4.0));
+        assert!((right.timeline_start - 1.0).abs() < 1e-9);
+        assert_eq!(left.vfx.fade_out, 0.0);
+        assert_eq!(right.vfx.fade_in, 0.0);
+        assert!(left.transition_in.is_some() && right.transition_in.is_none());
+        // The animation continues seamlessly across the cut.
+        assert!((left.vfx.scale.at(1.0) - 125.0).abs() < 1e-3);
+        assert!((right.vfx.scale.at(0.0) - 125.0).abs() < 1e-3);
+        assert!((right.vfx.scale.at(3.0) - 200.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn project_files_round_trip_and_old_versions_load() {
+        let v2 = r#"{"version":2,"sources":["a.mp4"],"clips":[{"source":0,"start":1.0,"end":3.0,"timeline_start":0.5,"v_track":1,"a_track":0,"volume":0.5,"muted":false}],"video_tracks":2,"audio_tracks":2}"#;
+        let file: ProjectFile = serde_json::from_str(v2).unwrap();
+        let clip = &file.clips[0];
+        assert_eq!((clip.speed, clip.video_on, clip.audio_on), (1.0, true, true));
+        assert!(clip.vfx.is_default() && clip.transition_in.is_none());
+        assert!(file.markers.is_empty() && file.sequence.is_none());
+
+        let mut ed = Editor::new(&egui::Context::default());
+        let mut c = Clip::new(1, 0, 0.0, 2.0, 0.0);
+        c.speed = 1.5;
+        c.vfx.color.exposure = 0.7;
+        c.transition_out = Some(Transition::new(fx::TransitionKind::DipToBlack));
+        ed.clips = vec![c];
+        ed.add_marker();
+        let text = serde_json::to_string(&ed.project_file()).unwrap();
+        let back: ProjectFile = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.version, PROJECT_VERSION);
+        assert_eq!(back.clips[0].speed, 1.5);
+        assert_eq!(back.clips[0].vfx.color.exposure, 0.7);
+        assert!(back.clips[0].transition_out.is_some());
+        assert_eq!(back.markers.len(), 1);
     }
 
     #[test]

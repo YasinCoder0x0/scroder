@@ -1,4 +1,4 @@
-//! Rendering the timeline to an MP4 with FFmpeg.
+//! Rendering the timeline to a file with FFmpeg.
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context as _, Result};
 
+use super::render::{self, Request, Timeline};
 use crate::media::Codec;
 use crate::tools;
 
@@ -61,6 +62,15 @@ impl ExportQuality {
             ExportQuality::Balanced | ExportQuality::Small => "192k",
         }
     }
+
+    fn vp9_crf(self) -> u8 {
+        match self {
+            ExportQuality::Master => 18,
+            ExportQuality::High => 24,
+            ExportQuality::Balanced => 31,
+            ExportQuality::Small => 38,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,193 +90,219 @@ impl ScaleMode {
     }
 }
 
-/// One timeline clip, resolved for multi-track rendering.
-pub struct ExportClip {
-    pub source: usize,
-    pub start: f64,
-    pub end: f64,
-    pub timeline_start: f64,
-    pub v_track: usize,
-    pub a_track: usize,
-    pub volume: f32,
-    pub has_audio: bool,
-    pub video_visible: bool,
-    pub audio_audible: bool,
+/// Output file formats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportFormat {
+    /// H.264 + AAC in MP4: plays everywhere.
+    H264,
+    /// HEVC + AAC in MP4: smaller files.
+    Hevc,
+    /// Apple ProRes 422 HQ + PCM in MOV: for further editing.
+    ProRes,
+    /// VP9 + Opus in WebM: for the web.
+    WebM,
+    /// Animated GIF (no sound).
+    Gif,
+    Mp3,
+    Wav,
+    /// AAC audio in M4A.
+    M4a,
 }
 
-impl ExportClip {
-    pub fn len(&self) -> f64 {
-        (self.end - self.start).max(0.0)
+impl ExportFormat {
+    pub const ALL: [ExportFormat; 8] = [
+        ExportFormat::H264,
+        ExportFormat::Hevc,
+        ExportFormat::ProRes,
+        ExportFormat::WebM,
+        ExportFormat::Gif,
+        ExportFormat::Mp3,
+        ExportFormat::Wav,
+        ExportFormat::M4a,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ExportFormat::H264 => "MP4 · H.264",
+            ExportFormat::Hevc => "MP4 · HEVC (H.265)",
+            ExportFormat::ProRes => "MOV · Apple ProRes 422 HQ",
+            ExportFormat::WebM => "WebM · VP9",
+            ExportFormat::Gif => "Animated GIF",
+            ExportFormat::Mp3 => "MP3 audio",
+            ExportFormat::Wav => "WAV audio (lossless)",
+            ExportFormat::M4a => "M4A audio (AAC)",
+        }
     }
 
-    pub fn timeline_end(&self) -> f64 {
-        self.timeline_start + self.len()
+    pub fn short(self) -> &'static str {
+        match self {
+            ExportFormat::H264 => "H.264 · MP4 · AAC",
+            ExportFormat::Hevc => "HEVC · MP4 · AAC",
+            ExportFormat::ProRes => "ProRes 422 HQ · MOV · PCM",
+            ExportFormat::WebM => "VP9 · WebM · Opus",
+            ExportFormat::Gif => "GIF",
+            ExportFormat::Mp3 => "MP3",
+            ExportFormat::Wav => "WAV · PCM",
+            ExportFormat::M4a => "AAC · M4A",
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            ExportFormat::H264 | ExportFormat::Hevc => "mp4",
+            ExportFormat::ProRes => "mov",
+            ExportFormat::WebM => "webm",
+            ExportFormat::Gif => "gif",
+            ExportFormat::Mp3 => "mp3",
+            ExportFormat::Wav => "wav",
+            ExportFormat::M4a => "m4a",
+        }
+    }
+
+    pub fn has_video(self) -> bool {
+        !matches!(self, ExportFormat::Mp3 | ExportFormat::Wav | ExportFormat::M4a)
+    }
+
+    pub fn has_audio(self) -> bool {
+        self != ExportFormat::Gif
+    }
+
+    /// Picks the encoders for this format from what FFmpeg offers.
+    fn encoders(self, available: &[String]) -> Option<(Option<&'static str>, Option<&'static str>)> {
+        let has = |name: &str| available.iter().any(|a| a == name);
+        let pick = |names: &[&'static str]| names.iter().copied().find(|n| has(n));
+        Some(match self {
+            ExportFormat::H264 => (Some(tools::pick_encoder(Codec::H264, available)?), Some("aac")),
+            ExportFormat::Hevc => (Some(tools::pick_encoder(Codec::Hevc, available)?), Some("aac")),
+            ExportFormat::ProRes => (Some(pick(&["prores_ks", "prores_videotoolbox", "prores"])?), Some("pcm_s16le")),
+            ExportFormat::WebM => (Some(pick(&["libvpx-vp9"])?), Some(pick(&["libopus", "libvorbis"])?)),
+            ExportFormat::Gif => (Some(pick(&["gif"])?), None),
+            ExportFormat::Mp3 => (None, Some(pick(&["libmp3lame"])?)),
+            ExportFormat::Wav => (None, Some("pcm_s16le")),
+            ExportFormat::M4a => (None, Some(pick(&["aac_at", "aac"])?)),
+        })
+    }
+
+    /// Formats the FFmpeg in use can write.
+    pub fn available() -> Vec<ExportFormat> {
+        let Some(ffmpeg) = tools::ffmpeg() else {
+            return Vec::new();
+        };
+        let available = tools::all_encoders(&ffmpeg);
+        Self::ALL
+            .into_iter()
+            .filter(|f| f.encoders(&available).is_some())
+            .collect()
     }
 }
 
+/// Everything needed to render the sequence to a file.
 pub struct ExportJob {
-    pub sources: Vec<PathBuf>,
-    pub clips: Vec<ExportClip>,
+    pub timeline: Timeline,
+    /// Timeline range to export, seconds.
+    pub range: (f64, f64),
     pub width: u32,
     pub height: u32,
-    pub fps: u32,
+    pub format: ExportFormat,
     pub quality: ExportQuality,
-    pub scale_mode: ScaleMode,
     pub output: PathBuf,
 }
 
 impl ExportJob {
     pub fn duration(&self) -> f64 {
-        self.clips
-            .iter()
-            .map(ExportClip::timeline_end)
-            .fold(0.0, f64::max)
+        (self.range.1 - self.range.0).max(0.0)
     }
 
-    fn filter_graph(&self) -> (String, bool) {
-        let total_dur = self.duration().max(0.05);
-        let (w, h, fps) = (self.width, self.height, self.fps);
-        let mut parts = Vec::new();
-
-        let scale_filter = match self.scale_mode {
-            ScaleMode::Fit => format!(
-                "scale={w}:{h}:force_original_aspect_ratio=decrease,\
-                 pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black"
-            ),
-            ScaleMode::Fill => format!(
-                "scale={w}:{h}:force_original_aspect_ratio=increase,\
-                 crop={w}:{h}"
-            ),
-        };
-
-        let mut visible: Vec<&ExportClip> =
-            self.clips.iter().filter(|c| c.video_visible && c.len() > 0.0).collect();
-        visible.sort_by(|a, b| {
-            a.v_track
-                .cmp(&b.v_track)
-                .then_with(|| a.timeline_start.total_cmp(&b.timeline_start))
-        });
-
-        if visible.is_empty() {
-            parts.push(format!(
-                "color=c=black:s={w}x{h}:r={fps}:d={total_dur:.3},format=yuv420p[vout]"
+    fn graph(&self) -> render::Graph {
+        let mut graph = render::build(
+            &self.timeline,
+            Request {
+                start: self.range.0,
+                end: self.range.1,
+                canvas: (self.width, self.height),
+                video: self.format.has_video(),
+                audio: self.format.has_audio(),
+            },
+        );
+        if self.format == ExportFormat::Gif {
+            // Optimal 256-color palette per export.
+            let fps = self.timeline.fps.min(20);
+            graph.filter.push_str(&format!(
+                ";[vout]fps={fps},split[g0][g1];[g0]palettegen=stats_mode=diff[gpal];\
+                 [g1][gpal]paletteuse=dither=bayer:bayer_scale=4[gif]"
             ));
-        } else {
-            parts.push(format!(
-                "color=c=black:s={w}x{h}:r={fps}:d={total_dur:.3},format=yuv420p[base0]"
-            ));
-            for (k, clip) in visible.iter().enumerate() {
-                let ts = clip.timeline_start.max(0.0);
-                let te = clip.timeline_end().max(ts + 0.01);
-                parts.push(format!(
-                    "[{s}:v]trim=start={a:.3}:end={b:.3},setpts=PTS-STARTPTS,\
-                     fps={fps},{scale_filter},setsar=1,format=yuv420p,\
-                     setpts=PTS+{ts:.3}/TB[v{k}]",
-                    s = clip.source,
-                    a = clip.start,
-                    b = clip.end,
-                ));
-                let next = if k + 1 == visible.len() {
-                    "vout".to_string()
-                } else {
-                    format!("base{}", k + 1)
-                };
-                parts.push(format!(
-                    "[base{k}][v{k}]overlay=0:0:eof_action=pass:shortest=0:\
-                     enable='between(t,{ts:.3},{te:.3})'[{next}]"
-                ));
-            }
+            graph.video = Some("gif".into());
         }
-
-        let mut audio_clips: Vec<&ExportClip> = self
-            .clips
-            .iter()
-            .filter(|c| c.has_audio && c.audio_audible && c.volume > 0.0 && c.len() > 0.0)
-            .collect();
-        audio_clips.sort_by(|a, b| {
-            a.a_track
-                .cmp(&b.a_track)
-                .then_with(|| a.timeline_start.total_cmp(&b.timeline_start))
-        });
-        let with_audio = !audio_clips.is_empty();
-        if with_audio {
-            parts.push(format!(
-                "anullsrc=r=48000:cl=stereo,atrim=duration={total_dur:.3},\
-                 aformat=sample_fmts=fltp:channel_layouts=stereo[abase]"
-            ));
-            let mut mix_inputs = String::from("[abase]");
-            for (k, clip) in audio_clips.iter().enumerate() {
-                let delay_ms = (clip.timeline_start * 1000.0).round().max(0.0) as u64;
-                let delay = if delay_ms > 0 {
-                    format!(",adelay={delay_ms}|{delay_ms}")
-                } else {
-                    String::new()
-                };
-                parts.push(format!(
-                    "[{s}:a]atrim=start={a:.3}:end={b:.3},asetpts=PTS-STARTPTS,\
-                     volume={vol:.3},aresample=48000,\
-                     aformat=sample_fmts=fltp:channel_layouts=stereo{delay}[a{k}]",
-                    s = clip.source,
-                    a = clip.start,
-                    b = clip.end,
-                    vol = clip.volume,
-                ));
-                mix_inputs.push_str(&format!("[a{k}]"));
-            }
-            parts.push(format!(
-                "{mix_inputs}amix=inputs={}:duration=first:normalize=0[aout]",
-                audio_clips.len() + 1
-            ));
-        }
-        (parts.join(";"), with_audio)
+        graph
     }
 
-    pub fn args(&self, encoder: &str) -> Vec<String> {
+    pub fn args(&self, video_encoder: Option<&str>, audio_encoder: Option<&str>) -> Vec<String> {
         let mut args: Vec<String> = ["-hide_banner", "-nostdin", "-loglevel", "error", "-y"]
             .iter()
             .map(|s| s.to_string())
             .collect();
-        for source in &self.sources {
-            if super::is_image(source) {
-                args.extend([
-                    "-loop".into(),
-                    "1".into(),
-                    "-framerate".into(),
-                    self.fps.to_string(),
-                ]);
-            }
-            args.push("-i".into());
-            args.push(source.to_string_lossy().to_string());
-        }
-        let (graph, with_audio) = self.filter_graph();
-        args.extend([
-            "-filter_complex".into(),
-            graph,
-            "-map".into(),
-            "[vout]".into(),
-        ]);
-        if with_audio {
-            args.extend(["-map".into(), "[aout]".into()]);
-        }
-        let bitrate =
-            (self.width as f64 * self.height as f64 * self.fps as f64 * self.quality.bpp())
-                .clamp(1_500_000.0, 240_000_000.0) as u32;
-        args.extend(tools::encoder_args(
-            encoder,
-            bitrate,
-            self.fps,
-            Some(self.quality.crf()),
-        ));
-        args.extend(["-pix_fmt".into(), "yuv420p".into()]);
-        if with_audio {
-            args.extend(
-                ["-c:a", "aac", "-b:a", self.quality.audio_kbps()]
+        let graph = self.graph();
+        let with_audio = graph.audio.is_some();
+        args.extend(graph.args());
+        let fps = self.timeline.fps;
+        if let Some(encoder) = video_encoder {
+            match self.format {
+                ExportFormat::H264 | ExportFormat::Hevc => {
+                    let bitrate = (self.width as f64 * self.height as f64 * fps as f64 * self.quality.bpp())
+                        .clamp(1_500_000.0, 240_000_000.0) as u32;
+                    args.extend(tools::encoder_args(encoder, bitrate, fps, Some(self.quality.crf())));
+                    args.extend(["-pix_fmt".into(), "yuv420p".into()]);
+                    if self.format == ExportFormat::Hevc {
+                        // Lets Apple players recognise the stream.
+                        args.extend(["-tag:v".into(), "hvc1".into()]);
+                    }
+                }
+                ExportFormat::ProRes => {
+                    args.extend(["-c:v".into(), encoder.into()]);
+                    if encoder == "prores_ks" {
+                        args.extend(["-profile:v".into(), "3".into(), "-vendor".into(), "apl0".into()]);
+                    }
+                    args.extend(["-pix_fmt".into(), "yuv422p10le".into()]);
+                }
+                ExportFormat::WebM => args.extend(
+                    [
+                        "-c:v",
+                        encoder,
+                        "-b:v",
+                        "0",
+                        "-crf",
+                        &self.quality.vp9_crf().to_string(),
+                        "-row-mt",
+                        "1",
+                        "-deadline",
+                        "good",
+                        "-cpu-used",
+                        "2",
+                        "-pix_fmt",
+                        "yuv420p",
+                    ]
                     .iter()
                     .map(|s| s.to_string()),
-            );
+                ),
+                ExportFormat::Gif => args.extend(["-c:v".into(), "gif".into(), "-loop".into(), "0".into()]),
+                ExportFormat::Mp3 | ExportFormat::Wav | ExportFormat::M4a => {}
+            }
+        }
+        if let (true, Some(encoder)) = (with_audio, audio_encoder) {
+            args.extend(["-c:a".into(), encoder.into()]);
+            match encoder {
+                "aac" | "aac_at" => args.extend(["-b:a".into(), self.quality.audio_kbps().into()]),
+                "libmp3lame" => args.extend(["-b:a".into(), self.quality.audio_kbps().into()]),
+                "libopus" | "libvorbis" => args.extend(["-b:a".into(), "160k".into()]),
+                _ => {}
+            }
+            args.extend(["-ar".into(), "48000".into()]);
+        }
+        if matches!(self.format, ExportFormat::H264 | ExportFormat::Hevc | ExportFormat::ProRes | ExportFormat::M4a) {
+            args.extend(["-movflags".into(), "+faststart".into()]);
         }
         args.extend(
-            ["-movflags", "+faststart", "-progress", "pipe:1", "-nostats"]
+            ["-progress", "pipe:1", "-nostats"]
                 .iter()
                 .map(|s| s.to_string()),
         );
@@ -280,6 +316,7 @@ pub struct ExportHandle {
     cancel: Arc<AtomicBool>,
     pub done: Receiver<Result<PathBuf, String>>,
     pub output: PathBuf,
+    pub started: std::time::Instant,
 }
 
 impl ExportHandle {
@@ -288,18 +325,26 @@ impl ExportHandle {
         self.progress.load(Ordering::Relaxed) as f32 / 1000.0
     }
 
+    /// Estimated seconds left, once there is enough progress to tell.
+    pub fn remaining(&self) -> Option<f64> {
+        let fraction = self.fraction() as f64;
+        (fraction > 0.03).then(|| self.started.elapsed().as_secs_f64() * (1.0 - fraction) / fraction)
+    }
+
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::SeqCst);
     }
 }
 
 pub fn start(job: ExportJob, ctx: egui::Context) -> Result<ExportHandle> {
-    if job.clips.is_empty() {
-        bail!("the timeline is empty");
+    if job.timeline.clips.is_empty() || job.duration() <= 0.0 {
+        bail!("there is nothing to export in this range");
     }
     let ffmpeg = tools::ffmpeg().ok_or_else(|| anyhow!("FFmpeg was not found"))?;
-    let encoder = tools::pick_encoder(Codec::H264, &tools::encoders(&ffmpeg))
-        .ok_or_else(|| anyhow!("this FFmpeg build has no H.264 encoder"))?;
+    let (video_encoder, audio_encoder) = job
+        .format
+        .encoders(&tools::all_encoders(&ffmpeg))
+        .ok_or_else(|| anyhow!("this FFmpeg build cannot write {}", job.format.label()))?;
     if let Some(dir) = job.output.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     }
@@ -309,7 +354,7 @@ pub fn start(job: ExportJob, ctx: egui::Context) -> Result<ExportHandle> {
     let (tx, done) = mpsc::channel();
     let output = job.output.clone();
     let total = job.duration().max(0.01);
-    let args = job.args(encoder);
+    let args = job.args(video_encoder, audio_encoder);
 
     let mut child = tools::command(&ffmpeg)
         .args(&args)
@@ -379,183 +424,178 @@ pub fn start(job: ExportJob, ctx: egui::Context) -> Result<ExportHandle> {
         cancel,
         done,
         output,
+        started: std::time::Instant::now(),
     })
 }
 
-pub fn default_output(first_source: &Path) -> PathBuf {
+/// Writes one frame of the sequence at `t` as a PNG at full resolution.
+pub fn export_frame(timeline: &Timeline, t: f64, size: (u32, u32), output: &Path) -> Result<()> {
+    let ffmpeg = tools::ffmpeg().ok_or_else(|| anyhow!("FFmpeg was not found"))?;
+    let frame = 1.0 / timeline.fps.max(1) as f64;
+    let graph = render::build(
+        timeline,
+        Request {
+            start: t,
+            end: t + frame,
+            canvas: size,
+            video: true,
+            audio: false,
+        },
+    );
+    let out = tools::command(&ffmpeg)
+        .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y"])
+        .args(graph.args())
+        .args(["-frames:v", "1", "-update", "1"])
+        .arg(output)
+        .output()
+        .context("failed to run ffmpeg")?;
+    if !out.status.success() || !output.exists() {
+        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
+}
+
+pub fn default_output(first_source: &Path, format: ExportFormat) -> PathBuf {
     let stem = first_source
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "video".into());
-    crate::util::recordings_dir().join(format!("{stem}_edited.mp4"))
+    crate::util::recordings_dir().join(format!("{stem}_edited.{}", format.extension()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::editor::fx::{AudioFx, VideoFx};
+    use crate::editor::render::RenderClip;
 
-    #[test]
-    fn graph_composites_multitrack_video_and_mixes_audio() {
-        let job = ExportJob {
-            sources: vec!["a.mp4".into(), "b.mp4".into()],
-            clips: vec![
-                ExportClip {
-                    source: 0,
-                    start: 1.0,
-                    end: 3.5,
-                    timeline_start: 0.0,
-                    v_track: 0,
-                    a_track: 0,
-                    volume: 1.0,
-                    has_audio: true,
-                    video_visible: true,
-                    audio_audible: true,
-                },
-                ExportClip {
-                    source: 1,
-                    start: 0.0,
-                    end: 2.0,
-                    timeline_start: 2.5,
-                    v_track: 1,
-                    a_track: 1,
-                    volume: 0.5,
-                    has_audio: true,
-                    video_visible: true,
-                    audio_audible: true,
-                },
-            ],
+    fn clip(path: &str, start: f64, end: f64, at: f64, track: usize) -> RenderClip {
+        RenderClip {
+            path: path.into(),
+            is_image: false,
+            source_size: (1280, 720),
+            source_duration: 10.0,
+            has_audio: true,
+            start,
+            end,
+            speed: 1.0,
+            timeline_start: at,
+            v_track: track,
+            video: true,
+            audio: true,
+            volume: 1.0,
+            vfx: VideoFx::default(),
+            afx: AudioFx::default(),
+            transition_in: None,
+            transition_out: None,
+        }
+    }
+
+    fn job(format: ExportFormat) -> ExportJob {
+        let timeline = Timeline {
+            clips: vec![clip("a.mp4", 1.0, 3.5, 0.0, 0), clip("b.mp4", 0.0, 2.0, 2.5, 1)],
+            size: (1280, 720),
+            fps: 30,
+            fill: false,
+        };
+        ExportJob {
+            range: (0.0, timeline.duration()),
+            timeline,
             width: 1280,
             height: 720,
-            fps: 30,
+            format,
             quality: ExportQuality::Balanced,
-            scale_mode: ScaleMode::Fit,
-            output: "out.mp4".into(),
-        };
-        let (graph, audio) = job.filter_graph();
-        assert!(audio);
-        assert!(graph.contains("[0:v]trim=start=1.000:end=3.500"));
-        assert!(graph.contains("enable='between(t,2.500,4.500)'[vout]"));
-        assert!(graph.contains("adelay=2500|2500[a1]"));
-        assert!(graph.ends_with("[abase][a0][a1]amix=inputs=3:duration=first:normalize=0[aout]"));
-        assert!((job.duration() - 4.5).abs() < 1e-9);
-        let args = job.args("libx264");
+            output: format!("out.{}", format.extension()).into(),
+        }
+    }
+
+    #[test]
+    fn h264_uses_crf_and_maps_both_streams() {
+        let args = job(ExportFormat::H264).args(Some("libx264"), Some("aac"));
         assert!(args.windows(2).any(|w| w[0] == "-crf" && w[1] == "21"));
+        assert!(args.windows(2).any(|w| w == ["-map", "[vout]"]));
+        assert!(args.windows(2).any(|w| w == ["-map", "[aout]"]));
+        assert_eq!(args.last().map(String::as_str), Some("out.mp4"));
     }
 
     #[test]
-    fn image_and_fill_scale_generate_expected_ffmpeg_graph() {
-        let job = ExportJob {
-            sources: vec!["photo.png".into(), "clip.mp4".into()],
-            clips: vec![
-                ExportClip {
-                    source: 0,
-                    start: 0.0,
-                    end: 4.0,
-                    timeline_start: 0.0,
-                    v_track: 0,
-                    a_track: 0,
-                    volume: 0.0,
-                    has_audio: false,
-                    video_visible: true,
-                    audio_audible: true,
-                },
-                ExportClip {
-                    source: 1,
-                    start: 0.0,
-                    end: 2.0,
-                    timeline_start: 4.0,
-                    v_track: 0,
-                    a_track: 0,
-                    volume: 1.0,
-                    has_audio: true,
-                    video_visible: true,
-                    audio_audible: true,
-                },
-            ],
-            width: 1080,
-            height: 1920,
-            fps: 30,
-            quality: ExportQuality::High,
-            scale_mode: ScaleMode::Fill,
-            output: "vertical.mp4".into(),
-        };
-        let (graph, audio) = job.filter_graph();
-        assert!(audio);
-        assert!(graph.contains("force_original_aspect_ratio=increase,crop=1080:1920"));
-        assert!(!graph.contains("pad=1080:1920"));
-        let args = job.args("libx264");
-        assert!(args.windows(4).any(|w| w == ["-loop", "1", "-framerate", "30"]));
+    fn audio_formats_skip_video() {
+        let args = job(ExportFormat::Mp3).args(None, Some("libmp3lame"));
+        assert!(!args.iter().any(|a| a == "[vout]"));
+        assert!(args.windows(2).any(|w| w == ["-c:a", "libmp3lame"]));
     }
 
-    /// Renders a real multi-track project. Needs FFmpeg (or `SCRODER_FFMPEG`) and
-    /// `SCRODER_TEST_VIDEOS` = two video paths separated by `;`.
     #[test]
-    #[ignore = "needs ffmpeg and sample videos"]
-    fn renders_real_export() {
-        let videos = std::env::var("SCRODER_TEST_VIDEOS").expect("SCRODER_TEST_VIDEOS");
-        let sources: Vec<PathBuf> = videos.split(';').map(PathBuf::from).collect();
-        let infos: Vec<_> = sources
-            .iter()
-            .map(|s| super::super::media::probe(s).unwrap())
-            .collect();
-        let output = std::env::temp_dir().join("scroder-export-test.mp4");
-        let job = ExportJob {
-            clips: vec![
-                ExportClip {
-                    source: 0,
-                    start: 1.0,
-                    end: 3.0,
-                    timeline_start: 0.0,
-                    v_track: 0,
-                    a_track: 0,
-                    volume: 1.0,
-                    has_audio: infos[0].has_audio,
-                    video_visible: true,
-                    audio_audible: true,
-                },
-                ExportClip {
-                    source: 1,
-                    start: 0.0,
-                    end: 1.5,
-                    timeline_start: 1.0,
-                    v_track: 1,
-                    a_track: 1,
-                    volume: 0.8,
-                    has_audio: infos[1].has_audio,
-                    video_visible: true,
-                    audio_audible: true,
-                },
-                ExportClip {
-                    source: 0,
-                    start: 8.0,
-                    end: 9.0,
-                    timeline_start: 3.5,
-                    v_track: 0,
-                    a_track: 0,
-                    volume: 0.0,
-                    has_audio: infos[0].has_audio,
-                    video_visible: true,
-                    audio_audible: false,
-                },
-            ],
-            sources,
-            width: 1280,
-            height: 720,
+    fn gif_builds_a_palette_and_has_no_audio() {
+        let args = job(ExportFormat::Gif).args(Some("gif"), None);
+        let graph = args.iter().find(|a| a.contains("palettegen")).unwrap();
+        assert!(graph.contains("paletteuse"));
+        assert!(args.windows(2).any(|w| w == ["-map", "[gif]"]));
+        assert!(!args.iter().any(|a| a == "[aout]"));
+    }
+
+    /// Exports a small sequence in every format this FFmpeg supports and
+    /// probes the results. Needs FFmpeg on PATH (or SCRODER_FFMPEG).
+    #[test]
+    #[ignore = "needs ffmpeg"]
+    fn exports_every_available_format() {
+        use std::process::Command;
+        let ffmpeg = tools::ffmpeg().expect("ffmpeg");
+        let dir = std::env::temp_dir().join(format!("scroder-export-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.mp4");
+        assert!(Command::new(&ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=3"])
+            .args(["-f", "lavfi", "-i", "sine=f=440:d=3", "-shortest", "-pix_fmt", "yuv420p"])
+            .arg(&src)
+            .status()
+            .unwrap()
+            .success());
+        let mut a = clip("", 0.0, 1.5, 0.0, 0);
+        a.path = src.clone();
+        a.source_size = (320, 180);
+        a.source_duration = 3.0;
+        let mut b = a.clone();
+        b.start = 1.5;
+        b.end = 3.0;
+        b.timeline_start = 1.5;
+        b.transition_in = Some(crate::editor::fx::Transition::new(crate::editor::fx::TransitionKind::CrossDissolve));
+        b.afx.enhance_voice();
+        let timeline = Timeline {
+            clips: vec![a, b],
+            size: (320, 180),
             fps: 30,
-            quality: ExportQuality::Balanced,
-            scale_mode: ScaleMode::Fit,
-            output: output.clone(),
+            fill: false,
         };
-        let handle = start(job, egui::Context::default()).unwrap();
-        let result = handle.done.recv().unwrap();
-        assert_eq!(result.as_deref().ok(), Some(output.as_path()), "{result:?}");
-        let info = super::super::media::probe(&output).unwrap();
-        assert!(
-            (info.duration - 4.5).abs() < 0.2,
-            "duration {}",
-            info.duration
-        );
-        assert_eq!((info.width, info.height), (1280, 720));
-        assert!(info.has_audio);
+        let formats = ExportFormat::available();
+        assert!(formats.contains(&ExportFormat::H264));
+        for format in formats {
+            let output = dir.join(format!("out.{}", format.extension()));
+            let job = ExportJob {
+                range: (0.0, timeline.duration()),
+                timeline: timeline.clone(),
+                width: 320,
+                height: 180,
+                format,
+                quality: ExportQuality::Small,
+                output: output.clone(),
+            };
+            let handle = start(job, egui::Context::default()).unwrap();
+            let result = handle.done.recv().unwrap();
+            assert!(result.is_ok(), "{format:?}: {result:?}");
+            let info = crate::editor::media::probe_any(&output);
+            assert!(info.is_some_and(|d| (d - 3.0).abs() < 0.25), "{format:?}: duration {info:?}");
+        }
+        let frame = dir.join("frame.png");
+        export_frame(&timeline, 1.5, (320, 180), &frame).unwrap();
+        assert!(frame.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prores_writes_hq_profile() {
+        let args = job(ExportFormat::ProRes).args(Some("prores_ks"), Some("pcm_s16le"));
+        assert!(args.windows(2).any(|w| w == ["-profile:v", "3"]));
+        assert!(args.windows(2).any(|w| w == ["-pix_fmt", "yuv422p10le"]));
     }
 }

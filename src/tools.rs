@@ -138,12 +138,15 @@ pub fn ffplay() -> Option<PathBuf> {
     sibling("ffplay")
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn encoder_cache() -> &'static Mutex<HashMap<PathBuf, Vec<String>>> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, Vec<String>>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Names of the video encoders compiled into this ffmpeg.
+/// Names of the video encoders compiled into this ffmpeg (used by the
+/// FFmpeg-based recorder on Linux and macOS).
+#[cfg_attr(windows, allow(dead_code))]
 pub fn encoders(ffmpeg: &Path) -> Vec<String> {
     if let Some(cached) = encoder_cache().lock().get(ffmpeg) {
         return cached.clone();
@@ -167,6 +170,35 @@ pub fn encoders(ffmpeg: &Path) -> Vec<String> {
         encoder_cache()
             .lock()
             .insert(ffmpeg.to_path_buf(), list.clone());
+    }
+    list
+}
+
+/// Names of every video and audio encoder compiled into this ffmpeg.
+pub fn all_encoders(ffmpeg: &Path) -> Vec<String> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Vec<String>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(cached) = cache.lock().get(ffmpeg) {
+        return cached.clone();
+    }
+    let list: Vec<String> = command(ffmpeg)
+        .args(["-hide_banner", "-encoders"])
+        .output()
+        .map(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter_map(|line| {
+                    let mut parts = line.split_whitespace();
+                    let flags = parts.next()?;
+                    let name = parts.next()?;
+                    (flags.len() == 6 && (flags.starts_with('V') || flags.starts_with('A')))
+                        .then(|| name.to_string())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if !list.is_empty() {
+        cache.lock().insert(ffmpeg.to_path_buf(), list.clone());
     }
     list
 }

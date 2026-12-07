@@ -88,6 +88,19 @@ pub fn probe(path: &Path) -> Result<MediaInfo> {
     })
 }
 
+/// Duration in seconds of any media file FFmpeg can read (audio-only
+/// included), or `None` when it cannot be read.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn probe_any(path: &Path) -> Option<f64> {
+    let ffprobe = tools::ffprobe()?;
+    let out = tools::command(ffprobe)
+        .args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
 /// Fits `width`×`height` inside a `max_w`×`max_h` box (even dimensions).
 pub fn fit(width: u32, height: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     let (w, h) = (width.max(2) as f64, height.max(2) as f64);

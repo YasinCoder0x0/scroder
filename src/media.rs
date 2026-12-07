@@ -84,7 +84,7 @@ impl Region {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AspectRatio {
     Auto,
     Ratio16x9,
@@ -333,6 +333,8 @@ pub struct RecordingOptions {
     pub fps: u32,
     pub bitrate: u32,
     pub crf: Option<u8>,
+    /// Used by the FFmpeg recorder; Windows encodes audio at a fixed rate.
+    #[cfg_attr(windows, allow(dead_code))]
     pub audio_bitrate: u32,
     pub codec: Codec,
     pub system_audio: bool,
