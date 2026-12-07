@@ -314,7 +314,7 @@ impl Editor {
     pub(super) fn markers_list(&mut self, ui: &mut egui::Ui) {
         let p = pal();
         ui.horizontal(|ui| {
-            if super::inspector::chip(ui, "＋ Add at Playhead", false).clicked() {
+            if super::inspector::chip(ui, "+ Add at Playhead", false).clicked() {
                 self.add_marker();
             }
             if !self.markers.is_empty()
@@ -384,7 +384,7 @@ impl Editor {
                                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                                     if ui
                                         .add(
-                                            egui::Button::new(RichText::new("✕").size(10.0))
+                                            egui::Button::new(RichText::new("×").size(10.0))
                                                 .frame(false),
                                         )
                                         .on_hover_text("Delete marker")

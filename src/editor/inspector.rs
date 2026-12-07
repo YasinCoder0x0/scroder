@@ -743,7 +743,7 @@ impl Editor {
                         .unwrap_or_else(|| "None".into());
                     ui.add(egui::Label::new(RichText::new(lut_name).size(11.5).color(p.text_soft)).truncate());
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        if c.lut.is_some() && small_button(ui, "✕", "Remove LUT").clicked() {
+                        if c.lut.is_some() && small_button(ui, "×", "Remove LUT").clicked() {
                             c.lut = None;
                         }
                         if small_button(ui, "Load…", "Apply a 3D LUT file").clicked() {
@@ -786,7 +786,7 @@ impl Editor {
                                 ui.checkbox(&mut effect.enabled, "");
                                 ui.label(RichText::new(effect.kind.label()).size(11.5).family(theme::bold()).color(p.text));
                                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                    if small_button(ui, "✕", "Remove effect").clicked() {
+                                    if small_button(ui, "×", "Remove effect").clicked() {
                                         remove = Some(i);
                                     }
                                     ui.add_enabled_ui(i + 1 < count, |ui| {
@@ -840,7 +840,7 @@ impl Editor {
                 let mut add: Option<EffectKind> = None;
                 egui::ComboBox::from_id_salt("fx-add-effect")
                     .width(ui.available_width())
-                    .selected_text(RichText::new("＋  Add Effect…").size(11.5).color(p.accent_hi))
+                    .selected_text(RichText::new("+  Add Effect…").size(11.5).color(p.accent_hi))
                     .height(320.0)
                     .show_ui(ui, |ui| {
                         let mut category = "";

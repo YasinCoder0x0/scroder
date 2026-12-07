@@ -535,6 +535,7 @@ mod tests {
             size: (1280, 720),
             fps: 30,
             fill: false,
+            captions: None,
         };
         ExportJob {
             range: (0.0, timeline.duration()),
@@ -623,6 +624,7 @@ mod tests {
             size: (320, 180),
             fps: 30,
             fill: false,
+            captions: None,
         };
         let formats = ExportFormat::available();
         assert!(formats.contains(&ExportFormat::H264));

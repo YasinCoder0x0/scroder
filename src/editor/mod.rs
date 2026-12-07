@@ -6,6 +6,7 @@
 //! filmstrip + waveform clips, and magnetic snapping).
 
 mod browser;
+mod captions;
 pub mod export;
 pub mod fx;
 mod inspector;
@@ -121,6 +122,8 @@ struct ProjectFile {
     /// Titles and color mattes, by source index.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     generated: Vec<Option<Generated>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    captions: Option<captions::CaptionTrack>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -347,6 +350,28 @@ struct Playing {
     audio_end: f64,
 }
 
+/// How often unsaved edits are written to the recovery file.
+const AUTOSAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Where the last unsaved state of the editor is kept, so a crash or power
+/// cut never loses more than `AUTOSAVE_INTERVAL` of work.
+fn recovery_paths() -> Option<(PathBuf, PathBuf)> {
+    #[cfg(test)]
+    let dir = tests::RECOVERY_DIR
+        .with(|d| d.borrow().clone())
+        .unwrap_or_else(|| std::env::temp_dir().join("scroder-test-autosave"));
+    #[cfg(not(test))]
+    let dir = util::config_dir()?.join("autosave");
+    Some((dir.join("recovery.srproj"), dir.join("recovery.json")))
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct RecoveryInfo {
+    /// The project file the edits belong to, if it was saved before.
+    original: Option<PathBuf>,
+    saved_at: i64,
+}
+
 /// Seconds of sequence each preview stream renders before the next one takes
 /// over (keeps the number of open inputs small on long timelines).
 const STREAM_WINDOW: f64 = 15.0;
@@ -405,6 +430,7 @@ enum ProjectTab {
     Project,
     Effects,
     Markers,
+    Captions,
     Shortcuts,
 }
 
@@ -538,6 +564,12 @@ pub struct Editor {
     split_inspector_frac: f32,
     split_project_frac: f32,
     snapshot_setup_done: bool,
+    last_autosave: Instant,
+    captions: captions::CaptionTrack,
+    caption_list: Option<(u64, PathBuf)>,
+    caption_job: Option<Receiver<(u64, std::io::Result<PathBuf>)>>,
+    /// Unsaved work found from a previous session.
+    recovery: Option<RecoveryInfo>,
 }
 
 impl Editor {
@@ -600,6 +632,11 @@ impl Editor {
             split_inspector_frac: DEFAULT_INSPECTOR_FRAC,
             split_project_frac: DEFAULT_PROJECT_FRAC,
             snapshot_setup_done: false,
+            last_autosave: Instant::now(),
+            captions: captions::CaptionTrack::default(),
+            caption_list: None,
+            caption_job: None,
+            recovery: None,
         }
     }
 
@@ -649,6 +686,7 @@ impl Editor {
                 self.project_path = Some(path);
                 self.dirty = false;
                 self.notice = None;
+                self.discard_autosave();
                 true
             }
             Err(err) => {
@@ -673,6 +711,7 @@ impl Editor {
                 audio: self.audio_tracks.clone(),
             }),
             markers: self.markers.clone(),
+            captions: (!self.captions.is_empty()).then(|| self.captions.clone()),
             generated: if self.sources.iter().any(|s| s.generated.is_some()) {
                 self.sources.iter().map(|s| s.generated.clone()).collect()
             } else {
@@ -773,6 +812,7 @@ impl Editor {
             })
             .collect();
         self.markers = file.markers;
+        self.captions = file.captions.unwrap_or_default();
         if let Some(seq) = file.sequence {
             self.aspect_ratio = seq.aspect_ratio;
             self.resolution = seq.resolution;
@@ -803,6 +843,151 @@ impl Editor {
         }
         self.project_path = Some(path.to_path_buf());
         self.fit_pending = true;
+    }
+
+    /// Writes unsaved edits to the recovery file every `AUTOSAVE_INTERVAL`.
+    fn autosave(&mut self) {
+        if !self.has_unsaved_edits() || self.last_autosave.elapsed() < AUTOSAVE_INTERVAL {
+            return;
+        }
+        self.last_autosave = Instant::now();
+        let Some((file, meta)) = recovery_paths() else {
+            return;
+        };
+        let info = RecoveryInfo {
+            original: self.project_path.clone(),
+            saved_at: util::unix_now(),
+        };
+        let write = || -> std::io::Result<()> {
+            if let Some(dir) = file.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            let project =
+                serde_json::to_vec(&self.project_file()).map_err(std::io::Error::other)?;
+            write_atomically(&file, &project)?;
+            let info = serde_json::to_vec(&info).map_err(std::io::Error::other)?;
+            write_atomically(&meta, &info)
+        };
+        if let Err(err) = write() {
+            self.notice = Some(format!("Autosave failed: {err}"));
+        }
+    }
+
+    /// Forgets the recovery file (after a save, or when the user discards
+    /// their changes).
+    pub fn discard_autosave(&mut self) {
+        if let Some((file, meta)) = recovery_paths() {
+            let _ = std::fs::remove_file(file);
+            let _ = std::fs::remove_file(meta);
+        }
+        self.recovery = None;
+    }
+
+    /// Looks for work left unsaved by a previous session.
+    pub fn check_recovery(&mut self) {
+        let Some((file, meta)) = recovery_paths() else {
+            return;
+        };
+        if !file.is_file() {
+            return;
+        }
+        self.recovery = std::fs::read(&meta)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .or(Some(RecoveryInfo {
+                original: None,
+                saved_at: 0,
+            }));
+    }
+
+    fn recover(&mut self, ctx: &egui::Context) {
+        let Some(info) = self.recovery.take() else {
+            return;
+        };
+        let Some((file, _)) = recovery_paths() else {
+            return;
+        };
+        self.open_project(&file, ctx);
+        self.project_path = info.original;
+        self.dirty = true;
+        self.notice = Some("Recovered your unsaved changes. Save the project to keep them.".into());
+    }
+
+    fn recovery_dialog(&mut self, ctx: &egui::Context) {
+        let Some(info) = self.recovery.clone() else {
+            return;
+        };
+        let p = pal();
+        let mut choice = None;
+        egui::Modal::new(egui::Id::new("recovery-dialog"))
+            .frame(
+                egui::Frame::new()
+                    .fill(p.surface)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(CornerRadius::same(theme::RADIUS_PANEL))
+                    .inner_margin(Margin::same(18)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.label(
+                    RichText::new("Recover unsaved changes?")
+                        .size(15.0)
+                        .family(theme::bold())
+                        .color(p.text),
+                );
+                ui.add_space(6.0);
+                let name = info
+                    .original
+                    .as_deref()
+                    .map(file_name)
+                    .unwrap_or_else(|| "an untitled project".into());
+                let when = if info.saved_at > 0 {
+                    format!(" from {}", util::time_ago(info.saved_at))
+                } else {
+                    String::new()
+                };
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "Scroder closed before your edits to {name} were saved. \
+                             An automatic backup{when} is available."
+                        ))
+                        .size(12.0)
+                        .color(p.text_soft),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    let half = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
+                    if button_sized(ui, None, "Discard", ButtonKind::Secondary, half, 30.0)
+                        .clicked()
+                    {
+                        choice = Some(false);
+                    }
+                    if button_sized(
+                        ui,
+                        Some(Icon::Refresh),
+                        "Recover",
+                        ButtonKind::Primary,
+                        half,
+                        30.0,
+                    )
+                    .clicked()
+                    {
+                        choice = Some(true);
+                    }
+                });
+            });
+        match choice {
+            Some(true) => self.recover(ctx),
+            Some(false) => self.discard_autosave(),
+            None => {}
+        }
+    }
+
+    pub fn has_recovery(&self) -> bool {
+        self.recovery.is_some()
     }
 
     pub fn has_unsaved_edits(&self) -> bool {
@@ -1739,6 +1924,7 @@ impl Editor {
             size: self.project_size(),
             fps,
             fill: self.scale_mode == ScaleMode::Fill,
+            captions: self.caption_overlay(),
         }
     }
 
@@ -2205,6 +2391,7 @@ impl Editor {
             Some("export") => self.export = ExportState::Settings,
             Some("effects") => self.project_tab = ProjectTab::Effects,
             Some("markers") => self.project_tab = ProjectTab::Markers,
+            Some("captions") => self.project_tab = ProjectTab::Captions,
             _ => {}
         }
         if setup.play {
@@ -2216,6 +2403,7 @@ impl Editor {
         let ctx = root.ctx().clone();
         self.receive_loaded(&ctx);
         self.refresh_generated();
+        self.update_captions();
         self.apply_snapshot_setup();
         let mut events = Vec::new();
         self.poll_export(&mut events);
@@ -2303,6 +2491,8 @@ impl Editor {
             });
 
         self.export_dialog(&ctx);
+        self.recovery_dialog(&ctx);
+        self.autosave();
         events
     }
 
@@ -2399,11 +2589,27 @@ impl Editor {
                 (ProjectTab::Project, "Project"),
                 (ProjectTab::Effects, "Effects"),
                 (ProjectTab::Markers, "Markers"),
-                (ProjectTab::Shortcuts, "Keys"),
+                (ProjectTab::Captions, "Captions"),
             ] {
                 if panel_tab(ui, title, self.project_tab == tab).clicked() {
                     self.project_tab = tab;
                 }
+            }
+            if ui.available_width() > 26.0
+                && toggle_icon_button(
+                    ui,
+                    Icon::Keyboard,
+                    "Keyboard shortcuts",
+                    self.project_tab == ProjectTab::Shortcuts,
+                    22.0,
+                )
+                .clicked()
+            {
+                self.project_tab = if self.project_tab == ProjectTab::Shortcuts {
+                    ProjectTab::Project
+                } else {
+                    ProjectTab::Shortcuts
+                };
             }
             if self.project_tab == ProjectTab::Project && ui.available_width() > 52.0 {
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
@@ -2443,6 +2649,12 @@ impl Editor {
             egui::Frame::new()
                 .inner_margin(Margin::same(8))
                 .show(ui, |ui| self.markers_list(ui));
+            return;
+        }
+        if self.project_tab == ProjectTab::Captions {
+            egui::Frame::new()
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| self.captions_panel(ui));
             return;
         }
         if self.project_tab == ProjectTab::Shortcuts {
@@ -5100,8 +5312,11 @@ impl Editor {
         }
 
         let (width, height) = self.project_size();
+        let captions = self.captions_for_export();
+        let mut timeline = self.render_timeline(self.export_fps);
+        timeline.captions = captions;
         let job = ExportJob {
-            timeline: self.render_timeline(self.export_fps),
+            timeline,
             range: self.export_range(),
             width,
             height,
@@ -5137,7 +5352,9 @@ impl Editor {
         let t = self
             .playhead
             .min((self.total() - 1.0 / self.export_fps as f64).max(0.0));
-        let tl = self.render_timeline(self.export_fps);
+        let captions = self.captions_for_export();
+        let mut tl = self.render_timeline(self.export_fps);
+        tl.captions = captions;
         self.notice = Some(
             match export::export_frame(&tl, t, self.project_size(), &output) {
                 Ok(()) => format!("Frame saved to {}", file_name(&output)),
@@ -6327,14 +6544,58 @@ mod tests {
         assert_eq!((ed.clips[0].v_track, ed.clips[1].v_track), (0, 1));
         let source = &ed.sources[0];
         assert!(source.path.is_file(), "title rendered to {:?}", source.path);
-        assert_eq!(source.info.as_ref().map(|i| (i.width, i.height)), Some((1920, 1080)));
+        assert_eq!(
+            source.info.as_ref().map(|i| (i.width, i.height)),
+            Some((1920, 1080))
+        );
 
         let file = ed.project_file();
-        assert!(matches!(file.generated.first(), Some(Some(Generated::Title(_)))));
+        assert!(matches!(
+            file.generated.first(),
+            Some(Some(Generated::Title(_)))
+        ));
         let text = serde_json::to_string(&file).unwrap();
         let back: ProjectFile = serde_json::from_str(&text).unwrap();
         assert_eq!(back.generated.len(), 2);
-        assert!(matches!(back.generated[1], Some(Generated::Color([1, 2, 3]))));
+        assert!(matches!(
+            back.generated[1],
+            Some(Generated::Color([1, 2, 3]))
+        ));
+    }
+
+    thread_local! {
+        /// Per-test recovery location, so tests never touch real backups.
+        pub(super) static RECOVERY_DIR: std::cell::RefCell<Option<PathBuf>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    #[test]
+    fn autosave_recovers_unsaved_work() {
+        let dir = std::env::temp_dir().join(format!("scroder-recovery-{}", std::process::id()));
+        RECOVERY_DIR.with(|d| *d.borrow_mut() = Some(dir.clone()));
+        let ctx = egui::Context::default();
+        let mut ed = Editor::new(&ctx);
+        ed.add_generated(Generated::Color([9, 9, 9]));
+        ed.project_path = Some(PathBuf::from("/projects/demo.srproj"));
+        ed.last_autosave = Instant::now() - AUTOSAVE_INTERVAL * 2;
+        ed.autosave();
+        let (file, meta) = recovery_paths().unwrap();
+        assert!(file.is_file() && meta.is_file());
+
+        let mut next = Editor::new(&ctx);
+        next.check_recovery();
+        assert!(next.has_recovery());
+        next.recover(&ctx);
+        assert_eq!(next.clips.len(), 1);
+        assert_eq!(
+            next.project_path.as_deref(),
+            Some(Path::new("/projects/demo.srproj"))
+        );
+        assert!(next.has_unsaved_edits());
+
+        next.discard_autosave();
+        assert!(!file.exists() && !meta.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

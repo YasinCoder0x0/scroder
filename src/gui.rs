@@ -4892,6 +4892,7 @@ impl App {
                 }
             }
             Some(1) => {
+                self.editor.discard_autosave();
                 self.allow_close = true;
                 self.confirm_quit = false;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -6224,6 +6225,12 @@ pub fn run(open: Vec<PathBuf>) -> anyhow::Result<()> {
         options,
         Box::new(move |cc| {
             let mut app = App::new(cc);
+            if open.is_empty() {
+                app.editor.check_recovery();
+                if app.editor.has_recovery() {
+                    app.page = Page::Edit;
+                }
+            }
             for path in open {
                 app.editor.open(path, true, &cc.egui_ctx);
                 app.page = Page::Edit;

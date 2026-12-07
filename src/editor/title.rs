@@ -604,6 +604,19 @@ mod tests {
         assert!((ratio - 3.0).abs() < 0.3, "ratio {ratio}");
     }
 
+    /// Every symbol the editor interface uses must exist in the bundled
+    /// fonts; a missing glyph renders as an empty box.
+    #[test]
+    fn interface_symbols_are_in_the_fonts() {
+        let mut fonts = fonts().lock().unwrap();
+        let font = FontId::proportional(12.0);
+        let missing: Vec<char> = "·⌘…×−→←⇧◇◆◀▶∞↓↑—°+"
+            .chars()
+            .filter(|c| !fonts.has_glyph(&font, *c))
+            .collect();
+        assert!(missing.is_empty(), "missing glyphs: {missing:?}");
+    }
+
     #[test]
     fn color_matte_fills_the_frame() {
         let image = Generated::Color([10, 200, 30]).render((8, 4));

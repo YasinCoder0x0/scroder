@@ -65,6 +65,8 @@ pub struct Timeline {
     pub fps: u32,
     /// Fill (crop) instead of fit (letterbox) clips to the frame.
     pub fill: bool,
+    /// Burned-in captions: an `ffconcat` list of full-frame images.
+    pub captions: Option<PathBuf>,
 }
 
 impl Timeline {
@@ -568,6 +570,32 @@ impl Builder<'_> {
                 current = out;
             }
         }
+        if let Some(list) = &tl.captions {
+            let input = self.input_count;
+            self.input_count += 1;
+            // No input seek: the list holds one frame per caption, so
+            // expand it to the frame rate first and then cut the window.
+            self.inputs.extend([
+                "-f".into(),
+                "concat".into(),
+                "-safe".into(),
+                "0".into(),
+                "-i".into(),
+                list.to_string_lossy().into_owned(),
+            ]);
+            let caps = self.label("cap");
+            self.filters.push(format!(
+                "[{input}:v]fps={fps},trim=start={}:end={},setpts=PTS-STARTPTS,\
+                 scale={w}:{h},format=yuva420p[{caps}]",
+                num(self.w0),
+                num(self.w1)
+            ));
+            let out = self.label("o");
+            self.filters.push(format!(
+                "[{current}][{caps}]overlay=0:0:format=auto:eof_action=pass[{out}]"
+            ));
+            current = out;
+        }
         current
     }
 
@@ -774,6 +802,7 @@ mod tests {
             size: (1280, 720),
             fps: 30,
             fill: false,
+            captions: None,
         }
     }
 
@@ -947,6 +976,7 @@ mod tests {
             size: (320, 180),
             fps: 30,
             fill: false,
+            captions: None,
         };
         let pixel = |t: f64, x: u32, y: u32| -> [u8; 3] {
             let g = build(
