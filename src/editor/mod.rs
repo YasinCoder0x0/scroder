@@ -13,6 +13,7 @@ mod inspector;
 mod media;
 mod player;
 pub mod render;
+mod scopes;
 mod title;
 
 use std::path::{Path, PathBuf};
@@ -437,6 +438,7 @@ enum ProjectTab {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InspectorTab {
     EffectControls,
+    Scopes,
     Source,
     Sequence,
 }
@@ -568,6 +570,10 @@ pub struct Editor {
     captions: captions::CaptionTrack,
     caption_list: Option<(u64, PathBuf)>,
     caption_job: Option<Receiver<(u64, std::io::Result<PathBuf>)>>,
+    /// The Program frame shown in the Scopes tab.
+    scope_frame: Option<egui::ColorImage>,
+    scope_gen: u64,
+    scope_textures: Option<(u64, [TextureHandle; 3])>,
     /// Unsaved work found from a previous session.
     recovery: Option<RecoveryInfo>,
 }
@@ -636,6 +642,9 @@ impl Editor {
             captions: captions::CaptionTrack::default(),
             caption_list: None,
             caption_job: None,
+            scope_frame: None,
+            scope_gen: 0,
+            scope_textures: None,
             recovery: None,
         }
     }
@@ -1979,6 +1988,10 @@ impl Editor {
     }
 
     fn set_preview(&mut self, ctx: &egui::Context, image: egui::ColorImage) {
+        if self.inspector_tab == InspectorTab::Scopes {
+            self.scope_frame = Some(image.clone());
+            self.scope_gen += 1;
+        }
         match &mut self.preview {
             Some(texture) if texture.size() == image.size => {
                 texture.set(image, TextureOptions::LINEAR)
@@ -2387,6 +2400,7 @@ impl Editor {
         }
         match setup.tab.as_deref() {
             Some("source") => self.inspector_tab = InspectorTab::Source,
+            Some("scopes") => self.inspector_tab = InspectorTab::Scopes,
             Some("sequence") => self.inspector_tab = InspectorTab::Sequence,
             Some("export") => self.export = ExportState::Settings,
             Some("effects") => self.project_tab = ProjectTab::Effects,
@@ -3307,6 +3321,11 @@ impl Editor {
             {
                 self.inspector_tab = InspectorTab::EffectControls;
             }
+            if panel_tab(ui, "Scopes", self.inspector_tab == InspectorTab::Scopes).clicked() {
+                self.inspector_tab = InspectorTab::Scopes;
+                // Show the frame on screen right away.
+                self.frame_key = None;
+            }
             if panel_tab(ui, "Source", self.inspector_tab == InspectorTab::Source).clicked() {
                 self.inspector_tab = InspectorTab::Source;
             }
@@ -3328,6 +3347,10 @@ impl Editor {
                         ui.set_max_width((avail_w - 20.0).max(100.0));
                         if self.inspector_tab == InspectorTab::Source {
                             self.source_monitor_ui(ui);
+                            return;
+                        }
+                        if self.inspector_tab == InspectorTab::Scopes {
+                            self.scopes_panel(ui);
                             return;
                         }
                         if self.inspector_tab == InspectorTab::Sequence {
@@ -3975,6 +3998,7 @@ impl Editor {
         let mut toggle_a_lock = None;
         let mut toggle_v_eye = None;
         let mut toggle_a_mute = None;
+        let mut toggle_a_solo = None;
 
         for is_audio in [false, true] {
             let count = if is_audio { a_count } else { v_count };
@@ -4237,6 +4261,50 @@ impl Editor {
                     }
                 }
 
+                // Solo on audio tracks: only soloed tracks are heard.
+                let solo_rect = Rect::from_min_size(
+                    pos2(header.right() - 62.0, header.center().y - 9.0),
+                    vec2(18.0, 18.0),
+                );
+                if is_audio && header_clip.contains(solo_rect.center()) {
+                    let solo = state.solo;
+                    let mut solo_ui = ui.new_child(egui::UiBuilder::new().max_rect(solo_rect));
+                    let resp = solo_ui
+                        .allocate_exact_size(solo_rect.size(), Sense::click())
+                        .1;
+                    lane_painter.rect(
+                        solo_rect,
+                        CornerRadius::same(2),
+                        if solo {
+                            p.caution_soft
+                        } else if resp.hovered() {
+                            p.surface_hover
+                        } else {
+                            p.surface_elevated
+                        },
+                        Stroke::new(1.0, if solo { p.caution } else { p.border }),
+                        StrokeKind::Inside,
+                    );
+                    lane_painter.text(
+                        solo_rect.center(),
+                        Align2::CENTER_CENTER,
+                        "S",
+                        FontId::new(10.0, theme::bold()),
+                        if solo { p.caution } else { p.muted },
+                    );
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    if resp.clicked() {
+                        toggle_a_solo = Some(idx);
+                    }
+                    resp.on_hover_text(if solo {
+                        format!("Unsolo {badge}")
+                    } else {
+                        format!("Solo {badge}: hear only soloed tracks")
+                    });
+                }
+
                 // Lane background
                 lane_painter.rect(
                     Rect::from_min_max(pos2(x0, lane.top()), lane.max),
@@ -4265,6 +4333,13 @@ impl Editor {
         if let Some(v) = toggle_v_eye {
             self.video_tracks[v].active = !self.video_tracks[v].active;
             self.frame_key = None;
+        }
+        if let Some(a) = toggle_a_solo {
+            self.audio_tracks[a].solo = !self.audio_tracks[a].solo;
+            if self.playing.is_some() {
+                let t = self.playhead;
+                self.seek(t);
+            }
         }
         if let Some(a) = toggle_a_mute {
             self.audio_tracks[a].active = !self.audio_tracks[a].active;
