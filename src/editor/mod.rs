@@ -10,6 +10,7 @@ mod captions;
 pub mod export;
 pub mod fx;
 mod inspector;
+mod interchange;
 mod media;
 mod player;
 pub mod render;
@@ -928,7 +929,7 @@ impl Editor {
         };
         let p = pal();
         let mut choice = None;
-        egui::Modal::new(egui::Id::new("recovery-dialog"))
+        egui::Modal::new(egui::Id::NULL.with("recovery-dialog"))
             .frame(
                 egui::Frame::new()
                     .fill(p.surface)
@@ -3633,39 +3634,159 @@ impl Editor {
                 {
                     trigger_export = true;
                 }
+                ui.add_space(4.0);
+                if wide_button(
+                    ui,
+                    Some(Icon::Copy),
+                    "Export EDL (CMX 3600)…",
+                    ButtonKind::Secondary,
+                    28.0,
+                )
+                .on_hover_text("Edit decision list for other editing and finishing tools")
+                .clicked()
+                {
+                    self.export_edl();
+                }
             },
         );
         trigger_export
     }
 
+    /// Saves the cut as a CMX 3600 EDL: video events per video track (V,
+    /// then V2…), audio events per audio track.
+    fn export_edl(&mut self) {
+        let mut events = Vec::new();
+        for clip in &self.clips {
+            let Some(source) = self.sources.get(clip.source) else {
+                continue;
+            };
+            let base = interchange::EdlEvent {
+                name: source.name.clone(),
+                source_in: clip.start,
+                source_out: clip.end,
+                record_in: clip.timeline_start,
+                record_out: clip.timeline_end(),
+                track: String::new(),
+                speed: clip.speed,
+            };
+            if self.clip_has_video(clip) && clip.video_on {
+                let track = if clip.v_track == 0 {
+                    "V".to_string()
+                } else {
+                    format!("V{}", clip.v_track + 1)
+                };
+                events.push(interchange::EdlEvent { track, ..base });
+            } else if self.clip_has_audio(clip) && clip.audio_on {
+                let track = if clip.a_track == 0 {
+                    "A".to_string()
+                } else {
+                    format!("A{}", clip.a_track + 1)
+                };
+                events.push(interchange::EdlEvent { track, ..base });
+            }
+        }
+        if events.is_empty() {
+            return;
+        }
+        let Some(mut path) = rfd::FileDialog::new()
+            .set_title("Export EDL")
+            .add_filter("CMX 3600 EDL", &["edl"])
+            .set_file_name(format!("{}.edl", self.project_name()))
+            .save_file()
+        else {
+            return;
+        };
+        if path.extension().is_none() {
+            path.set_extension("edl");
+        }
+        let text = interchange::to_edl(&self.project_name(), &events, self.export_fps);
+        self.notice = Some(match std::fs::write(&path, text) {
+            Ok(()) => format!("EDL saved to {}", file_name(&path)),
+            Err(err) => format!("Could not save the EDL: {err}"),
+        });
+    }
+
     fn shortcuts_table(&self, ui: &mut egui::Ui) {
         let p = pal();
         let mac = cfg!(target_os = "macos");
-        nle_section(ui, "Editing & Playback");
-        for (key, what) in [
-            ("V", "Selection Tool"),
-            ("A", "Track Select Forward Tool"),
-            ("C", "Razor Tool"),
-            ("M", "Add Timeline Marker"),
-            ("Space / K", "Play / Pause"),
-            ("J / L", "Shuttle Back / Forward"),
-            ("S", "Split at Playhead"),
-            ("Del", "Ripple Delete Clip"),
-            ("← / →", "Step 1 Frame"),
-            ("Shift ← / →", "Jump 1 Second"),
-            (if mac { "⌘Z" } else { "Ctrl+Z" }, "Undo"),
-            (if mac { "⌘⇧Z" } else { "Ctrl+Y" }, "Redo"),
-            (if mac { "⌘D" } else { "Ctrl+D" }, "Duplicate Clip"),
-            (if mac { "⌘S" } else { "Ctrl+S" }, "Save Project"),
-            ("+ / −", "Zoom Timeline"),
-        ] {
-            ui.horizontal(|ui| {
-                ui.set_height(22.0);
-                ui.label(RichText::new(what).size(11.5).color(p.text_soft));
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    keycap(ui, key);
+        let cmd = |key: &str| {
+            if mac {
+                format!("⌘{key}")
+            } else {
+                format!("Ctrl+{key}")
+            }
+        };
+        let groups: [(&str, Vec<(String, &str)>); 4] = [
+            (
+                "Playback & Navigation",
+                vec![
+                    ("Space".into(), "Play / Pause"),
+                    ("J / K / L".into(), "Shuttle back / Stop / Forward"),
+                    ("← / →".into(), "Step 1 frame"),
+                    ("Shift ← / →".into(), "Jump 1 second"),
+                    ("↑ / ↓".into(), "Previous / Next edit point"),
+                    ("Shift+M".into(), "Next marker"),
+                    (cmd("Shift+M"), "Previous marker"),
+                    ("Home / End".into(), "Sequence start / end"),
+                    ("+ / − / \\".into(), "Zoom in / out / fit"),
+                ],
+            ),
+            (
+                "Tools",
+                vec![
+                    ("V".into(), "Selection tool"),
+                    ("A".into(), "Track select forward tool"),
+                    ("C".into(), "Razor tool"),
+                ],
+            ),
+            (
+                "Editing",
+                vec![
+                    (format!("S / {}", cmd("K")), "Split at playhead"),
+                    ("Q / W".into(), "Ripple trim start / end to playhead"),
+                    ("Del".into(), "Delete clip"),
+                    ("Shift+Del".into(), "Ripple delete clip"),
+                    (cmd("C"), "Copy clip"),
+                    (cmd("X"), "Cut clip"),
+                    (cmd("V"), "Paste at playhead"),
+                    (cmd("D"), "Duplicate clip"),
+                    (cmd("Z"), "Undo"),
+                    (
+                        if mac {
+                            "⌘⇧Z".into()
+                        } else {
+                            "Ctrl+Y".into()
+                        },
+                        "Redo",
+                    ),
+                    ("M".into(), "Add marker"),
+                    ("I / O".into(), "Mark In / Out"),
+                    (cmd("Shift+X"), "Clear In and Out"),
+                ],
+            ),
+            (
+                "Project & Export",
+                vec![
+                    (cmd("S"), "Save project"),
+                    (cmd("Shift+S"), "Save project as"),
+                    (cmd("O"), "Open project"),
+                    (cmd("M"), "Export media"),
+                    (cmd("Shift+E"), "Export frame"),
+                ],
+            ),
+        ];
+        for (title, rows) in groups {
+            nle_section(ui, title);
+            for (key, what) in rows {
+                ui.horizontal(|ui| {
+                    ui.set_height(22.0);
+                    ui.label(RichText::new(what).size(11.5).color(p.text_soft));
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        keycap(ui, &key);
+                    });
                 });
-            });
+            }
+            ui.add_space(6.0);
         }
     }
 

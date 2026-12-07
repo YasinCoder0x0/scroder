@@ -88,7 +88,7 @@ impl CaptionTrack {
         .0;
         let mut text = String::from("ffconcat version 1.0\n");
         let mut cursor = 0.0f64;
-        let mut entry = |text: &mut String, path: &Path, duration: f64| {
+        let entry = |text: &mut String, path: &Path, duration: f64| {
             let _ = writeln!(
                 text,
                 "file '{}'\nduration {:.3}",

@@ -1,18 +1,48 @@
 # Scroder
 
-A fast, lightweight screen recorder **and video editor** for **Windows, macOS and Linux**.
+A fast screen recorder **and multi-track video editor** for **Windows, macOS and
+Linux**. Every package is self-contained: install it and start recording.
 
-- Record a display, a single window or a region, with system audio, microphone,
-  cursor and an optional webcam overlay.
-- Pause/resume, countdown, auto-stop, screenshots and global shortcuts
+## Recorder
+
+- Record a display, a single window or a region (with aspect-ratio presets), with
+  system audio, microphone, cursor and an optional webcam overlay.
+- Countdown, pause/resume, auto-stop, screenshots and global shortcuts
   (**F9** record · **F10** pause · **F11** screenshot).
-- Built-in editor: import videos (or open any recording), then split, trim,
-  reorder, duplicate, delete, adjust the volume of or mute clips, with live preview,
-  thumbnail and waveform timeline, undo/redo and MP4 export. Projects save as
-  `.srproj` files (Ctrl+S / Ctrl+O).
 - A compact recording bar (timer, pause, stop) while Scroder is minimized. On
   Windows it is excluded from the capture, so it never shows up in your videos.
-- A dark studio interface with Inter typography.
+- Finished recordings open straight in the editor.
+
+## Editor
+
+- **Timeline:** unlimited video and audio tracks with lock, hide, mute and solo;
+  snapping; razor, track-select and ripple tools; ripple delete, close gaps, Q/W
+  ripple trims, copy/paste, In/Out points, markers with names and colors, and full
+  undo/redo.
+- **Media:** video, stills and audio files (MP3, WAV, M4A, FLAC, OGG, …), plus
+  titles and color mattes created in the project.
+- **Motion & keyframes:** position, scale, rotation and opacity with keyframes and
+  easing, crop, flip, fades and speed changes from 5 % to 2000 %.
+- **Transitions:** 28 transitions (dissolves, dips, wipes, pushes, irises, zooms…)
+  between clips or from and to black, using media handles.
+- **Color:** exposure, contrast, highlights, shadows, whites, blacks, temperature,
+  tint, saturation and vibrance, creative looks, 3D LUTs (`.cube`), and luma
+  waveform, vectorscope and RGB histogram scopes.
+- **Effects:** blur, sharpen, vignette, glow, chroma key (green screen), pixelate,
+  film grain, denoise and more, from a searchable Effects panel with drag and drop.
+- **Audio:** volume keyframes, pan, fades, EQ, noise removal, compressor, loudness
+  normalization (−16 LUFS), pitch, channel repair and a one-click *Enhance Voice*.
+- **Titles & captions:** title templates (lower third, subtitle, callout, end
+  card); caption tracks imported from and exported to SRT and WebVTT, burned into
+  the picture.
+- **Export:** MP4 (H.264 / HEVC), MOV (ProRes 422 HQ), WebM (VP9), GIF, MP3, WAV
+  and M4A, with platform presets (YouTube, 4K, Shorts/Reels/TikTok, square),
+  In-to-Out ranges, single-frame PNG export, CMX 3600 EDLs and YouTube chapters
+  from markers.
+- **Never lose work:** projects (`.srproj`) save atomically, and unsaved edits are
+  backed up every 30 seconds and offered for recovery after a crash.
+- The Program monitor renders exactly what will be exported, at full, half or
+  quarter resolution.
 
 ## Install
 
@@ -55,7 +85,7 @@ focused.
 
 ```text
 scroder                       open the app
-scroder --edit video.mp4      open a video in the editor
+scroder --edit video.mp4      open a video (or audio file) in the editor
 scroder project.srproj        open a saved editor project
 scroder --list                list displays, windows and cameras
 scroder --seconds 10 --out clip.mp4 --monitor 1 --mic

@@ -8,16 +8,22 @@
   <description>
     <p>
       Scroder records your whole screen, a single window or a region, with
-      system audio, microphone and an optional webcam overlay, and includes a
-      built-in timeline video editor. It supports pause and resume, countdowns,
-      automatic stop, screenshots, global shortcuts and Wayland screen-sharing
-      portals.
+      system audio, microphone and an optional webcam overlay. It supports pause
+      and resume, countdowns, automatic stop, screenshots, global shortcuts and
+      Wayland screen-sharing portals.
+    </p>
+    <p>
+      Recordings open in a multi-track video editor with keyframed motion,
+      transitions, color correction with scopes, video and audio effects,
+      titles, captions (SRT and WebVTT) and export to MP4, MOV, WebM, GIF and
+      audio formats.
     </p>
   </description>
   <launchable type="desktop-id">scroder.desktop</launchable>
   <categories>
     <category>AudioVideo</category>
     <category>Video</category>
+    <category>AudioVideoEditing</category>
   </categories>
   <content_rating type="oars-1.1"/>
 </component>

@@ -48,8 +48,6 @@ pub struct Palette {
     pub caution: Color32,
     pub caution_soft: Color32,
     pub toggle_off: Color32,
-    pub toggle_off_hover: Color32,
-    pub knob_off: Color32,
     pub focus: Color32,
 }
 
@@ -101,8 +99,6 @@ pub const DARK: Palette = Palette {
     caution: Color32::from_rgb(236, 180, 68),
     caution_soft: Color32::from_rgb(54, 44, 22),
     toggle_off: Color32::from_rgb(64, 66, 76),
-    toggle_off_hover: Color32::from_rgb(80, 83, 95),
-    knob_off: Color32::from_rgb(228, 231, 238),
     focus: Color32::from_rgb(96, 165, 250),
 };
 
