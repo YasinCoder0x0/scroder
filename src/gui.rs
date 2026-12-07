@@ -6055,37 +6055,10 @@ pub(crate) fn fmt_duration(duration: Duration) -> String {
 
 const WINDOW_ICON: &[u8] = include_bytes!("../resources/icon_256.rgba");
 
-/// Returns the 256×256 RGBA logo buffer tinted to the centralized button sky blue
-/// (`theme::BRAND_SKY_BLUE`) while preserving anti-aliased white foreground and dot.
+/// The application icon (256 px RGBA), drawn in `theme::BRAND_PRIMARY` by
+/// `scripts/make_icons.py`.
 fn logo_rgba() -> &'static [u8] {
-    use std::sync::OnceLock;
-    static CACHE: OnceLock<Vec<u8>> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        let mut rgba = WINDOW_ICON.to_vec();
-        let brand = theme::BRAND_SKY_BLUE;
-        let (tr, tg, tb) = (brand.r() as f32, brand.g() as f32, brand.b() as f32);
-        // Pixel (128, 30) sits in the pure top squircle background above the brackets.
-        let sample_off = (30 * 256 + 128) * 4;
-        let base_chroma = rgba[sample_off + 2]
-            .saturating_sub(rgba[sample_off])
-            .max(1) as f32;
-
-        for px in rgba.chunks_exact_mut(4) {
-            let (r, b, a) = (px[0], px[2], px[3]);
-            if a == 0 || r > b.saturating_add(4) {
-                continue;
-            }
-            // Blue squircle background blended smoothly into white foreground ring/brackets.
-            let chroma = b.saturating_sub(r) as f32;
-            if chroma > 0.0 {
-                let white_w = (1.0 - chroma / base_chroma).clamp(0.0, 1.0);
-                px[0] = (tr * (1.0 - white_w) + 255.0 * white_w).round() as u8;
-                px[1] = (tg * (1.0 - white_w) + 255.0 * white_w).round() as u8;
-                px[2] = (tb * (1.0 - white_w) + 255.0 * white_w).round() as u8;
-            }
-        }
-        rgba
-    })
+    WINDOW_ICON
 }
 
 fn window_icon() -> egui::IconData {
@@ -6135,16 +6108,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn logo_rgba_uses_centralized_brand_sky_blue() {
+    fn icon_background_matches_the_brand_color() {
         let rgba = logo_rgba();
         assert_eq!(rgba.len(), 256 * 256 * 4);
-        let brand = theme::BRAND_SKY_BLUE;
-        // Sample squircle background pixel at (128, 30) — should match BRAND_SKY_BLUE exactly.
-        let off = (30 * 256 + 128) * 4;
-        assert_eq!(
-            &rgba[off..off + 4],
-            &[brand.r(), brand.g(), brand.b(), 255]
-        );
+        let brand = theme::BRAND_PRIMARY;
+        // The background gradient passes through the brand color on the
+        // anti-diagonal; (40, 216) is there, clear of the letter.
+        let off = (216 * 256 + 40) * 4;
+        let px = &rgba[off..off + 4];
+        for (got, want) in px.iter().zip([brand.r(), brand.g(), brand.b()]) {
+            assert!(got.abs_diff(want) <= 3, "icon {px:?} vs brand {brand:?}");
+        }
+        assert_eq!(px[3], 255);
+        // The letter is white: a point on the left side of the C ring.
+        let off = (128 * 256 + 61) * 4;
+        assert!(rgba[off..off + 3].iter().all(|v| *v > 240));
     }
 
     #[test]

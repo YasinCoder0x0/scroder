@@ -17,20 +17,14 @@ import zlib
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RES = os.path.join(ROOT, "resources")
 SIZES = [16, 24, 32, 48, 64, 128, 256]
-SS = 4  # supersampling factor
+SS = 1  # edges are anti-aliased analytically
 
-PRIMARY = (72, 75, 255)        # #484BFF
-PRIMARY_DEEP = (43, 38, 196)   # bottom-right of the gradient
+# Brand green (theme::BRAND_PRIMARY = #42A046) with a lighter top-left and a
+# deeper bottom-right for depth.
+PRIMARY = (66, 160, 70)        # #42A046
+PRIMARY_LIGHT = (96, 182, 86)
+PRIMARY_DEEP = (44, 132, 58)
 WHITE = (255, 255, 255)
-CORAL = (255, 84, 112)
-CORAL_DEEP = (226, 46, 86)
-
-
-def smoothstep(edge0: float, edge1: float, x: float) -> float:
-    if edge0 == edge1:
-        return 1.0 if x >= edge1 else 0.0
-    t = max(0.0, min(1.0, (x - edge0) / (edge1 - edge0)))
-    return t * t * (3.0 - 2.0 * t)
 
 
 def lerp(a: float, b: float, t: float) -> float:
@@ -38,15 +32,13 @@ def lerp(a: float, b: float, t: float) -> float:
 
 
 def mix(c1, c2, t: float):
+    t = max(0.0, min(1.0, t))
     return tuple(lerp(a, b, t) for a, b in zip(c1, c2))
 
 
-def squircle_inside(px: float, py: float, size: float) -> bool:
-    """Superellipse |x|^5 + |y|^5 <= 1 with a small margin."""
-    half = size * 0.5 * 0.94
-    nx = abs(px - size * 0.5) / half
-    ny = abs(py - size * 0.5) / half
-    return nx ** 5 + ny ** 5 <= 1.0
+def coverage(distance: float) -> float:
+    """Anti-aliased coverage of a shape at a signed distance (pixels)."""
+    return max(0.0, min(1.0, 0.5 - distance))
 
 
 def seg_dist(px, py, ax, ay, bx, by):
@@ -55,51 +47,79 @@ def seg_dist(px, py, ax, ay, bx, by):
     return math.hypot(px - (ax + vx * t), py - (ay + vy * t))
 
 
-def bracket_segments(size: float):
-    lo, hi, arm = 0.25 * size, 0.75 * size, 0.15 * size
-    segs = []
-    for cx, dx in ((lo, 1), (hi, -1)):
-        for cy, dy in ((lo, 1), (hi, -1)):
-            segs.append((cx, cy, cx + dx * arm, cy))
-            segs.append((cx, cy, cx, cy + dy * arm))
-    return segs
+def squircle_distance(px: float, py: float, size: float) -> float:
+    """Approximate signed distance to the superellipse |x|^5 + |y|^5 = 1."""
+    half = size * 0.5 * 0.94
+    nx = abs(px - size * 0.5) / half
+    ny = abs(py - size * 0.5) / half
+    return ((nx ** 5 + ny ** 5) ** 0.2 - 1.0) * half
 
 
-def render_hires(size: int, ss: int = SS):
-    """Returns a list of straight-alpha RGBA tuples at size*ss resolution."""
+def arc_distance(px, py, cx, cy, radius, gap):
+    """Distance to a circular arc open on the right by +-`gap` radians, with
+    round ends."""
+    angle = math.atan2(py - cy, px - cx)
+    if abs(angle) >= gap:
+        return abs(math.hypot(px - cx, py - cy) - radius)
+    ends = [(cx + radius * math.cos(a), cy + radius * math.sin(a)) for a in (gap, -gap)]
+    return min(math.hypot(px - ex, py - ey) for ex, ey in ends)
+
+
+def triangle_distance(px, py, pts, round_r):
+    """Signed distance to a triangle with corners rounded by `round_r`.
+    `pts` is the triangle already shrunk by `round_r`."""
+    sides = []
+    for i in range(3):
+        ax, ay = pts[i]
+        bx, by = pts[(i + 1) % 3]
+        sides.append((bx - ax) * (py - ay) - (by - ay) * (px - ax))
+    if all(v >= 0 for v in sides) or all(v <= 0 for v in sides):
+        return -round_r
+    edge = min(seg_dist(px, py, *pts[i], *pts[(i + 1) % 3]) for i in range(3))
+    return edge - round_r
+
+
+def render_hires(size: int, ss: int = 1):
+    """Returns straight-alpha RGBA tuples at size*ss resolution.
+
+    The mark is a rounded "C" opening to the right, with a play symbol
+    inside it: a recorder and an editor in one letter.
+    """
     hi = size * ss
     c = hi * 0.5
-    # Thicker strokes at tiny sizes keep the mark legible in the taskbar.
-    stroke = hi * (0.075 if size <= 24 else 0.062)
-    segs = bracket_segments(hi)
-    ring_outer = hi * 0.168
-    ring_inner = ring_outer - hi * (0.05 if size <= 24 else 0.04)
-    dot = hi * (0.13 if size <= 24 else 0.105)
+    small = size <= 32
+    radius = hi * (0.255 if small else 0.262)
+    stroke = hi * (0.15 if small else 0.118)
+    gap = math.radians(48 if small else 44)
+    tri = hi * 0.105
+    tri_round = hi * 0.022
+    tri_cx = c + hi * 0.012
+    # Equilateral-ish play symbol pointing right, then shrunk for rounding.
+    raw = [(tri_cx - tri * 0.62, c - tri), (tri_cx - tri * 0.62, c + tri), (tri_cx + tri, c)]
+    centroid = (sum(x for x, _ in raw) / 3, sum(y for _, y in raw) / 3)
+    shrink = 1.0 - tri_round * 2.6 / tri
+    pts = [(centroid[0] + (x - centroid[0]) * shrink, centroid[1] + (y - centroid[1]) * shrink) for x, y in raw]
 
     pixels = []
     for y in range(hi):
         for x in range(hi):
             px, py = x + 0.5, y + 0.5
-            if not squircle_inside(px, py, hi):
+            bg = coverage(squircle_distance(px, py, hi))
+            if bg <= 0.0:
                 pixels.append((0, 0, 0, 0))
                 continue
-
             t = (px + py) / (2.0 * hi)
-            col = mix(PRIMARY, PRIMARY_DEEP, smoothstep(0.15, 1.0, t))
-            # Soft top highlight.
+            col = mix(PRIMARY_LIGHT, PRIMARY, t * 1.6) if t < 0.5 else mix(PRIMARY, PRIMARY_DEEP, (t - 0.5) * 2.0)
             glow = max(0.0, 1.0 - math.hypot(px / hi - 0.3, py / hi - 0.15) * 2.2)
-            col = mix(col, WHITE, glow * 0.12)
+            col = mix(col, WHITE, glow * 0.10)
 
-            if any(seg_dist(px, py, *s) <= stroke * 0.5 for s in segs):
-                col = WHITE
-            d = math.hypot(px - c, py - c)
-            if size > 24 and ring_inner <= d <= ring_outer:
-                col = WHITE
-            if d <= dot:
-                col = mix(CORAL, CORAL_DEEP, d / dot * 0.6)
+            ink = coverage(arc_distance(px, py, c, c, radius, gap) - stroke * 0.5)
+            if not small:
+                ink = max(ink, coverage(triangle_distance(px, py, pts, tri_round)))
+            col = mix(col, WHITE, ink)
 
             r, g, b = (int(round(v)) for v in col)
-            pixels.append((r, g, b, 255))
+            pixels.append((r, g, b, int(round(bg * 255))))
     return pixels, hi
 
 
@@ -234,7 +254,7 @@ def main():
     build_ico(os.path.join(RES, "Scroder.ico"))
     write_raw_rgba(os.path.join(RES, "icon_256.rgba"), 256)
     write_png(os.path.join(RES, "icon_256.png"), 256)
-    write_png(os.path.join(RES, "icon_1024.png"), 1024, ss=1)
+    write_png(os.path.join(RES, "icon_1024.png"), 1024)
     print("Generated resources/Scroder.ico, icon_256.rgba, icon_256.png, icon_1024.png")
 
 

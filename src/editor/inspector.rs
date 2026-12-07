@@ -1012,7 +1012,7 @@ impl Editor {
                     ui.horizontal(|ui| {
                         let bar = spec.accent.is_some();
                         if chip(ui, "Accent Bar", bar).clicked() {
-                            spec.accent = (!bar).then_some([45, 140, 235, 255]);
+                            spec.accent = (!bar).then_some([66, 160, 70, 255]);
                         }
                         if let Some(accent) = &mut spec.accent {
                             color_button(ui, accent);

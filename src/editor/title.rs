@@ -152,7 +152,7 @@ impl Template {
                 align: TitleAlign::Left,
                 placement: Placement::LowerThird,
                 background: Some([16, 20, 28, 215]),
-                accent: Some([45, 140, 235, 255]),
+                accent: Some([66, 160, 70, 255]),
                 shadow: false,
                 ..TitleSpec::default()
             },
@@ -591,9 +591,9 @@ mod tests {
         let (x0, y0, _, y1) = bounds(&image).expect("drawn");
         assert!(x0 < 1280 / 5, "left {x0}");
         assert!(y0 > 720 / 2 && y1 < 720, "rows {y0}..{y1}");
-        // The box is opaque-ish dark, the accent bar blue.
+        // The box is opaque-ish dark, the accent bar green.
         let bar = image[(x0 + 2, (y0 + y1) / 2)];
-        assert!(bar.b() > bar.r(), "{bar:?}");
+        assert!(bar.g() > bar.r() && bar.g() > bar.b(), "{bar:?}");
     }
 
     #[test]

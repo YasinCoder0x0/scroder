@@ -1,6 +1,5 @@
-//! Scroder Pro Studio & NLE dark theme: neutral charcoal surfaces, crisp 1px
-//! panel dividers, Premiere-style blue selection/timecode accents, and Inter
-//! typography.
+//! Scroder dark theme: deep neutral charcoal surfaces, crisp 1px panel
+//! dividers, the brand green for selection and accents, and Inter typography.
 
 use std::sync::Arc;
 
@@ -51,41 +50,41 @@ pub struct Palette {
     pub focus: Color32,
 }
 
-/// Centralized primary sky-blue accent shared by UI buttons, active indicators,
-/// and the application logo icon.
-pub const BRAND_SKY_BLUE: Color32 = Color32::from_rgb(45, 140, 235);
+/// The brand green shared by buttons, selection, active indicators and the
+/// application icon (`scripts/make_icons.py` draws the icon in this color).
+pub const BRAND_PRIMARY: Color32 = Color32::from_rgb(66, 160, 70);
 
-/// Authentic Adobe Premiere Pro Spectrum Dark tones keep surrounding chrome
-/// ultra-neutral so color, footage, and meters remain perceptually accurate.
+/// Neutral charcoal chrome keeps color, footage and meters perceptually
+/// accurate.
 pub const DARK: Palette = Palette {
-    bg: Color32::from_rgb(22, 22, 22),
-    panel_top: Color32::from_rgb(31, 31, 31),
-    panel_header: Color32::from_rgb(29, 29, 29),
-    surface: Color32::from_rgb(35, 35, 35),
-    surface_elevated: Color32::from_rgb(46, 46, 46),
-    surface_hover: Color32::from_rgb(58, 58, 58),
-    surface_active: Color32::from_rgb(68, 68, 68),
-    input_bg: Color32::from_rgb(25, 25, 25),
-    stage_bg: Color32::from_rgb(15, 15, 15),
-    border: Color32::from_rgb(57, 57, 57),
-    border_soft: Color32::from_rgb(45, 45, 45),
-    border_hi: Color32::from_rgb(80, 80, 80),
+    bg: Color32::from_rgb(17, 17, 17),
+    panel_top: Color32::from_rgb(26, 26, 26),
+    panel_header: Color32::from_rgb(24, 24, 24),
+    surface: Color32::from_rgb(29, 29, 29),
+    surface_elevated: Color32::from_rgb(40, 40, 40),
+    surface_hover: Color32::from_rgb(52, 52, 52),
+    surface_active: Color32::from_rgb(62, 62, 62),
+    input_bg: Color32::from_rgb(20, 20, 20),
+    stage_bg: Color32::from_rgb(11, 11, 11),
+    border: Color32::from_rgb(48, 48, 48),
+    border_soft: Color32::from_rgb(37, 37, 37),
+    border_hi: Color32::from_rgb(70, 70, 70),
     text: Color32::from_rgb(235, 235, 235),
     text_soft: Color32::from_rgb(202, 202, 202),
     muted: Color32::from_rgb(150, 150, 150),
     muted_dim: Color32::from_rgb(112, 112, 112),
-    accent: BRAND_SKY_BLUE,
-    accent_hi: Color32::from_rgb(76, 163, 250),
-    accent_soft: Color32::from_rgb(28, 55, 86),
-    accent_tint: Color32::from_rgb(28, 40, 56),
-    accent_border: BRAND_SKY_BLUE,
-    timecode: Color32::from_rgb(45, 157, 247),
+    accent: BRAND_PRIMARY,
+    accent_hi: Color32::from_rgb(104, 196, 100),
+    accent_soft: Color32::from_rgb(29, 60, 33),
+    accent_tint: Color32::from_rgb(25, 40, 27),
+    accent_border: BRAND_PRIMARY,
+    timecode: Color32::from_rgb(104, 196, 100),
     clip_video: Color32::from_rgb(56, 86, 126),
     clip_video_head: Color32::from_rgb(114, 154, 204),
     clip_image_head: Color32::from_rgb(166, 144, 224),
-    clip_audio: Color32::from_rgb(42, 95, 73),
-    clip_audio_head: Color32::from_rgb(61, 140, 106),
-    wave: Color32::from_rgb(112, 224, 174),
+    clip_audio: Color32::from_rgb(28, 78, 92),
+    clip_audio_head: Color32::from_rgb(44, 122, 140),
+    wave: Color32::from_rgb(120, 214, 232),
     danger: Color32::from_rgb(220, 56, 66),
     danger_hi: Color32::from_rgb(238, 76, 86),
     danger_soft: Color32::from_rgb(56, 26, 30),
@@ -98,8 +97,8 @@ pub const DARK: Palette = Palette {
     on_success: Color32::from_rgb(8, 20, 12),
     caution: Color32::from_rgb(236, 180, 68),
     caution_soft: Color32::from_rgb(54, 44, 22),
-    toggle_off: Color32::from_rgb(64, 66, 76),
-    focus: Color32::from_rgb(96, 165, 250),
+    toggle_off: Color32::from_rgb(56, 58, 66),
+    focus: Color32::from_rgb(104, 196, 100),
 };
 
 /// Tight, crisp desktop radii (Premiere Pro / NLE precision).
