@@ -2,9 +2,13 @@
 //! crop, speed, color, effects, transitions and audio — with keyframes for
 //! the animatable values.
 
-use egui::{pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
+use egui::{
+    pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Rect, RichText, Sense, Stroke,
+    StrokeKind, Vec2,
+};
 
 use super::fx::{Anim, Channels, Ease, Effect, EffectKind, Look, Transition, TransitionKind};
+use super::title::{Generated, Placement, TitleAlign};
 use super::{fmt_time, Clip, Editor, MIN_CLIP};
 use crate::gui::{button_sized, select_enum, ButtonKind};
 use crate::icons::{self, Icon};
@@ -23,7 +27,13 @@ struct Requests {
 
 /// A section header that remembers whether it is open. Returns whether the
 /// body should be shown and whether its reset button was clicked.
-fn section(ui: &mut egui::Ui, id: &str, title: &str, default_open: bool, highlight: bool) -> (bool, bool) {
+fn section(
+    ui: &mut egui::Ui,
+    id: &str,
+    title: &str,
+    default_open: bool,
+    highlight: bool,
+) -> (bool, bool) {
     let p = pal();
     let key = ui.scope_id().with(("fx-section", id));
     let mut open = ui.data(|d| d.get_temp::<bool>(key)).unwrap_or(default_open);
@@ -32,10 +42,19 @@ fn section(ui: &mut egui::Ui, id: &str, title: &str, default_open: bool, highlig
     ui.painter().rect_filled(
         rect,
         CornerRadius::same(3),
-        if hovered { p.surface_hover } else { p.panel_header },
+        if hovered {
+            p.surface_hover
+        } else {
+            p.panel_header
+        },
     );
     let color = if highlight { p.accent_hi } else { p.text_soft };
-    super::disclosure(ui.painter(), pos2(rect.left() + 12.0, rect.center().y), open, color);
+    super::disclosure(
+        ui.painter(),
+        pos2(rect.left() + 12.0, rect.center().y),
+        open,
+        color,
+    );
     ui.painter().text(
         pos2(rect.left() + 22.0, rect.center().y),
         Align2::LEFT_CENTER,
@@ -44,9 +63,13 @@ fn section(ui: &mut egui::Ui, id: &str, title: &str, default_open: bool, highlig
         color,
     );
     if highlight {
-        ui.painter().circle_filled(pos2(rect.right() - 34.0, rect.center().y), 3.0, p.accent_hi);
+        ui.painter()
+            .circle_filled(pos2(rect.right() - 34.0, rect.center().y), 3.0, p.accent_hi);
     }
-    let reset_rect = Rect::from_center_size(pos2(rect.right() - 14.0, rect.center().y), Vec2::splat(18.0));
+    let reset_rect = Rect::from_center_size(
+        pos2(rect.right() - 14.0, rect.center().y),
+        Vec2::splat(18.0),
+    );
     let reset = ui.interact(reset_rect, key.with("reset"), Sense::click());
     icons::paint(
         ui.painter(),
@@ -65,6 +88,18 @@ fn section(ui: &mut egui::Ui, id: &str, title: &str, default_open: bool, highlig
 
 fn label(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).size(11.5).color(pal().muted));
+}
+
+/// A left-aligned row label of the standard width.
+fn field_label(ui: &mut egui::Ui, text: &str) {
+    let (rect, _) = ui.allocate_exact_size(vec2(92.0, 22.0), Sense::hover());
+    ui.painter().text(
+        pos2(rect.left(), rect.center().y),
+        Align2::LEFT_CENTER,
+        text,
+        FontId::proportional(11.5),
+        pal().muted,
+    );
 }
 
 /// A labelled slider; double-click the label to reset it.
@@ -87,7 +122,11 @@ fn slider_row(
             Align2::LEFT_CENTER,
             text,
             FontId::proportional(11.5),
-            if (*value - default).abs() > 1e-4 { p.text_soft } else { p.muted },
+            if (*value - default).abs() > 1e-4 {
+                p.text_soft
+            } else {
+                p.muted
+            },
         );
         if resp.on_hover_text("Double-click to reset").double_clicked() {
             *value = default;
@@ -126,13 +165,20 @@ fn anim_row(
         let animated = anim.animated();
         let (sw_rect, sw) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
         if animated {
-            ui.painter().rect_filled(sw_rect, CornerRadius::same(3), p.accent_soft);
+            ui.painter()
+                .rect_filled(sw_rect, CornerRadius::same(3), p.accent_soft);
         }
         icons::paint(
             ui.painter(),
             sw_rect.shrink(4.0),
             Icon::Stopwatch,
-            if animated { p.accent_hi } else if sw.hovered() { p.text } else { p.muted_dim },
+            if animated {
+                p.accent_hi
+            } else if sw.hovered() {
+                p.text
+            } else {
+                p.muted_dim
+            },
         );
         let sw = sw.on_hover_text(if animated {
             "Animation on: changes add keyframes. Click to remove all keyframes."
@@ -148,11 +194,18 @@ fn anim_row(
             }
             changed = true;
         }
-        ui.add_sized(vec2(78.0, 22.0), egui::Label::new(RichText::new(text).size(11.5).color(p.muted)).truncate());
+        ui.add_sized(
+            vec2(78.0, 22.0),
+            egui::Label::new(RichText::new(text).size(11.5).color(p.muted)).truncate(),
+        );
 
         let mut value = anim.at(t as f64);
         let before = value;
-        let nav_w = if anim.animated() { 3.0 * 20.0 + 3.0 * 4.0 + 2.0 } else { 0.0 };
+        let nav_w = if anim.animated() {
+            3.0 * 20.0 + 3.0 * 4.0 + 2.0
+        } else {
+            0.0
+        };
         ui.add_sized(
             vec2((ui.available_width() - nav_w).max(60.0), 22.0),
             egui::DragValue::new(&mut value)
@@ -195,9 +248,16 @@ fn anim_row(
             }
             if let Some(index) = anim.key_near(t) {
                 key_button.context_menu(|ui| {
-                    ui.label(RichText::new("Interpolation to next keyframe").size(10.5).color(p.muted_dim));
+                    ui.label(
+                        RichText::new("Interpolation to next keyframe")
+                            .size(10.5)
+                            .color(p.muted_dim),
+                    );
                     for ease in Ease::ALL {
-                        if ui.selectable_label(anim.keys[index].ease == ease, ease.label()).clicked() {
+                        if ui
+                            .selectable_label(anim.keys[index].ease == ease, ease.label())
+                            .clicked()
+                        {
                             anim.keys[index].ease = ease;
                             changed = true;
                             ui.close();
@@ -232,6 +292,29 @@ fn small_button(ui: &mut egui::Ui, text: &str, tip: &str) -> egui::Response {
             .min_size(vec2(20.0, 20.0)),
     )
     .on_hover_text(tip)
+}
+
+/// A color picker that only writes back real edits: egui's picker converts
+/// through floating point, which can nudge a stored color by one step on
+/// every frame.
+fn color_button(ui: &mut egui::Ui, color: &mut [u8; 4]) -> bool {
+    let mut edited = *color;
+    let changed = ui
+        .color_edit_button_srgba_unmultiplied(&mut edited)
+        .changed();
+    if changed {
+        *color = edited;
+    }
+    changed
+}
+
+fn color_button_rgb(ui: &mut egui::Ui, color: &mut [u8; 3]) -> bool {
+    let mut edited = *color;
+    let changed = ui.color_edit_button_srgb(&mut edited).changed();
+    if changed {
+        *color = edited;
+    }
+    changed
 }
 
 /// A variable-width chip button.
@@ -269,7 +352,7 @@ pub(super) fn chip(ui: &mut egui::Ui, text: &str, active: bool) -> egui::Respons
 fn seconds_row(ui: &mut egui::Ui, text: &str, value: &mut f32, max: f32) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.add_sized(vec2(92.0, 22.0), egui::Label::new(RichText::new(text).size(11.5).color(pal().muted)));
+        field_label(ui, text);
         changed = ui
             .add_sized(
                 vec2(ui.available_width(), 22.0),
@@ -284,7 +367,13 @@ fn seconds_row(ui: &mut egui::Ui, text: &str, value: &mut f32, max: f32) -> bool
     changed
 }
 
-fn transition_row(ui: &mut egui::Ui, id: &str, text: &str, slot: &mut Option<Transition>, max: f32) -> bool {
+fn transition_row(
+    ui: &mut egui::Ui,
+    id: &str,
+    text: &str,
+    slot: &mut Option<Transition>,
+    max: f32,
+) -> bool {
     let p = pal();
     let mut changed = false;
     ui.label(RichText::new(text).size(11.5).color(p.muted));
@@ -308,7 +397,10 @@ fn transition_row(ui: &mut egui::Ui, id: &str, text: &str, slot: &mut Option<Tra
     if choice != slot.map(|t| t.kind) {
         *slot = choice.map(|kind| Transition {
             kind,
-            duration: slot.map(|t| t.duration).unwrap_or(Transition::DEFAULT_DURATION).min(max.max(0.1)),
+            duration: slot
+                .map(|t| t.duration)
+                .unwrap_or(Transition::DEFAULT_DURATION)
+                .min(max.max(0.1)),
         });
         changed = true;
     }
@@ -334,6 +426,7 @@ impl Editor {
         let info = source.info.clone();
         let is_image = info.as_ref().is_some_and(|i| i.is_image);
         let has_audio = info.as_ref().is_some_and(|i| i.has_audio);
+        let has_video = info.as_ref().is_none_or(|i| i.has_video);
         let source_len = info.as_ref().map(|i| i.duration).unwrap_or(clip.end);
         let name = source.name.clone();
         let locked = self.clip_locked(&clip);
@@ -346,11 +439,11 @@ impl Editor {
         // Header
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new(format!(
-                    "V{}{}",
-                    clip.v_track + 1,
-                    if has_audio { format!(" · A{}", clip.a_track + 1) } else { String::new() }
-                ))
+                RichText::new(match (has_video, has_audio) {
+                    (true, true) => format!("V{} · A{}", clip.v_track + 1, clip.a_track + 1),
+                    (true, false) => format!("V{}", clip.v_track + 1),
+                    _ => format!("A{}", clip.a_track + 1),
+                })
                 .size(10.5)
                 .family(theme::bold())
                 .color(p.accent_hi),
@@ -363,34 +456,53 @@ impl Editor {
                 );
             });
         });
-        ui.add(egui::Label::new(RichText::new(&name).size(13.0).family(theme::bold()).color(p.text)).truncate());
+        ui.add(
+            egui::Label::new(
+                RichText::new(&name)
+                    .size(13.0)
+                    .family(theme::bold())
+                    .color(p.text),
+            )
+            .truncate(),
+        );
         if locked {
             ui.label(
-                RichText::new(format!("Track V{} / A{} is locked.", clip.v_track + 1, clip.a_track + 1))
-                    .size(11.0)
-                    .color(p.caution),
+                RichText::new(format!(
+                    "Track V{} / A{} is locked.",
+                    clip.v_track + 1,
+                    clip.a_track + 1
+                ))
+                .size(11.0)
+                .color(p.caution),
             );
         }
         ui.add_space(6.0);
 
+        if self.sources[clip.source].generated.is_some() {
+            self.generated_controls(ui, clip.source);
+            ui.add_space(6.0);
+        }
+
         ui.add_enabled_ui(!locked, |ui| {
-            ui.horizontal(|ui| {
-                if chip(ui, "Picture", clip.video_on).on_hover_text("Show this clip's picture").clicked() {
-                    clip.video_on = !clip.video_on;
-                }
-                if has_audio
-                    && chip(ui, "Sound", clip.audio_on).on_hover_text("Play this clip's sound").clicked()
-                {
-                    clip.audio_on = !clip.audio_on;
-                }
-            });
-            ui.add_space(8.0);
+            if has_video {
+                ui.horizontal(|ui| {
+                    if chip(ui, "Picture", clip.video_on).on_hover_text("Show this clip's picture").clicked() {
+                        clip.video_on = !clip.video_on;
+                    }
+                    if has_audio
+                        && chip(ui, "Sound", clip.audio_on).on_hover_text("Play this clip's sound").clicked()
+                    {
+                        clip.audio_on = !clip.audio_on;
+                    }
+                });
+                ui.add_space(8.0);
+            }
 
             // Placement ------------------------------------------------------
             let (open, _) = section(ui, "placement", "Placement", false, false);
             if open {
                 ui.horizontal(|ui| {
-                    ui.add_sized(vec2(92.0, 22.0), egui::Label::new(RichText::new("Start").size(11.5).color(p.muted)));
+                    field_label(ui, "Start");
                     let mut ts = clip.timeline_start;
                     ui.add_sized(
                         vec2(ui.available_width(), 22.0),
@@ -404,19 +516,21 @@ impl Editor {
                         clip.timeline_start = ts.max(0.0);
                     }
                 });
-                ui.horizontal_wrapped(|ui| {
-                    ui.add_sized(vec2(92.0, 22.0), egui::Label::new(RichText::new("Video Track").size(11.5).color(p.muted)));
-                    for v in 0..self.video_tracks.len() {
-                        if super::pill_choice(ui, &format!("V{}", v + 1), clip.v_track == v, p.accent).clicked()
-                            && !self.is_video_track_locked(v)
-                        {
-                            clip.v_track = v;
+                if has_video {
+                    ui.horizontal_wrapped(|ui| {
+                        field_label(ui, "Video Track");
+                        for v in 0..self.video_tracks.len() {
+                            if super::pill_choice(ui, &format!("V{}", v + 1), clip.v_track == v, p.accent).clicked()
+                                && !self.is_video_track_locked(v)
+                            {
+                                clip.v_track = v;
+                            }
                         }
-                    }
-                });
+                    });
+                }
                 if has_audio {
                     ui.horizontal_wrapped(|ui| {
-                        ui.add_sized(vec2(92.0, 22.0), egui::Label::new(RichText::new("Audio Track").size(11.5).color(p.muted)));
+                        field_label(ui, "Audio Track");
                         for a in 0..self.audio_tracks.len() {
                             if super::pill_choice(ui, &format!("A{}", a + 1), clip.a_track == a, p.clip_audio_head)
                                 .clicked()
@@ -431,6 +545,7 @@ impl Editor {
             }
 
             // Motion ---------------------------------------------------------
+            if has_video {
             let moved = clip.vfx.has_motion();
             let (open, reset) = section(ui, "motion", "Motion", true, moved);
             if reset {
@@ -503,6 +618,8 @@ impl Editor {
                 ui.add_space(6.0);
             }
 
+            }
+
             // Speed --------------------------------------------------------------
             if !is_image {
                 let changed_speed = (clip.speed - 1.0).abs() > 1e-6;
@@ -513,7 +630,7 @@ impl Editor {
                 if open {
                     let mut percent = (clip.speed * 100.0) as f32;
                     ui.horizontal(|ui| {
-                        ui.add_sized(vec2(92.0, 22.0), egui::Label::new(RichText::new("Speed").size(11.5).color(p.muted)));
+                        field_label(ui, "Speed");
                         ui.add_sized(
                             vec2(ui.available_width(), 22.0),
                             egui::DragValue::new(&mut percent)
@@ -546,7 +663,7 @@ impl Editor {
                 if open {
                     let mut dur = clip.len();
                     ui.horizontal(|ui| {
-                        ui.add_sized(vec2(92.0, 22.0), egui::Label::new(RichText::new("Duration").size(11.5).color(p.muted)));
+                        field_label(ui, "Duration");
                         ui.add_sized(
                             vec2(ui.available_width(), 22.0),
                             egui::DragValue::new(&mut dur)
@@ -588,6 +705,7 @@ impl Editor {
             }
 
             // Color ----------------------------------------------------------------
+            if has_video {
             let graded = !clip.vfx.color.is_neutral() || clip.vfx.color.lut.is_some();
             let (open, reset) = section(ui, "color", "Color", false, graded);
             if reset {
@@ -700,8 +818,8 @@ impl Editor {
                                 }
                                 if effect.kind.has_color() {
                                     ui.horizontal(|ui| {
-                                        ui.add_sized(vec2(92.0, 22.0), egui::Label::new(RichText::new("Key Color").size(11.5).color(p.muted)));
-                                        ui.color_edit_button_srgb(&mut effect.color);
+                                        field_label(ui, "Key Color");
+                                        color_button_rgb(ui, &mut effect.color);
                                         for (name, rgb) in [("Green", [0, 255, 0]), ("Blue", [0, 0, 255])] {
                                             if chip(ui, name, effect.color == rgb).clicked() {
                                                 effect.color = rgb;
@@ -763,6 +881,8 @@ impl Editor {
                 ui.add_space(6.0);
             }
 
+            }
+
             // Audio -------------------------------------------------------------
             if has_audio {
                 let audio_locked = self.is_audio_track_locked(clip.a_track);
@@ -807,7 +927,11 @@ impl Editor {
 
         self.commit_clip(index, clip, ui.ctx().input(|i| i.pointer.any_down()));
         if let Some(t) = req.seek {
-            let base = self.clips.get(index).map(|c| c.timeline_start).unwrap_or(0.0);
+            let base = self
+                .clips
+                .get(index)
+                .map(|c| c.timeline_start)
+                .unwrap_or(0.0);
             self.seek(base + t);
         }
         if req.split {
@@ -821,7 +945,112 @@ impl Editor {
         }
     }
 
-    fn audio_controls(&self, ui: &mut egui::Ui, clip: &mut Clip, local: Option<f32>, req: &mut Requests) {
+    /// Text and style of a title, or the color of a matte. Changes apply to
+    /// every clip that uses the item.
+    fn generated_controls(&mut self, ui: &mut egui::Ui, source: usize) {
+        let p = pal();
+        let Some(mut generated) = self.sources[source].generated.clone() else {
+            return;
+        };
+        let before = generated.clone();
+        match &mut generated {
+            Generated::Title(spec) => {
+                let (open, reset) = section(ui, "title-text", "Text", true, true);
+                if reset {
+                    spec.text = "Your Title".into();
+                    spec.subtitle.clear();
+                }
+                if open {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut spec.text)
+                            .hint_text("Title text")
+                            .desired_rows(2)
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut spec.subtitle)
+                            .hint_text("Second line (optional)")
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add_space(4.0);
+                    slider_row(ui, "Size", &mut spec.size, 12.0..=300.0, 96.0, " px", 0);
+                    ui.horizontal(|ui| {
+                        field_label(ui, "Color");
+                        color_button(ui, &mut spec.color);
+                        if chip(ui, "Bold", spec.bold).clicked() {
+                            spec.bold = !spec.bold;
+                        }
+                        if chip(ui, "Shadow", spec.shadow).clicked() {
+                            spec.shadow = !spec.shadow;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        field_label(ui, "Align");
+                        for align in TitleAlign::ALL {
+                            if chip(ui, align.label(), spec.align == align).clicked() {
+                                spec.align = align;
+                            }
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        field_label(ui, "Position");
+                        for placement in Placement::ALL {
+                            if chip(ui, placement.label(), spec.placement == placement).clicked() {
+                                spec.placement = placement;
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        let boxed = spec.background.is_some();
+                        if chip(ui, "Background Box", boxed).clicked() {
+                            spec.background = (!boxed).then_some([16, 20, 28, 215]);
+                        }
+                        if let Some(bg) = &mut spec.background {
+                            color_button(ui, bg);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        let bar = spec.accent.is_some();
+                        if chip(ui, "Accent Bar", bar).clicked() {
+                            spec.accent = (!bar).then_some([45, 140, 235, 255]);
+                        }
+                        if let Some(accent) = &mut spec.accent {
+                            color_button(ui, accent);
+                        }
+                    });
+                    ui.label(
+                        RichText::new(
+                            "Animate titles with Motion, Opacity & Fades and Transitions below.",
+                        )
+                        .size(10.5)
+                        .color(p.muted_dim),
+                    );
+                }
+            }
+            Generated::Color(rgb) => {
+                let (open, _) = section(ui, "matte-color", "Matte Color", true, true);
+                if open {
+                    ui.horizontal(|ui| {
+                        field_label(ui, "Color");
+                        color_button_rgb(ui, rgb);
+                    });
+                }
+            }
+        }
+        if generated != before {
+            self.sources[source].generated = Some(generated);
+            self.render_generated(source);
+            self.dirty = true;
+        }
+    }
+
+    fn audio_controls(
+        &self,
+        ui: &mut egui::Ui,
+        clip: &mut Clip,
+        local: Option<f32>,
+        req: &mut Requests,
+    ) {
         let p = pal();
         // Volume is a percentage of the clip's gain, keyframable.
         let mut volume = Anim {
@@ -830,7 +1059,10 @@ impl Editor {
                 .afx
                 .volume_keys
                 .iter()
-                .map(|k| super::fx::Key { v: k.v * 100.0, ..*k })
+                .map(|k| super::fx::Key {
+                    v: k.v * 100.0,
+                    ..*k
+                })
                 .collect(),
         };
         let before = volume.clone();
@@ -842,7 +1074,10 @@ impl Editor {
             clip.afx.volume_keys = volume
                 .keys
                 .iter()
-                .map(|k| super::fx::Key { v: k.v / 100.0, ..*k })
+                .map(|k| super::fx::Key {
+                    v: k.v / 100.0,
+                    ..*k
+                })
                 .collect();
         }
         let level = volume.at(local.unwrap_or(0.0) as f64) / 100.0;
@@ -852,7 +1087,14 @@ impl Editor {
             } else {
                 format!("{:+.1} dB", 20.0 * level.log10())
             };
-            ui.add_sized(vec2(102.0, 18.0), egui::Label::new(RichText::new(db).font(FontId::monospace(11.0)).color(p.timecode)));
+            ui.add_sized(
+                vec2(102.0, 18.0),
+                egui::Label::new(
+                    RichText::new(db)
+                        .font(FontId::monospace(11.0))
+                        .color(p.timecode),
+                ),
+            );
             if chip(ui, "Mute", clip.muted).clicked() {
                 clip.muted = !clip.muted;
             }
@@ -862,19 +1104,43 @@ impl Editor {
         seconds_row(ui, "Fade In", &mut clip.afx.fade_in, max);
         seconds_row(ui, "Fade Out", &mut clip.afx.fade_out, max);
         ui.horizontal(|ui| {
-            ui.add_sized(vec2(92.0, 22.0), egui::Label::new(RichText::new("Channels").size(11.5).color(p.muted)));
-            let options: Vec<(Channels, &str)> = Channels::ALL.iter().map(|c| (*c, c.label())).collect();
-            select_enum(ui, "fx-channels", clip.afx.channels.label(), &options, &mut clip.afx.channels);
+            field_label(ui, "Channels");
+            let options: Vec<(Channels, &str)> =
+                Channels::ALL.iter().map(|c| (*c, c.label())).collect();
+            select_enum(
+                ui,
+                "fx-channels",
+                clip.afx.channels.label(),
+                &options,
+                &mut clip.afx.channels,
+            );
         });
         ui.add_space(6.0);
         label(ui, "Repair & Enhance");
-        if button_sized(ui, Some(Icon::Microphone), "Enhance Voice", ButtonKind::Secondary, ui.available_width(), 26.0)
-            .on_hover_text("Removes rumble and noise, evens out levels and normalizes loudness for speech")
-            .clicked()
+        if button_sized(
+            ui,
+            Some(Icon::Microphone),
+            "Enhance Voice",
+            ButtonKind::Secondary,
+            ui.available_width(),
+            26.0,
+        )
+        .on_hover_text(
+            "Removes rumble and noise, evens out levels and normalizes loudness for speech",
+        )
+        .clicked()
         {
             clip.afx.enhance_voice();
         }
-        slider_row(ui, "Noise Removal", &mut clip.afx.denoise, 0.0..=100.0, 0.0, "%", 0);
+        slider_row(
+            ui,
+            "Noise Removal",
+            &mut clip.afx.denoise,
+            0.0..=100.0,
+            0.0,
+            "%",
+            0,
+        );
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
             if chip(ui, "Low Cut 80 Hz", clip.afx.high_pass).clicked() {
@@ -891,8 +1157,24 @@ impl Editor {
         label(ui, "Equalizer");
         slider_row(ui, "Low", &mut clip.afx.eq_low, -12.0..=12.0, 0.0, " dB", 1);
         slider_row(ui, "Mid", &mut clip.afx.eq_mid, -12.0..=12.0, 0.0, " dB", 1);
-        slider_row(ui, "High", &mut clip.afx.eq_high, -12.0..=12.0, 0.0, " dB", 1);
-        slider_row(ui, "Pitch", &mut clip.afx.pitch, -12.0..=12.0, 0.0, " st", 1);
+        slider_row(
+            ui,
+            "High",
+            &mut clip.afx.eq_high,
+            -12.0..=12.0,
+            0.0,
+            " dB",
+            1,
+        );
+        slider_row(
+            ui,
+            "Pitch",
+            &mut clip.afx.pitch,
+            -12.0..=12.0,
+            0.0,
+            " st",
+            1,
+        );
         ui.add_space(6.0);
     }
 

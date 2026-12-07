@@ -69,7 +69,9 @@ impl Api {
         unsafe {
             let handle = libc::dlopen(LIBRARY.as_ptr().cast(), libc::RTLD_NOW | libc::RTLD_LOCAL);
             if handle.is_null() {
-                return Err(anyhow!("the GStreamer library (libgstreamer-1.0) is not installed"));
+                return Err(anyhow!(
+                    "the GStreamer library (libgstreamer-1.0) is not installed"
+                ));
             }
             // dlsym on a handle also searches the library's dependencies, so
             // the GLib helpers resolve through the same handle.
@@ -99,7 +101,9 @@ impl Api {
         let text = if (*error).message.is_null() {
             "unknown GStreamer error".to_string()
         } else {
-            CStr::from_ptr((*error).message).to_string_lossy().into_owned()
+            CStr::from_ptr((*error).message)
+                .to_string_lossy()
+                .into_owned()
         };
         (self.error_free)(error);
         text

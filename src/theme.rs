@@ -119,7 +119,7 @@ pub fn bold() -> FontFamily {
     FontFamily::Name("semibold".into())
 }
 
-fn fonts() -> FontDefinitions {
+pub(crate) fn fonts() -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
     fonts.font_data.insert(
         "inter-medium".into(),

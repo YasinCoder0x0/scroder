@@ -343,7 +343,10 @@ impl Builder<'_> {
             ));
         }
         // Clip time from here on.
-        chain.push(format!("setpts=PTS-STARTPTS+{}/TB", num(a - clip.timeline_start)));
+        chain.push(format!(
+            "setpts=PTS-STARTPTS+{}/TB",
+            num(a - clip.timeline_start)
+        ));
         let geo = ClipGeometry {
             canvas: self.canvas,
             scale: self.scale,
@@ -364,7 +367,11 @@ impl Builder<'_> {
             }
         }
         // Window time.
-        let _ = write!(text, ",setpts=PTS+{}/TB", num(clip.timeline_start - self.w0));
+        let _ = write!(
+            text,
+            ",setpts=PTS+{}/TB",
+            num(clip.timeline_start - self.w0)
+        );
         let out = self.label("v");
         if canvas_mode {
             let (w, h) = self.canvas;
@@ -427,7 +434,9 @@ impl Builder<'_> {
             let track_crosses: Vec<&Cross> = crosses
                 .iter()
                 .filter(|c| {
-                    c.left.or(c.right).is_some_and(|i| tl.clips[i].v_track == track)
+                    c.left
+                        .or(c.right)
+                        .is_some_and(|i| tl.clips[i].v_track == track)
                         && c.to > self.w0 + EPS
                         && c.from < self.w1 - EPS
                 })
@@ -436,7 +445,11 @@ impl Builder<'_> {
             let mut order: Vec<usize> = (0..tl.clips.len())
                 .filter(|&i| tl.clips[i].video && tl.clips[i].v_track == track)
                 .collect();
-            order.sort_by(|&a, &b| tl.clips[a].timeline_start.total_cmp(&tl.clips[b].timeline_start));
+            order.sort_by(|&a, &b| {
+                tl.clips[a]
+                    .timeline_start
+                    .total_cmp(&tl.clips[b].timeline_start)
+            });
 
             for index in order {
                 let clip = &tl.clips[index];
@@ -590,7 +603,10 @@ impl Builder<'_> {
                 chain.push(format!("apad=pad_dur={}", num(pad_back)));
             }
             // Clip time.
-            chain.push(format!("asetpts=N/SR/TB+{}/TB", num(a - clip.timeline_start)));
+            chain.push(format!(
+                "asetpts=N/SR/TB+{}/TB",
+                num(a - clip.timeline_start)
+            ));
             chain.extend(fx::audio_chain(&clip.afx, clip.volume, clip.len()));
             // Window time from here on.
             chain.push(format!(
@@ -621,7 +637,11 @@ impl Builder<'_> {
                 ));
             } else if let Some(t) = clip.transition_out {
                 let d = (t.duration as f64).min(clip.len());
-                chain.push(format!("afade=t=out:st={}:d={}", num((end - d).max(0.0)), num(d)));
+                chain.push(format!(
+                    "afade=t=out:st={}:d={}",
+                    num((end - d).max(0.0)),
+                    num(d)
+                ));
             }
             chain.push("aresample=48000:async=1:first_pts=0".into());
             let out = self.label("a");
@@ -769,7 +789,10 @@ mod tests {
 
     #[test]
     fn each_clip_seeks_its_own_input() {
-        let tl = timeline(vec![clip("a.mp4", 1.0, 3.5, 0.0, 0), clip("b.mp4", 0.0, 2.0, 2.5, 1)]);
+        let tl = timeline(vec![
+            clip("a.mp4", 1.0, 3.5, 0.0, 0),
+            clip("b.mp4", 0.0, 2.0, 2.5, 1),
+        ]);
         let g = build(&tl, request(&tl));
         let inputs = g.inputs.join(" ");
         assert!(inputs.contains("-ss 1 -t 2.5 -i a.mp4"), "{inputs}");
@@ -793,8 +816,14 @@ mod tests {
         // A runs half a second past its out point, B starts half a second early.
         assert!(inputs.contains("-ss 1 -t 3.5 -i a.mp4"), "{inputs}");
         assert!(inputs.contains("-ss 1.5 -t 3.5 -i b.mp4"), "{inputs}");
-        assert!(g.filter.contains("xfade=transition=wipeleft:duration=1:offset=0"));
-        assert!(g.filter.contains("afade=t=in:st=2.5:d=1:curve=qsin"), "{}", g.filter);
+        assert!(g
+            .filter
+            .contains("xfade=transition=wipeleft:duration=1:offset=0"));
+        assert!(
+            g.filter.contains("afade=t=in:st=2.5:d=1:curve=qsin"),
+            "{}",
+            g.filter
+        );
     }
 
     #[test]
@@ -804,8 +833,16 @@ mod tests {
         b.transition_in = Some(Transition::new(TransitionKind::CrossDissolve));
         let tl = timeline(vec![a, b]);
         let g = build(&tl, request(&tl));
-        assert!(g.filter.contains("stop_mode=clone:stop_duration=0.5"), "{}", g.filter);
-        assert!(g.filter.contains("start_mode=clone:start_duration=0.5"), "{}", g.filter);
+        assert!(
+            g.filter.contains("stop_mode=clone:stop_duration=0.5"),
+            "{}",
+            g.filter
+        );
+        assert!(
+            g.filter.contains("start_mode=clone:start_duration=0.5"),
+            "{}",
+            g.filter
+        );
     }
 
     #[test]
@@ -828,7 +865,11 @@ mod tests {
             },
         );
         // Rendering starts at the transition start (3.0) and trims 1.2 s.
-        assert!(g.filter.contains("trim=start=1.2:duration=0.1"), "{}", g.filter);
+        assert!(
+            g.filter.contains("trim=start=1.2:duration=0.1"),
+            "{}",
+            g.filter
+        );
         assert!(g.filter.contains("fadeblack"));
         assert!(g.audio.is_none());
     }
@@ -857,9 +898,25 @@ mod tests {
         let make = |name: &str, color: &str| {
             let path = dir.join(name);
             let ok = Command::new(&ffmpeg)
-                .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                ])
                 .arg(format!("color=c={color}:s=320x180:r=30:d=4"))
-                .args(["-f", "lavfi", "-i", "sine=f=440:d=4", "-shortest", "-pix_fmt", "yuv420p"])
+                .args([
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=f=440:d=4",
+                    "-shortest",
+                    "-pix_fmt",
+                    "yuv420p",
+                ])
                 .arg(&path)
                 .status()
                 .unwrap()
@@ -905,10 +962,22 @@ mod tests {
             let out = Command::new(&ffmpeg)
                 .args(["-hide_banner", "-loglevel", "error"])
                 .args(g.args())
-                .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
+                .args([
+                    "-frames:v",
+                    "1",
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "rgb24",
+                    "pipe:1",
+                ])
                 .output()
                 .unwrap();
-            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
             let i = ((y * 320 + x) * 3) as usize;
             [out.stdout[i], out.stdout[i + 1], out.stdout[i + 2]]
         };
@@ -918,7 +987,10 @@ mod tests {
         assert!(is(pixel(1.0, 260, 90), false, true), "blue PiP");
         assert!(is(pixel(1.0, 160, 90), true, false), "red under PiP");
         // The wipe (2.5..3.5) reveals the incoming clip from the right edge.
-        assert!(is(pixel(2.75, 300, 90), false, true), "wipe 25%: right edge");
+        assert!(
+            is(pixel(2.75, 300, 90), false, true),
+            "wipe 25%: right edge"
+        );
         assert!(is(pixel(2.75, 160, 90), true, false), "wipe 25%: center");
         assert!(is(pixel(3.25, 120, 90), false, true), "wipe 75%: center");
         assert!(is(pixel(3.25, 20, 90), true, false), "wipe 75%: left edge");
@@ -942,7 +1014,11 @@ mod tests {
             .arg(&out)
             .output()
             .unwrap();
-        assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
+        assert!(
+            status.status.success(),
+            "{}",
+            String::from_utf8_lossy(&status.stderr)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

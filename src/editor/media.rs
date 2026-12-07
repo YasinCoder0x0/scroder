@@ -18,6 +18,8 @@ pub struct MediaInfo {
     pub fps: f64,
     pub has_audio: bool,
     pub is_image: bool,
+    /// False for audio-only files (music, voice-over).
+    pub has_video: bool,
 }
 
 fn parse_rate(text: &str) -> Option<f64> {
@@ -50,11 +52,17 @@ pub fn probe(path: &Path) -> Result<MediaInfo> {
     let json: serde_json::Value =
         serde_json::from_slice(&out.stdout).context("unexpected ffprobe output")?;
     let streams = json["streams"].as_array().cloned().unwrap_or_default();
+    let image = super::is_image(path);
+    // Cover art in audio files shows up as a single-frame video stream.
     let video = streams
         .iter()
-        .find(|s| s["codec_type"] == "video")
-        .ok_or_else(|| anyhow!("this file has no video stream"))?;
-    let image = super::is_image(path);
+        .find(|s| s["codec_type"] == "video" && (image || !super::is_audio(path)));
+    if video.is_none() && !streams.iter().any(|s| s["codec_type"] == "audio") {
+        bail!("this file has no video or audio stream");
+    }
+    let null = serde_json::Value::Null;
+    let video = video.unwrap_or(&null);
+    let has_video = !video.is_null();
     let has_audio = !image && streams.iter().any(|s| s["codec_type"] == "audio");
     let duration = if image {
         5.0
@@ -68,7 +76,7 @@ pub fn probe(path: &Path) -> Result<MediaInfo> {
         }
         d
     };
-    let fps = if image {
+    let fps = if image || !has_video {
         30.0
     } else {
         video["avg_frame_rate"]
@@ -85,6 +93,7 @@ pub fn probe(path: &Path) -> Result<MediaInfo> {
         fps,
         has_audio,
         is_image: image,
+        has_video,
     })
 }
 
@@ -94,7 +103,14 @@ pub fn probe(path: &Path) -> Result<MediaInfo> {
 pub fn probe_any(path: &Path) -> Option<f64> {
     let ffprobe = tools::ffprobe()?;
     let out = tools::command(ffprobe)
-        .args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"])
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "csv=p=0",
+        ])
         .arg(path)
         .output()
         .ok()?;

@@ -46,7 +46,15 @@ pub fn render_frame(graph: &Graph, size: (u32, u32)) -> Option<ColorImage> {
     let out = tools::command(ffmpeg)
         .args(base_args())
         .args(graph.args())
-        .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
+        .args([
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "pipe:1",
+        ])
         .stderr(Stdio::null())
         .output()
         .ok()?;

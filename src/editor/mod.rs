@@ -12,6 +12,7 @@ mod inspector;
 mod media;
 mod player;
 pub mod render;
+mod title;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -27,6 +28,7 @@ use self::fx::{AudioFx, Transition, VideoFx};
 use self::media::MediaInfo;
 use self::player::{AudioPreview, FrameRequest, FrameWorker, VideoStream, PREVIEW_FPS};
 use self::render::{RenderClip, Request};
+use self::title::Generated;
 use crate::gui::{
     button_sized, command_box, file_name, icon_button_sized, info_note, keycap, segmented,
     select_enum, wide_button, ButtonKind, HoverIf,
@@ -63,6 +65,10 @@ pub const VIDEO_EXTENSIONS: [&str; 9] = [
 
 pub const IMAGE_EXTENSIONS: [&str; 7] = ["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff"];
 
+pub const AUDIO_EXTENSIONS: [&str; 10] = [
+    "mp3", "wav", "m4a", "aac", "flac", "ogg", "opus", "wma", "aif", "aiff",
+];
+
 pub fn is_video(path: &Path) -> bool {
     path.extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
@@ -75,8 +81,14 @@ pub fn is_image(path: &Path) -> bool {
         .is_some_and(|e| IMAGE_EXTENSIONS.contains(&e.as_str()))
 }
 
+pub fn is_audio(path: &Path) -> bool {
+    path.extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .is_some_and(|e| AUDIO_EXTENSIONS.contains(&e.as_str()))
+}
+
 pub fn is_media(path: &Path) -> bool {
-    is_video(path) || is_image(path)
+    is_video(path) || is_image(path) || is_audio(path)
 }
 
 pub const PROJECT_EXTENSION: &str = "srproj";
@@ -106,6 +118,9 @@ struct ProjectFile {
     markers: Vec<Marker>,
     #[serde(default)]
     sequence: Option<SequenceSettings>,
+    /// Titles and color mattes, by source index.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    generated: Vec<Option<Generated>>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -250,6 +265,9 @@ struct Source {
     thumbs: Vec<(f64, TextureHandle)>,
     wave: Vec<f32>,
     add_when_ready: bool,
+    /// Titles and color mattes, drawn by Scroder at the sequence size.
+    generated: Option<Generated>,
+    generated_size: (u32, u32),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -344,7 +362,11 @@ enum PlaybackQuality {
 }
 
 impl PlaybackQuality {
-    const ALL: [PlaybackQuality; 3] = [PlaybackQuality::Full, PlaybackQuality::Half, PlaybackQuality::Quarter];
+    const ALL: [PlaybackQuality; 3] = [
+        PlaybackQuality::Full,
+        PlaybackQuality::Half,
+        PlaybackQuality::Quarter,
+    ];
 
     fn factor(self) -> f64 {
         match self {
@@ -651,6 +673,11 @@ impl Editor {
                 audio: self.audio_tracks.clone(),
             }),
             markers: self.markers.clone(),
+            generated: if self.sources.iter().any(|s| s.generated.is_some()) {
+                self.sources.iter().map(|s| s.generated.clone()).collect()
+            } else {
+                Vec::new()
+            },
             sequence: Some(SequenceSettings {
                 aspect_ratio: self.aspect_ratio,
                 resolution: self.resolution,
@@ -707,8 +734,13 @@ impl Editor {
         };
         self.stop();
         *self = Editor::new(ctx);
-        for source in &file.sources {
-            self.open(PathBuf::from(source), false, ctx);
+        for (index, source) in file.sources.iter().enumerate() {
+            match file.generated.get(index).cloned().flatten() {
+                Some(generated) => {
+                    self.push_generated(generated);
+                }
+                None => self.open(PathBuf::from(source), false, ctx),
+            }
         }
         let mut seq_cursor = 0.0;
         self.clips = file
@@ -717,7 +749,11 @@ impl Editor {
             .filter(|c| c.source < self.sources.len() && c.end > c.start)
             .map(|c| {
                 let ts = c.timeline_start.unwrap_or(seq_cursor).max(0.0);
-                let speed = if c.speed.is_finite() { c.speed.clamp(0.05, 20.0) } else { 1.0 };
+                let speed = if c.speed.is_finite() {
+                    c.speed.clamp(0.05, 20.0)
+                } else {
+                    1.0
+                };
                 seq_cursor = ts + (c.end - c.start) / speed;
                 self.next_id += 1;
                 Clip {
@@ -741,7 +777,11 @@ impl Editor {
             self.aspect_ratio = seq.aspect_ratio;
             self.resolution = seq.resolution;
             self.export_fps = seq.fps.clamp(1, 240);
-            self.scale_mode = if seq.fill { ScaleMode::Fill } else { ScaleMode::Fit };
+            self.scale_mode = if seq.fill {
+                ScaleMode::Fill
+            } else {
+                ScaleMode::Fit
+            };
         }
         let min_v = file
             .video_tracks
@@ -797,6 +837,8 @@ impl Editor {
             thumbs: Vec::new(),
             wave: Vec::new(),
             add_when_ready: add,
+            generated: None,
+            generated_size: (0, 0),
         });
 
         let tx = self.loader_tx.clone();
@@ -811,8 +853,14 @@ impl Editor {
                 let Some(info) = ok else {
                     return;
                 };
-                if let Ok(thumbs) =
-                    media::thumbnails(&path, &info, (VIDEO_H - CLIP_HEAD_H) as u32)
+                if !info.has_video {
+                    if let Ok(wave) = media::waveform(&path) {
+                        let _ = tx.send(Loaded::Wave(index, wave));
+                        ctx.request_repaint();
+                    }
+                    return;
+                }
+                if let Ok(thumbs) = media::thumbnails(&path, &info, (VIDEO_H - CLIP_HEAD_H) as u32)
                 {
                     let _ = tx.send(Loaded::Thumbs(index, thumbs));
                     ctx.request_repaint();
@@ -827,10 +875,116 @@ impl Editor {
             .ok();
     }
 
+    /// Adds a title or color matte to the project bin and returns its index.
+    fn push_generated(&mut self, generated: Generated) -> usize {
+        let index = self.sources.len();
+        self.sources.push(Source {
+            name: generated.name(),
+            path: PathBuf::new(),
+            info: None,
+            error: None,
+            thumbs: Vec::new(),
+            wave: Vec::new(),
+            add_when_ready: false,
+            generated: Some(generated),
+            generated_size: (0, 0),
+        });
+        self.render_generated(index);
+        index
+    }
+
+    /// Draws a generated item at the sequence size.
+    fn render_generated(&mut self, index: usize) {
+        let size = self.project_size();
+        let Some(generated) = self.sources[index].generated.clone() else {
+            return;
+        };
+        match generated.render_to_file(size) {
+            Ok((path, image)) => {
+                let thumb = title::downscale(&image, (VIDEO_H - CLIP_HEAD_H) as usize * 2);
+                let texture = self.ctx.load_texture(
+                    format!("generated-{index}-{}", path.display()),
+                    thumb,
+                    TextureOptions::LINEAR,
+                );
+                let source = &mut self.sources[index];
+                source.name = generated.name();
+                source.path = path;
+                source.thumbs = vec![(0.0, texture)];
+                source.generated_size = size;
+                source.error = None;
+                source.info = Some(MediaInfo {
+                    duration: 5.0,
+                    width: size.0,
+                    height: size.1,
+                    fps: 30.0,
+                    has_audio: false,
+                    is_image: true,
+                    has_video: true,
+                });
+            }
+            Err(err) => {
+                self.sources[index].error = Some(format!("Could not draw the title: {err}"))
+            }
+        }
+        self.frame_key = None;
+    }
+
+    /// Redraws titles when the sequence size changed.
+    fn refresh_generated(&mut self) {
+        let size = self.project_size();
+        for index in 0..self.sources.len() {
+            if self.sources[index].generated.is_some() && self.sources[index].generated_size != size
+            {
+                self.render_generated(index);
+            }
+        }
+    }
+
+    /// Creates a title or color matte and places it at the playhead on the
+    /// lowest video track that is free there (adding one if needed).
+    fn add_generated(&mut self, generated: Generated) {
+        let index = self.push_generated(generated);
+        let at = self.playhead;
+        let len = 5.0;
+        let free = (0..self.video_tracks.len()).find(|&v| {
+            !self.is_video_track_locked(v)
+                && !self.clips.iter().any(|c| {
+                    self.clip_has_video(c)
+                        && c.v_track == v
+                        && c.timeline_start < at + len
+                        && c.timeline_end() > at
+                })
+        });
+        let v_track = match free {
+            Some(v) => v,
+            None => {
+                self.add_video_track();
+                self.video_tracks.len() - 1
+            }
+        };
+        self.push_undo();
+        let id = self.new_id();
+        self.clips.push(Clip {
+            v_track,
+            ..Clip::new(id, index, 0.0, len, at)
+        });
+        self.selected = Some(id);
+        self.inspector_tab = InspectorTab::EffectControls;
+        self.after_edit();
+    }
+
     pub fn import_dialog(&mut self, ctx: &egui::Context) {
         let mut all_ext: Vec<String> = Vec::new();
         let mut video_ext: Vec<String> = Vec::new();
         let mut image_ext: Vec<String> = Vec::new();
+        let mut audio_ext: Vec<String> = Vec::new();
+        for ext in AUDIO_EXTENSIONS {
+            audio_ext.push(ext.to_string());
+            audio_ext.push(ext.to_ascii_uppercase());
+            all_ext.push(ext.to_string());
+            all_ext.push(ext.to_ascii_uppercase());
+        }
         for ext in VIDEO_EXTENSIONS {
             video_ext.push(ext.to_string());
             video_ext.push(ext.to_ascii_uppercase());
@@ -846,12 +1000,14 @@ impl Editor {
         let all_refs: Vec<&str> = all_ext.iter().map(String::as_str).collect();
         let video_refs: Vec<&str> = video_ext.iter().map(String::as_str).collect();
         let image_refs: Vec<&str> = image_ext.iter().map(String::as_str).collect();
+        let audio_refs: Vec<&str> = audio_ext.iter().map(String::as_str).collect();
 
         let mut dialog = rfd::FileDialog::new()
             .set_title("Import media")
             .add_filter("Media Files", &all_refs)
             .add_filter("Videos", &video_refs)
             .add_filter("Images", &image_refs)
+            .add_filter("Audio", &audio_refs)
             .add_filter("All Files", &["*"]);
         let dir = util::recordings_dir();
         if dir.is_dir() {
@@ -897,6 +1053,14 @@ impl Editor {
         }
     }
 
+    /// Whether the clip's source has a picture (audio files do not).
+    fn clip_has_video(&self, clip: &Clip) -> bool {
+        self.sources
+            .get(clip.source)
+            .and_then(|s| s.info.as_ref())
+            .is_none_or(|i| i.has_video)
+    }
+
     fn clip_has_audio(&self, clip: &Clip) -> bool {
         self.sources
             .get(clip.source)
@@ -921,14 +1085,14 @@ impl Editor {
     }
 
     fn clip_locked(&self, clip: &Clip) -> bool {
-        self.is_video_track_locked(clip.v_track)
+        (self.clip_has_video(clip) && self.is_video_track_locked(clip.v_track))
             || (self.clip_has_audio(clip) && self.is_audio_track_locked(clip.a_track))
     }
 
     fn track_end_v(&self, track: usize) -> f64 {
         self.clips
             .iter()
-            .filter(|c| c.v_track == track)
+            .filter(|c| self.clip_has_video(c) && c.v_track == track)
             .map(Clip::timeline_end)
             .fold(0.0, f64::max)
     }
@@ -953,12 +1117,20 @@ impl Editor {
 
     fn can_remove_video_track(&self) -> bool {
         let last = self.video_tracks.len().saturating_sub(1);
-        last >= 1 && !self.clips.iter().any(|c| c.v_track == last)
+        last >= 1
+            && !self
+                .clips
+                .iter()
+                .any(|c| self.clip_has_video(c) && c.v_track == last)
     }
 
     fn can_remove_audio_track(&self) -> bool {
         let last = self.audio_tracks.len().saturating_sub(1);
-        last >= 1 && !self.clips.iter().any(|c| self.clip_has_audio(c) && c.a_track == last)
+        last >= 1
+            && !self
+                .clips
+                .iter()
+                .any(|c| self.clip_has_audio(c) && c.a_track == last)
     }
 
     fn remove_video_track(&mut self) {
@@ -1000,10 +1172,12 @@ impl Editor {
         self.target_a = self.target_a.min(self.audio_tracks.len() - 1);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn non_overlapping_start(
         &self,
         v_track: usize,
         a_track: usize,
+        has_video: bool,
         has_audio: bool,
         desired: f64,
         len: f64,
@@ -1017,7 +1191,8 @@ impl Editor {
                     continue;
                 }
                 let same_lane =
-                    other.v_track == v_track || (has_audio && self.clip_has_audio(other) && other.a_track == a_track);
+                    (has_video && self.clip_has_video(other) && other.v_track == v_track)
+                        || (has_audio && self.clip_has_audio(other) && other.a_track == a_track);
                 if !same_lane {
                     continue;
                 }
@@ -1045,11 +1220,17 @@ impl Editor {
         let id = self.new_id();
         let v_track = self.target_v.min(self.video_tracks.len().saturating_sub(1));
         let a_track = self.target_a.min(self.audio_tracks.len().saturating_sub(1));
-        let start_at = self.track_end_v(v_track).max(if info.has_audio {
+        let video_end = if info.has_video {
+            self.track_end_v(v_track)
+        } else {
+            0.0
+        };
+        let audio_end = if info.has_audio {
             self.track_end_a(a_track)
         } else {
             0.0
-        });
+        };
+        let start_at = video_end.max(audio_end);
         self.clips.push(Clip {
             v_track,
             a_track,
@@ -1083,7 +1264,10 @@ impl Editor {
         let total = self.total();
         let mut best: Option<(usize, usize, f64)> = None;
         for (i, clip) in self.clips.iter().enumerate() {
-            if !self.track_video_visible(clip.v_track) {
+            if !self.track_video_visible(clip.v_track)
+                || !clip.video_on
+                || !self.clip_has_video(clip)
+            {
                 continue;
             }
             let ce = clip.timeline_end();
@@ -1104,10 +1288,11 @@ impl Editor {
 
     fn has_hidden_clip_at(&self, t: f64) -> bool {
         self.locate(t).is_none()
-            && self
-                .clips
-                .iter()
-                .any(|c| t >= c.timeline_start && t < c.timeline_end() && !self.track_video_visible(c.v_track))
+            && self.clips.iter().any(|c| {
+                t >= c.timeline_start
+                    && t < c.timeline_end()
+                    && !self.track_video_visible(c.v_track)
+            })
     }
 
     fn snap_boundaries(&self, ignore_id: Option<u64>) -> Vec<f64> {
@@ -1294,7 +1479,11 @@ impl Editor {
             f(&mut ed.clips[index]);
             let delta = ed.clips[index].len() - old_len;
             if delta.abs() > 1e-6 {
-                let (v, a, id) = (ed.clips[index].v_track, ed.clips[index].a_track, ed.clips[index].id);
+                let (v, a, id) = (
+                    ed.clips[index].v_track,
+                    ed.clips[index].a_track,
+                    ed.clips[index].id,
+                );
                 ed.ripple_tracks(v, a, old_end - 1e-6, delta, Some(id));
             }
             ed.after_edit();
@@ -1328,13 +1517,24 @@ impl Editor {
 
     /// Moves clips that start at or after `from` on video track `v_track`
     /// or audio track `a_track` by `delta` seconds.
-    fn ripple_tracks(&mut self, v_track: usize, a_track: usize, from: f64, delta: f64, except: Option<u64>) {
-        let has_audio: Vec<bool> = self.clips.iter().map(|c| self.clip_has_audio(c)).collect();
-        for (clip, audio) in self.clips.iter_mut().zip(has_audio) {
+    fn ripple_tracks(
+        &mut self,
+        v_track: usize,
+        a_track: usize,
+        from: f64,
+        delta: f64,
+        except: Option<u64>,
+    ) {
+        let parts: Vec<(bool, bool)> = self
+            .clips
+            .iter()
+            .map(|c| (self.clip_has_video(c), self.clip_has_audio(c)))
+            .collect();
+        for (clip, (video, audio)) in self.clips.iter_mut().zip(parts) {
             if Some(clip.id) == except || clip.timeline_start < from {
                 continue;
             }
-            if clip.v_track == v_track || (audio && clip.a_track == a_track) {
+            if (video && clip.v_track == v_track) || (audio && clip.a_track == a_track) {
                 clip.timeline_start = (clip.timeline_start + delta).max(0.0);
             }
         }
@@ -1356,7 +1556,13 @@ impl Editor {
         }
         self.push_undo();
         self.clips.remove(index);
-        self.ripple_tracks(clip.v_track, clip.a_track, clip.timeline_end() - 1e-6, -clip.len(), None);
+        self.ripple_tracks(
+            clip.v_track,
+            clip.a_track,
+            clip.timeline_end() - 1e-6,
+            -clip.len(),
+            None,
+        );
         self.selected = self
             .clips
             .iter()
@@ -1374,20 +1580,31 @@ impl Editor {
         }
         self.push_undo();
         let mut order: Vec<usize> = (0..self.clips.len()).collect();
-        order.sort_by(|&a, &b| self.clips[a].timeline_start.total_cmp(&self.clips[b].timeline_start));
+        order.sort_by(|&a, &b| {
+            self.clips[a]
+                .timeline_start
+                .total_cmp(&self.clips[b].timeline_start)
+        });
         let mut v_end = vec![0.0f64; self.video_tracks.len().max(1)];
         let mut a_end = vec![0.0f64; self.audio_tracks.len().max(1)];
         for index in order {
             let audio = self.clip_has_audio(&self.clips[index]);
-            let clip = &mut self.clips[index];
-            if self.video_tracks.get(clip.v_track).is_some_and(|t| t.locked) {
+            let video = self.clip_has_video(&self.clips[index]);
+            if self.clip_locked(&self.clips[index]) {
                 continue;
             }
+            let clip = &mut self.clips[index];
             let v = clip.v_track.min(v_end.len() - 1);
             let a = clip.a_track.min(a_end.len() - 1);
-            let earliest = if audio { v_end[v].max(a_end[a]) } else { v_end[v] };
+            let earliest = match (video, audio) {
+                (true, true) => v_end[v].max(a_end[a]),
+                (true, false) => v_end[v],
+                (false, _) => a_end[a],
+            };
             clip.timeline_start = clip.timeline_start.min(earliest);
-            v_end[v] = clip.timeline_end();
+            if video {
+                v_end[v] = clip.timeline_end();
+            }
             if audio {
                 a_end[a] = clip.timeline_end();
             }
@@ -1412,6 +1629,7 @@ impl Editor {
         let placed_start = self.non_overlapping_start(
             orig.v_track,
             orig.a_track,
+            self.clip_has_video(&orig),
             has_audio,
             orig.timeline_end(),
             orig.len(),
@@ -1486,7 +1704,7 @@ impl Editor {
             .filter_map(|c| {
                 let source = self.sources.get(c.source)?;
                 let info = source.info.as_ref()?;
-                let video = c.video_on && self.track_video_visible(c.v_track);
+                let video = c.video_on && info.has_video && self.track_video_visible(c.v_track);
                 let audible = self
                     .audio_tracks
                     .get(c.a_track)
@@ -1651,7 +1869,10 @@ impl Editor {
 
         // Prefetch and hand over to the next window.
         if let Some(stream) = &playing.stream {
-            if playing.next.is_none() && t > stream.end - STREAM_PREFETCH && stream.end < total - 1e-3 {
+            if playing.next.is_none()
+                && t > stream.end - STREAM_PREFETCH
+                && stream.end < total - 1e-3
+            {
                 playing.next = self.start_stream(stream.end, self.preview_canvas());
             }
             if t >= stream.end {
@@ -1723,7 +1944,9 @@ impl Editor {
                 Key::Space => self.toggle_play(),
                 Key::K if mods.command => self.split(),
                 Key::K => self.stop(),
-                Key::J => self.seek(self.playhead - if self.playing.is_some() { 1.0 } else { 0.25 }),
+                Key::J => {
+                    self.seek(self.playhead - if self.playing.is_some() { 1.0 } else { 0.25 })
+                }
                 Key::L => {
                     if self.playing.is_none() {
                         self.play();
@@ -1812,7 +2035,11 @@ impl Editor {
         let target = if forward {
             self.markers.iter().map(|m| m.t).find(|m| *m > t + 1e-3)
         } else {
-            self.markers.iter().rev().map(|m| m.t).find(|m| *m < t - 1e-3)
+            self.markers
+                .iter()
+                .rev()
+                .map(|m| m.t)
+                .find(|m| *m < t - 1e-3)
         };
         if let Some(target) = target {
             self.seek(target);
@@ -1840,8 +2067,15 @@ impl Editor {
             return;
         }
         let has_audio = self.clip_has_audio(&clip);
-        clip.timeline_start =
-            self.non_overlapping_start(clip.v_track, clip.a_track, has_audio, self.playhead, clip.len(), 0);
+        clip.timeline_start = self.non_overlapping_start(
+            clip.v_track,
+            clip.a_track,
+            self.clip_has_video(&clip),
+            has_audio,
+            self.playhead,
+            clip.len(),
+            0,
+        );
         self.push_undo();
         clip.id = self.new_id();
         self.selected = Some(clip.id);
@@ -1866,7 +2100,10 @@ impl Editor {
             return;
         };
         let clip = self.clips[index].clone();
-        if self.clip_locked(&clip) || t <= clip.timeline_start + MIN_CLIP || t >= clip.timeline_end() - MIN_CLIP {
+        if self.clip_locked(&clip)
+            || t <= clip.timeline_start + MIN_CLIP
+            || t >= clip.timeline_end() - MIN_CLIP
+        {
             return;
         }
         self.push_undo();
@@ -1877,13 +2114,25 @@ impl Editor {
             for anim in self.clips[index].vfx.anims_mut() {
                 anim.shift_keys(removed as f32);
             }
-            self.ripple_tracks(clip.v_track, clip.a_track, clip.timeline_start + 1e-6, -removed, None);
+            self.ripple_tracks(
+                clip.v_track,
+                clip.a_track,
+                clip.timeline_start + 1e-6,
+                -removed,
+                None,
+            );
             self.clips[index].timeline_start = clip.timeline_start;
             self.playhead = clip.timeline_start;
         } else {
             let removed = clip.timeline_end() - t;
             self.clips[index].end = source_t;
-            self.ripple_tracks(clip.v_track, clip.a_track, clip.timeline_end() - 1e-6, -removed, None);
+            self.ripple_tracks(
+                clip.v_track,
+                clip.a_track,
+                clip.timeline_end() - 1e-6,
+                -removed,
+                None,
+            );
             self.playhead = t;
         }
         self.after_edit();
@@ -1931,7 +2180,12 @@ impl Editor {
     /// Applies `SCRODER_UI_SNAPSHOT_EDITOR` once the media has loaded
     /// (debug builds, for interface snapshots).
     fn apply_snapshot_setup(&mut self) {
-        if self.snapshot_setup_done || self.sources.iter().any(|s| s.info.is_none() && s.error.is_none()) {
+        if self.snapshot_setup_done
+            || self
+                .sources
+                .iter()
+                .any(|s| s.info.is_none() && s.error.is_none())
+        {
             return;
         }
         self.snapshot_setup_done = true;
@@ -1961,6 +2215,7 @@ impl Editor {
     pub fn ui(&mut self, root: &mut egui::Ui) -> Vec<EditorEvent> {
         let ctx = root.ctx().clone();
         self.receive_loaded(&ctx);
+        self.refresh_generated();
         self.apply_snapshot_setup();
         let mut events = Vec::new();
         self.poll_export(&mut events);
@@ -1977,7 +2232,11 @@ impl Editor {
         self.drive_playback(&ctx);
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin::same(PANEL_GAP as i8)))
+            .frame(
+                egui::Frame::new()
+                    .fill(p.bg)
+                    .inner_margin(Margin::same(PANEL_GAP as i8)),
+            )
             .show(root, |ui| {
                 let workspace = ui.max_rect();
                 let layout = compute_workspace_rects(
@@ -1989,9 +2248,14 @@ impl Editor {
 
                 // Render all 4 Premiere-style quadrants strictly within their assigned rects
                 // so inner ScrollArea / control widgets never push dividers back.
-                self.render_quadrant(ui, layout.inspector, ActivePanel::SourceEffects, |ed, ui| {
-                    ed.inspector_panel(ui);
-                });
+                self.render_quadrant(
+                    ui,
+                    layout.inspector,
+                    ActivePanel::SourceEffects,
+                    |ed, ui| {
+                        ed.inspector_panel(ui);
+                    },
+                );
                 self.render_quadrant(ui, layout.program, ActivePanel::Program, |ed, ui| {
                     ed.program_panel(ui);
                 });
@@ -2008,17 +2272,20 @@ impl Editor {
                     if let Some(pos) = top_v_resp.interact_pointer_pos() {
                         let avail_w = (workspace.width() - SPLITTER_GAP).max(160.0);
                         let (min_w, max_w) = split_bounds(avail_w, MIN_INSPECTOR_W, MIN_PROGRAM_W);
-                        let target_w = (pos.x - workspace.left() - SPLITTER_GAP * 0.5).clamp(min_w, max_w);
+                        let target_w =
+                            (pos.x - workspace.left() - SPLITTER_GAP * 0.5).clamp(min_w, max_w);
                         self.split_inspector_frac = (target_w / avail_w).clamp(0.10, 0.85);
                     }
                 }
 
-                let bot_v_resp = drag_splitter(ui, "editor_bot_v_split", layout.bottom_v_split, true);
+                let bot_v_resp =
+                    drag_splitter(ui, "editor_bot_v_split", layout.bottom_v_split, true);
                 if bot_v_resp.dragged() {
                     if let Some(pos) = bot_v_resp.interact_pointer_pos() {
                         let avail_w = (workspace.width() - SPLITTER_GAP).max(160.0);
                         let (min_w, max_w) = split_bounds(avail_w, MIN_PROJECT_W, MIN_TIMELINE_W);
-                        let target_w = (pos.x - workspace.left() - SPLITTER_GAP * 0.5).clamp(min_w, max_w);
+                        let target_w =
+                            (pos.x - workspace.left() - SPLITTER_GAP * 0.5).clamp(min_w, max_w);
                         self.split_project_frac = (target_w / avail_w).clamp(0.10, 0.75);
                     }
                 }
@@ -2126,6 +2393,7 @@ impl Editor {
         let p = pal();
         let ctx = ui.ctx().clone();
         let mut do_import = false;
+        let mut new_item: Option<Generated> = None;
         panel_tab_bar(ui, |ui| {
             for (tab, title) in [
                 (ProjectTab::Project, "Project"),
@@ -2137,16 +2405,32 @@ impl Editor {
                     self.project_tab = tab;
                 }
             }
-            if self.project_tab == ProjectTab::Project && ui.available_width() > 34.0 {
+            if self.project_tab == ProjectTab::Project && ui.available_width() > 52.0 {
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     if icon_button_sized(ui, Icon::Import, "Import media files", 22.0).clicked() {
                         do_import = true;
                     }
+                    let new = icon_button_sized(ui, Icon::Plus, "New title or color matte", 22.0);
+                    egui::Popup::menu(&new).show(|ui| {
+                        ui.label(RichText::new("Titles").size(10.5).color(p.muted_dim));
+                        for template in title::Template::ALL {
+                            if ui.button(template.label()).clicked() {
+                                new_item = Some(Generated::Title(template.spec()));
+                            }
+                        }
+                        ui.separator();
+                        if ui.button("Color Matte").clicked() {
+                            new_item = Some(Generated::Color([20, 24, 32]));
+                        }
+                    });
                 });
             }
         });
         if do_import {
             self.import_dialog(&ctx);
+        }
+        if let Some(item) = new_item {
+            self.add_generated(item);
         }
 
         if self.project_tab == ProjectTab::Effects {
@@ -2251,6 +2535,20 @@ impl Editor {
                                     Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
                                     Color32::WHITE,
                                 );
+                            } else if !source.wave.is_empty() {
+                                // Audio files: a miniature waveform.
+                                let mid = thumb_rect.center().y;
+                                let n = 32usize;
+                                for k in 0..n {
+                                    let i = k * source.wave.len() / n;
+                                    let peak = source.wave[i.min(source.wave.len() - 1)];
+                                    let x = thumb_rect.left() + 2.0 + k as f32 * (thumb_rect.width() - 4.0) / n as f32;
+                                    let h = (peak * thumb_rect.height() * 0.45).max(0.5);
+                                    ui.painter().line_segment(
+                                        [pos2(x, mid - h), pos2(x, mid + h)],
+                                        Stroke::new(1.0, p.wave),
+                                    );
+                                }
                             } else if source.error.is_none() {
                                 ui.put(
                                     Rect::from_center_size(
@@ -2277,6 +2575,10 @@ impl Editor {
                             ui.painter().galley(name_rect.min, galley, p.text);
 
                             let (detail, detail_color) = match (&source.info, &source.error) {
+                                (Some(info), _) if !info.has_video => (
+                                    format!("Audio · {}", fmt_time(info.duration, false)),
+                                    p.muted,
+                                ),
                                 (Some(info), _) if info.is_image => (
                                     format!(
                                         "{}×{} · Image · {}",
@@ -2464,15 +2766,11 @@ impl Editor {
                 };
                 if ui
                     .add(
-                        egui::Button::new(
-                            RichText::new(scale_label)
-                                .size(11.0)
-                                .color(p.text_soft),
-                        )
-                        .fill(p.surface_elevated)
-                        .stroke(Stroke::new(1.0, p.border))
-                        .corner_radius(CornerRadius::same(2))
-                        .min_size(vec2(38.0, 22.0)),
+                        egui::Button::new(RichText::new(scale_label).size(11.0).color(p.text_soft))
+                            .fill(p.surface_elevated)
+                            .stroke(Stroke::new(1.0, p.border))
+                            .corner_radius(CornerRadius::same(2))
+                            .min_size(vec2(38.0, 22.0)),
                     )
                     .on_hover_text("Toggle Fit (Letterbox) / Fill (Crop) within selected ratio")
                     .clicked()
@@ -2538,8 +2836,11 @@ impl Editor {
                     body_rect.max,
                 );
 
-                let stage_resp =
-                    ui.interact(stage_rect, ui.scope_id().with("program-stage"), Sense::click());
+                let stage_resp = ui.interact(
+                    stage_rect,
+                    ui.scope_id().with("program-stage"),
+                    Sense::click(),
+                );
                 ui.painter().rect(
                     stage_rect,
                     CornerRadius::same(2),
@@ -2677,9 +2978,8 @@ impl Editor {
                         p.muted_dim,
                     );
                 }
-                let time_w = cur_galley.size().x
-                    + if show_tot { tot_galley.size().x } else { 0.0 }
-                    + 8.0;
+                let time_w =
+                    cur_galley.size().x + if show_tot { tot_galley.size().x } else { 0.0 } + 8.0;
 
                 // Centered transport buttons (adaptive width so controls never clip on narrow Program Monitor)
                 let btn_gap = 2.0f32;
@@ -2739,7 +3039,8 @@ impl Editor {
                         {
                             self.split();
                         }
-                        if icon_button_sized(ui, Icon::Image, "Export frame as PNG", 28.0).clicked() {
+                        if icon_button_sized(ui, Icon::Image, "Export frame as PNG", 28.0).clicked()
+                        {
                             self.export_frame();
                         }
                     }
@@ -2794,22 +3095,10 @@ impl Editor {
             {
                 self.inspector_tab = InspectorTab::EffectControls;
             }
-            if panel_tab(
-                ui,
-                "Source",
-                self.inspector_tab == InspectorTab::Source,
-            )
-            .clicked()
-            {
+            if panel_tab(ui, "Source", self.inspector_tab == InspectorTab::Source).clicked() {
                 self.inspector_tab = InspectorTab::Source;
             }
-            if panel_tab(
-                ui,
-                "Sequence",
-                self.inspector_tab == InspectorTab::Sequence,
-            )
-            .clicked()
-            {
+            if panel_tab(ui, "Sequence", self.inspector_tab == InspectorTab::Sequence).clicked() {
                 self.inspector_tab = InspectorTab::Sequence;
             }
         });
@@ -2946,20 +3235,36 @@ impl Editor {
         );
         ui.add_space(4.0);
         if let Some(info) = &source.info {
-            prop_row(ui, "Dimensions", &format!("{} × {}", info.width, info.height));
+            if info.has_video {
+                prop_row(
+                    ui,
+                    "Dimensions",
+                    &format!("{} × {}", info.width, info.height),
+                );
+            }
             prop_row(
                 ui,
                 "Media Type",
-                if info.is_image { "Still Image" } else { "Video" },
+                if !info.has_video {
+                    "Audio"
+                } else if info.is_image {
+                    "Still Image"
+                } else {
+                    "Video"
+                },
             );
-            if !info.is_image {
+            if !info.is_image && info.has_video {
                 prop_row(ui, "Frame Rate", &format!("{:.2} fps", info.fps));
             }
             prop_row(ui, "Duration", &fmt_timecode(info.duration));
             prop_row(
                 ui,
                 "Audio",
-                if info.has_audio { "Stereo / Mono" } else { "None" },
+                if info.has_audio {
+                    "Stereo / Mono"
+                } else {
+                    "None"
+                },
             );
         }
         ui.add_space(8.0);
@@ -3024,7 +3329,8 @@ impl Editor {
         ui.add_space(8.0);
         ui.label(RichText::new("Resolution").size(11.5).color(p.muted));
         let res_opts = self.resolution_options();
-        let res_pairs: Vec<(Resolution, &str)> = res_opts.iter().map(|(r, _, l)| (*r, *l)).collect();
+        let res_pairs: Vec<(Resolution, &str)> =
+            res_opts.iter().map(|(r, _, l)| (*r, *l)).collect();
         let res_label = res_pairs
             .iter()
             .find(|(r, _)| *r == self.resolution)
@@ -3078,19 +3384,22 @@ impl Editor {
 
         ui.add_space(10.0);
         let mut trigger_export = false;
-        ui.add_enabled_ui(!self.clips.is_empty() && self.tools_ok && !self.is_exporting(), |ui| {
-            if wide_button(
-                ui,
-                Some(Icon::Export),
-                "Export Media…",
-                ButtonKind::Primary,
-                30.0,
-            )
-            .clicked()
-            {
-                trigger_export = true;
-            }
-        });
+        ui.add_enabled_ui(
+            !self.clips.is_empty() && self.tools_ok && !self.is_exporting(),
+            |ui| {
+                if wide_button(
+                    ui,
+                    Some(Icon::Export),
+                    "Export Media…",
+                    ButtonKind::Primary,
+                    30.0,
+                )
+                .clicked()
+                {
+                    trigger_export = true;
+                }
+            },
+        );
         trigger_export
     }
 
@@ -3267,13 +3576,11 @@ impl Editor {
         let full = ui.available_rect_before_wrap();
         let (body_rect, _) = ui.allocate_exact_size(full.size(), Sense::hover());
         let tool_rect = Rect::from_min_size(body_rect.min, vec2(TOOL_DOCK_W, body_rect.height()));
-        let tl_rect = Rect::from_min_max(
-            pos2(tool_rect.right(), body_rect.top()),
-            body_rect.max,
-        );
+        let tl_rect = Rect::from_min_max(pos2(tool_rect.right(), body_rect.top()), body_rect.max);
 
         // Vertical Tool Dock (Selection, Track Select Forward, Razor)
-        ui.painter().rect_filled(tool_rect, CornerRadius::ZERO, p.panel_header);
+        ui.painter()
+            .rect_filled(tool_rect, CornerRadius::ZERO, p.panel_header);
         ui.painter().line_segment(
             [tool_rect.right_top(), tool_rect.right_bottom()],
             Stroke::new(1.0, p.border_soft),
@@ -3319,7 +3626,8 @@ impl Editor {
         }
 
         // Timeline Canvas
-        let mut tl_ui = ui.new_child(egui::UiBuilder::new().max_rect(tl_rect.shrink2(vec2(6.0, 4.0))));
+        let mut tl_ui =
+            ui.new_child(egui::UiBuilder::new().max_rect(tl_rect.shrink2(vec2(6.0, 4.0))));
         self.timeline_canvas(&mut tl_ui);
     }
 
@@ -3393,7 +3701,10 @@ impl Editor {
         let to_x = |t: f64| x0 + ((t - scroll) as f32) * pps;
         let to_t = |x: f32| scroll + ((x - x0) / pps) as f64;
 
-        let ruler = Rect::from_min_max(pos2(x0, rect.top()), pos2(rect.right(), rect.top() + RULER_H));
+        let ruler = Rect::from_min_max(
+            pos2(x0, rect.top()),
+            pos2(rect.right(), rect.top() + RULER_H),
+        );
         let lanes_viewport = Rect::from_min_max(pos2(rect.left(), tracks_top), rect.max);
 
         // Compute Premiere vertical geometry: Vn..V1 top-to-bottom above divider, A1..An below divider
@@ -3428,7 +3739,11 @@ impl Editor {
             Align2::CENTER_CENTER,
             fmt_timecode(self.playhead),
             FontId::monospace(11.0),
-            if self.clips.is_empty() { p.muted_dim } else { p.timecode },
+            if self.clips.is_empty() {
+                p.muted_dim
+            } else {
+                p.timecode
+            },
         );
 
         let lane_painter = painter.with_clip_rect(lanes_viewport);
@@ -3478,7 +3793,11 @@ impl Editor {
                 } else {
                     format!("V{}", idx + 1)
                 };
-                let base_color = if is_audio { p.clip_audio_head } else { p.accent };
+                let base_color = if is_audio {
+                    p.clip_audio_head
+                } else {
+                    p.accent
+                };
                 let icon = if is_audio { Icon::Speaker } else { Icon::Film };
 
                 let header = Rect::from_min_size(lane.min, vec2(HEADER_W - 4.0, lane.height()));
@@ -3521,10 +3840,7 @@ impl Editor {
                         } else {
                             p.surface_elevated
                         },
-                        Stroke::new(
-                            1.0,
-                            if is_target { base_color } else { p.border },
-                        ),
+                        Stroke::new(1.0, if is_target { base_color } else { p.border }),
                         StrokeKind::Inside,
                     );
                     lane_painter.text(
@@ -3579,13 +3895,13 @@ impl Editor {
 
                 // Lock/Unlock button
                 let lock_x = header.right() - 42.0;
-                let lock_rect = Rect::from_min_size(
-                    pos2(lock_x, header.center().y - 9.0),
-                    vec2(18.0, 18.0),
-                );
+                let lock_rect =
+                    Rect::from_min_size(pos2(lock_x, header.center().y - 9.0), vec2(18.0, 18.0));
                 if header_clip.contains(lock_rect.center()) {
                     let mut lock_ui = ui.new_child(egui::UiBuilder::new().max_rect(lock_rect));
-                    let lock_resp = lock_ui.allocate_exact_size(lock_rect.size(), Sense::click()).1;
+                    let lock_resp = lock_ui
+                        .allocate_exact_size(lock_rect.size(), Sense::click())
+                        .1;
                     let lock_bg = if locked {
                         p.caution_soft
                     } else if lock_resp.hovered() {
@@ -3638,9 +3954,15 @@ impl Editor {
                 );
                 if header_clip.contains(sec_rect.center()) {
                     let mut sec_ui = ui.new_child(egui::UiBuilder::new().max_rect(sec_rect));
-                    let resp = sec_ui.allocate_exact_size(sec_rect.size(), Sense::click()).1;
+                    let resp = sec_ui
+                        .allocate_exact_size(sec_rect.size(), Sense::click())
+                        .1;
                     if !is_audio {
-                        let bg = if active { p.surface_elevated } else { p.surface };
+                        let bg = if active {
+                            p.surface_elevated
+                        } else {
+                            p.surface
+                        };
                         lane_painter.rect(
                             sec_rect,
                             CornerRadius::same(2),
@@ -3679,10 +4001,7 @@ impl Editor {
                             sec_rect,
                             CornerRadius::same(2),
                             bg,
-                            Stroke::new(
-                                1.0,
-                                if muted { p.danger_border } else { p.border },
-                            ),
+                            Stroke::new(1.0, if muted { p.danger_border } else { p.border }),
                             StrokeKind::Inside,
                         );
                         lane_painter.text(
@@ -3774,7 +4093,10 @@ impl Editor {
             );
             if major {
                 lane_painter.line_segment(
-                    [pos2(x, lanes_viewport.top()), pos2(x, lanes_viewport.bottom())],
+                    [
+                        pos2(x, lanes_viewport.top()),
+                        pos2(x, lanes_viewport.bottom()),
+                    ],
                     Stroke::new(1.0, p.border_soft.gamma_multiply(0.45)),
                 );
                 painter.text(
@@ -3811,10 +4133,14 @@ impl Editor {
                 continue;
             }
             let v_lane = v_lanes[clip.v_track.min(v_count - 1)];
-            let video_rect = Rect::from_min_max(
-                pos2(x_a + 0.5, v_lane.top() + 1.0),
-                pos2(x_b - 0.5, v_lane.bottom() - 1.0),
-            );
+            let video_rect = if self.clip_has_video(clip) {
+                Rect::from_min_max(
+                    pos2(x_a + 0.5, v_lane.top() + 1.0),
+                    pos2(x_b - 0.5, v_lane.bottom() - 1.0),
+                )
+            } else {
+                Rect::NOTHING
+            };
             let has_audio = self.clip_has_audio(clip);
             let a_lane = a_lanes[clip.a_track.min(a_count - 1)];
             let audio_rect = has_audio.then(|| {
@@ -3838,8 +4164,8 @@ impl Editor {
             let v_hovered = v_resp.as_ref().is_some_and(|r| r.hovered());
             let a_hovered = a_resp.as_ref().is_some_and(|r| r.hovered());
             let any_hovered = v_hovered || a_hovered;
-            let any_clicked =
-                v_resp.as_ref().is_some_and(|r| r.clicked()) || a_resp.as_ref().is_some_and(|r| r.clicked());
+            let any_clicked = v_resp.as_ref().is_some_and(|r| r.clicked())
+                || a_resp.as_ref().is_some_and(|r| r.clicked());
             let has_sound = self.clip_has_audio(clip);
             for resp in v_resp.iter().chain(a_resp.iter()) {
                 resp.context_menu(|ui| clip_menu(ui, clip, has_sound, &mut menu_action));
@@ -3861,14 +4187,17 @@ impl Editor {
                 }
             } else if !clip_locked {
                 let mut trim_handled = false;
-                for (tag, part_rect) in std::iter::once(("vl", video_rect)).chain(audio_rect.map(|ar| ("al", ar))) {
+                for (tag, part_rect) in
+                    std::iter::once(("vl", video_rect)).chain(audio_rect.map(|ar| ("al", ar)))
+                {
                     let part_vis = part_rect.intersect(lanes_viewport);
                     if part_vis.width() < 8.0 || part_vis.height() < 4.0 {
                         continue;
                     }
                     let handle_w = 7.0f32.min(part_rect.width() / 3.0);
-                    let l_rect = Rect::from_min_size(part_rect.min, vec2(handle_w, part_rect.height()))
-                        .intersect(lanes_viewport);
+                    let l_rect =
+                        Rect::from_min_size(part_rect.min, vec2(handle_w, part_rect.height()))
+                            .intersect(lanes_viewport);
                     let r_rect = Rect::from_min_size(
                         pos2(part_rect.right() - handle_w, part_rect.top()),
                         vec2(handle_w, part_rect.height()),
@@ -3934,7 +4263,8 @@ impl Editor {
             }
 
             let selected = self.selected == Some(clip.id);
-            let forward_selected = forward_anchor.is_some_and(|ft| clip.timeline_start >= ft - 1e-4);
+            let forward_selected =
+                forward_anchor.is_some_and(|ft| clip.timeline_start >= ft - 1e-4);
             let moving = matches!(self.drag, Some(Drag::Move { id, .. }) if id == clip.id);
             let source = &self.sources[clip.source];
             let is_image_clip = source.info.as_ref().is_some_and(|info| info.is_image);
@@ -3944,11 +4274,10 @@ impl Editor {
             if v_clip_area.width() > 0.5 && v_clip_area.height() > 0.5 {
                 let clip_painter = painter.with_clip_rect(v_clip_area);
                 let head_h = CLIP_HEAD_H.min(video_rect.height() * 0.45).max(12.0);
-                let head_rect = Rect::from_min_size(video_rect.min, vec2(video_rect.width(), head_h));
-                let strip_rect = Rect::from_min_max(
-                    pos2(video_rect.left(), head_rect.bottom()),
-                    video_rect.max,
-                );
+                let head_rect =
+                    Rect::from_min_size(video_rect.min, vec2(video_rect.width(), head_h));
+                let strip_rect =
+                    Rect::from_min_max(pos2(video_rect.left(), head_rect.bottom()), video_rect.max);
                 clip_painter.rect_filled(video_rect, CornerRadius::same(2), p.clip_video);
                 if let Some((_, first_tex)) = source.thumbs.first() {
                     if strip_rect.height() > 6.0 {
@@ -4040,7 +4369,8 @@ impl Editor {
                         if muted { p.surface } else { p.clip_audio },
                     );
                     let a_head_h = 13.0f32.min(a_rect.height() * 0.45).max(10.0);
-                    let a_head_rect = Rect::from_min_size(a_rect.min, vec2(a_rect.width(), a_head_h));
+                    let a_head_rect =
+                        Rect::from_min_size(a_rect.min, vec2(a_rect.width(), a_head_h));
                     audio_painter.rect_filled(
                         a_head_rect,
                         CornerRadius::ZERO,
@@ -4118,7 +4448,10 @@ impl Editor {
             if clip.video_on && v_area.width() > 1.0 && v_area.height() > 4.0 {
                 let overlay = lane_painter.with_clip_rect(v_area);
                 let body = Rect::from_min_max(
-                    pos2(video_rect.left(), video_rect.top() + CLIP_HEAD_H.min(video_rect.height() * 0.45)),
+                    pos2(
+                        video_rect.left(),
+                        video_rect.top() + CLIP_HEAD_H.min(video_rect.height() * 0.45),
+                    ),
                     video_rect.max,
                 );
                 let mark_transition = |t: Option<Transition>, at_end: bool| {
@@ -4129,14 +4462,23 @@ impl Editor {
                     } else {
                         Rect::from_min_max(body.min, pos2(body.left() + w, body.bottom()))
                     };
-                    overlay.rect_filled(r, CornerRadius::same(2), Color32::from_rgba_unmultiplied(120, 80, 220, 150));
+                    overlay.rect_filled(
+                        r,
+                        CornerRadius::same(2),
+                        Color32::from_rgba_unmultiplied(120, 80, 220, 150),
+                    );
                     let (a, b) = if at_end {
                         (r.left_bottom(), r.right_top())
                     } else {
                         (r.left_top(), r.right_bottom())
                     };
                     overlay.line_segment([a, b], Stroke::new(1.0, Color32::from_white_alpha(170)));
-                    overlay.rect_stroke(r, CornerRadius::same(2), Stroke::new(1.0, Color32::from_white_alpha(120)), StrokeKind::Inside);
+                    overlay.rect_stroke(
+                        r,
+                        CornerRadius::same(2),
+                        Stroke::new(1.0, Color32::from_white_alpha(120)),
+                        StrokeKind::Inside,
+                    );
                 };
                 mark_transition(clip.transition_in, false);
                 mark_transition(clip.transition_out, true);
@@ -4146,9 +4488,15 @@ impl Editor {
                     }
                     let w = (seconds * pps).min(body.width());
                     let (a, b) = if at_end {
-                        (pos2(body.right() - w, body.top() + 1.0), pos2(body.right(), body.bottom()))
+                        (
+                            pos2(body.right() - w, body.top() + 1.0),
+                            pos2(body.right(), body.bottom()),
+                        )
                     } else {
-                        (pos2(body.left(), body.bottom()), pos2(body.left() + w, body.top() + 1.0))
+                        (
+                            pos2(body.left(), body.bottom()),
+                            pos2(body.left() + w, body.top() + 1.0),
+                        )
                     };
                     overlay.line_segment([a, b], Stroke::new(1.5, Color32::from_white_alpha(220)));
                 };
@@ -4156,9 +4504,22 @@ impl Editor {
                 fade_line(clip.vfx.fade_out, true);
                 if (clip.speed - 1.0).abs() > 1e-6 && video_rect.width() > 70.0 {
                     let text = format!("{:.0}%", clip.speed * 100.0);
-                    let badge = Rect::from_min_size(pos2(body.right() - 36.0, body.top() + 3.0), vec2(32.0, 12.0));
-                    overlay.rect_filled(badge, CornerRadius::same(2), Color32::from_black_alpha(160));
-                    overlay.text(badge.center(), Align2::CENTER_CENTER, text, FontId::monospace(8.5), Color32::WHITE);
+                    let badge = Rect::from_min_size(
+                        pos2(body.right() - 36.0, body.top() + 3.0),
+                        vec2(32.0, 12.0),
+                    );
+                    overlay.rect_filled(
+                        badge,
+                        CornerRadius::same(2),
+                        Color32::from_black_alpha(160),
+                    );
+                    overlay.text(
+                        badge.center(),
+                        Align2::CENTER_CENTER,
+                        text,
+                        FontId::monospace(8.5),
+                        Color32::WHITE,
+                    );
                 }
                 let mut key_times: Vec<f32> = [
                     &clip.vfx.scale,
@@ -4178,16 +4539,29 @@ impl Editor {
                     }
                     let c = pos2(video_rect.left() + kt * pps, body.bottom() - 6.0);
                     overlay.add(egui::Shape::convex_polygon(
-                        vec![c + vec2(0.0, -4.0), c + vec2(4.0, 0.0), c + vec2(0.0, 4.0), c + vec2(-4.0, 0.0)],
+                        vec![
+                            c + vec2(0.0, -4.0),
+                            c + vec2(4.0, 0.0),
+                            c + vec2(0.0, 4.0),
+                            c + vec2(-4.0, 0.0),
+                        ],
                         Color32::from_rgb(250, 210, 80),
                         Stroke::new(1.0, Color32::from_black_alpha(160)),
                     ));
                 }
                 if !clip.video_on {
-                    overlay.rect_filled(v_area, CornerRadius::same(2), Color32::from_black_alpha(140));
+                    overlay.rect_filled(
+                        v_area,
+                        CornerRadius::same(2),
+                        Color32::from_black_alpha(140),
+                    );
                 }
-            } else if !clip.video_on && v_area.width() > 1.0 {
-                lane_painter.rect_filled(v_area, CornerRadius::same(2), Color32::from_black_alpha(150));
+            } else if !clip.video_on && v_area.width() > 1.0 && v_area.height() > 1.0 {
+                lane_painter.rect_filled(
+                    v_area,
+                    CornerRadius::same(2),
+                    Color32::from_black_alpha(150),
+                );
             }
 
             // Borders / selection highlight (Premiere Pro crisp bright selection stroke)
@@ -4232,17 +4606,34 @@ impl Editor {
                     let lane = v_lanes[clip.v_track.min(v_count - 1)];
                     let a_lane = a_lanes[clip.a_track.min(a_count - 1)];
                     let in_x = pos.x >= x_a && pos.x <= x_b;
-                    let in_y = (pos.y >= lane.top() && pos.y <= lane.bottom())
-                        || (self.clip_has_audio(clip) && pos.y >= a_lane.top() && pos.y <= a_lane.bottom());
+                    let in_y = (self.clip_has_video(clip)
+                        && pos.y >= lane.top()
+                        && pos.y <= lane.bottom())
+                        || (self.clip_has_audio(clip)
+                            && pos.y >= a_lane.top()
+                            && pos.y <= a_lane.bottom());
                     (in_x && in_y).then(|| {
                         let at_end = pos.x > (x_a + x_b) / 2.0;
-                        let lane = if pos.y >= a_lane.top() && pos.y <= a_lane.bottom() { a_lane } else { lane };
-                        (i, at_end, Rect::from_min_max(pos2(x_a, lane.top()), pos2(x_b, lane.bottom())))
+                        let lane = if pos.y >= a_lane.top() && pos.y <= a_lane.bottom() {
+                            a_lane
+                        } else {
+                            lane
+                        };
+                        (
+                            i,
+                            at_end,
+                            Rect::from_min_max(pos2(x_a, lane.top()), pos2(x_b, lane.bottom())),
+                        )
                     })
                 });
                 if let Some((index, at_end, area)) = target {
                     let area = area.intersect(lanes_viewport);
-                    lane_painter.rect_stroke(area, CornerRadius::same(3), Stroke::new(2.0, p.accent_hi), StrokeKind::Inside);
+                    lane_painter.rect_stroke(
+                        area,
+                        CornerRadius::same(3),
+                        Stroke::new(2.0, p.accent_hi),
+                        StrokeKind::Inside,
+                    );
                     if matches!(*item, browser::BrowserItem::Transition(_)) {
                         let w = (area.width() * 0.25).clamp(8.0, 60.0);
                         let edge = if at_end {
@@ -4250,10 +4641,16 @@ impl Editor {
                         } else {
                             Rect::from_min_max(area.min, pos2(area.left() + w, area.bottom()))
                         };
-                        lane_painter.rect_filled(edge, CornerRadius::same(3), p.accent.gamma_multiply(0.45));
+                        lane_painter.rect_filled(
+                            edge,
+                            CornerRadius::same(3),
+                            p.accent.gamma_multiply(0.45),
+                        );
                     }
                     if ui.input(|i| i.pointer.any_released()) {
-                        if let Some(item) = egui::DragAndDrop::take_payload::<browser::BrowserItem>(ui.ctx()) {
+                        if let Some(item) =
+                            egui::DragAndDrop::take_payload::<browser::BrowserItem>(ui.ctx())
+                        {
                             self.apply_browser_item(index, *item, at_end);
                         }
                     }
@@ -4274,7 +4671,8 @@ impl Editor {
                     continue;
                 }
                 let lane = if is_audio { a_lanes[idx] } else { v_lanes[idx] };
-                let lane_area = Rect::from_min_max(pos2(x0, lane.top()), lane.max).intersect(lanes_viewport);
+                let lane_area =
+                    Rect::from_min_max(pos2(x0, lane.top()), lane.max).intersect(lanes_viewport);
                 if lane_area.height() < 4.0 {
                     continue;
                 }
@@ -4327,7 +4725,13 @@ impl Editor {
             let mut close = false;
             let mut marker = false;
             response.context_menu(|ui| {
-                if ui.add_enabled(self.clipboard.is_some(), egui::Button::new("Paste at Playhead")).clicked() {
+                if ui
+                    .add_enabled(
+                        self.clipboard.is_some(),
+                        egui::Button::new("Paste at Playhead"),
+                    )
+                    .clicked()
+                {
                     paste = true;
                 }
                 if ui.button("Close All Gaps").clicked() {
@@ -4430,8 +4834,7 @@ impl Editor {
                     } else {
                         let longest = if is_image { f64::MAX } else { duration };
                         self.clips[index].end = (end + dt).clamp(start + MIN_CLIP, longest);
-                        self.playhead =
-                            self.clips[index].timeline_end() - 1.0 / PREVIEW_FPS;
+                        self.playhead = self.clips[index].timeline_end() - 1.0 / PREVIEW_FPS;
                     }
                     self.frame_key = None;
                 }
@@ -4476,6 +4879,7 @@ impl Editor {
                         let placed = self.non_overlapping_start(
                             c.v_track,
                             c.a_track,
+                            self.clip_has_video(&c),
                             has_audio,
                             c.timeline_start,
                             c.len(),
@@ -4549,7 +4953,10 @@ impl Editor {
                     p.accent.gamma_multiply(0.5),
                 );
                 lane_painter.rect_filled(
-                    Rect::from_min_max(pos2(xa, lanes_viewport.top()), pos2(xb, lanes_viewport.bottom())),
+                    Rect::from_min_max(
+                        pos2(xa, lanes_viewport.top()),
+                        pos2(xb, lanes_viewport.bottom()),
+                    ),
                     CornerRadius::ZERO,
                     p.accent.gamma_multiply(0.05),
                 );
@@ -4727,12 +5134,16 @@ impl Editor {
         if output.extension().is_none() {
             output.set_extension("png");
         }
-        let t = self.playhead.min((self.total() - 1.0 / self.export_fps as f64).max(0.0));
+        let t = self
+            .playhead
+            .min((self.total() - 1.0 / self.export_fps as f64).max(0.0));
         let tl = self.render_timeline(self.export_fps);
-        self.notice = Some(match export::export_frame(&tl, t, self.project_size(), &output) {
-            Ok(()) => format!("Frame saved to {}", file_name(&output)),
-            Err(err) => format!("Could not export the frame: {err:#}"),
-        });
+        self.notice = Some(
+            match export::export_frame(&tl, t, self.project_size(), &output) {
+                Ok(()) => format!("Frame saved to {}", file_name(&output)),
+                Err(err) => format!("Could not export the frame: {err:#}"),
+            },
+        );
     }
 
     fn export_dialog(&mut self, ctx: &egui::Context) {
@@ -4788,7 +5199,11 @@ impl Editor {
                             for (label, ratio, res) in [
                                 ("YouTube 1080p", AspectRatio::Ratio16x9, Resolution::P1080),
                                 ("YouTube 4K", AspectRatio::Ratio16x9, Resolution::P2160),
-                                ("Shorts · Reels · TikTok", AspectRatio::Ratio9x16, Resolution::P1080),
+                                (
+                                    "Shorts · Reels · TikTok",
+                                    AspectRatio::Ratio9x16,
+                                    Resolution::P1080,
+                                ),
                                 ("Square 1080", AspectRatio::Ratio1x1, Resolution::P1080),
                                 ("Original", AspectRatio::Auto, Resolution::Source),
                             ] {
@@ -4799,7 +5214,9 @@ impl Editor {
                                     if ratio != AspectRatio::Auto
                                         && matches!(
                                             self.export_format,
-                                            ExportFormat::Mp3 | ExportFormat::Wav | ExportFormat::M4a
+                                            ExportFormat::Mp3
+                                                | ExportFormat::Wav
+                                                | ExportFormat::M4a
                                         )
                                     {
                                         self.export_format = ExportFormat::H264;
@@ -4810,8 +5227,11 @@ impl Editor {
                         });
                         ui.add_space(10.0);
                         ui.label(RichText::new("Format").size(11.5).color(p.muted));
-                        let formats: Vec<(ExportFormat, &str)> =
-                            self.export_formats.iter().map(|f| (*f, f.label())).collect();
+                        let formats: Vec<(ExportFormat, &str)> = self
+                            .export_formats
+                            .iter()
+                            .map(|f| (*f, f.label()))
+                            .collect();
                         select_enum(
                             ui,
                             "export_format",
@@ -4822,7 +5242,8 @@ impl Editor {
                         if self.export_format.has_video() {
                             ui.add_space(10.0);
                             ui.columns(2, |cols| {
-                                cols[0].label(RichText::new("Aspect Ratio").size(11.5).color(p.muted));
+                                cols[0]
+                                    .label(RichText::new("Aspect Ratio").size(11.5).color(p.muted));
                                 let ratio_opts: Vec<(AspectRatio, &str)> =
                                     AspectRatio::ALL.iter().map(|r| (*r, r.label())).collect();
                                 select_enum(
@@ -4832,7 +5253,8 @@ impl Editor {
                                     &ratio_opts,
                                     &mut self.aspect_ratio,
                                 );
-                                cols[1].label(RichText::new("Resolution").size(11.5).color(p.muted));
+                                cols[1]
+                                    .label(RichText::new("Resolution").size(11.5).color(p.muted));
                                 let res_opts = self.resolution_options();
                                 let res_pairs: Vec<(Resolution, &str)> =
                                     res_opts.iter().map(|(r, _, l)| (*r, *l)).collect();
@@ -4897,26 +5319,40 @@ impl Editor {
                             );
                         })
                         .response
-                        .on_disabled_hover_text("Set In (I) and Out (O) points on the timeline to export a range.");
+                        .on_disabled_hover_text(
+                            "Set In (I) and Out (O) points on the timeline to export a range.",
+                        );
                         ui.add_space(10.0);
                         let (a, b) = self.export_range();
                         let detail = if self.export_format.has_video() {
-                            format!("{w}×{h} · {} fps · {}", self.export_fps, fmt_time(b - a, false))
+                            format!(
+                                "{w}×{h} · {} fps · {}",
+                                self.export_fps,
+                                fmt_time(b - a, false)
+                            )
                         } else {
                             format!("48 kHz stereo · {}", fmt_time(b - a, false))
                         };
                         prop_row(ui, "Output", &detail);
                         ui.add_space(14.0);
                         ui.horizontal(|ui| {
-                            let third = (ui.available_width() - 2.0 * ui.spacing().item_spacing.x) / 3.0;
+                            let third =
+                                (ui.available_width() - 2.0 * ui.spacing().item_spacing.x) / 3.0;
                             if button_sized(ui, None, "Cancel", ButtonKind::Secondary, third, 32.0)
                                 .clicked()
                             {
                                 close = true;
                             }
-                            if button_sized(ui, Some(Icon::Image), "Frame", ButtonKind::Secondary, third, 32.0)
-                                .on_hover_text("Save the frame at the playhead as a PNG")
-                                .clicked()
+                            if button_sized(
+                                ui,
+                                Some(Icon::Image),
+                                "Frame",
+                                ButtonKind::Secondary,
+                                third,
+                                32.0,
+                            )
+                            .on_hover_text("Save the frame at the playhead as a PNG")
+                            .clicked()
                             {
                                 export_frame = true;
                             }
@@ -5118,7 +5554,12 @@ enum ClipMenu {
     ResetEffects,
 }
 
-fn clip_menu(ui: &mut egui::Ui, clip: &Clip, has_sound: bool, action: &mut Option<(u64, ClipMenu)>) {
+fn clip_menu(
+    ui: &mut egui::Ui,
+    clip: &Clip,
+    has_sound: bool,
+    action: &mut Option<(u64, ClipMenu)>,
+) {
     let mut pick = |a: ClipMenu| *action = Some((clip.id, a));
     if ui.button("Split at Playhead").clicked() {
         pick(ClipMenu::Split);
@@ -5131,8 +5572,18 @@ fn clip_menu(ui: &mut egui::Ui, clip: &Clip, has_sound: bool, action: &mut Optio
     }
     ui.separator();
     ui.menu_button("Speed", |ui| {
-        for (label, speed) in [("25%", 0.25), ("50%", 0.5), ("100%", 1.0), ("150%", 1.5), ("200%", 2.0), ("400%", 4.0)] {
-            if ui.selectable_label((clip.speed - speed).abs() < 1e-6, label).clicked() {
+        for (label, speed) in [
+            ("25%", 0.25),
+            ("50%", 0.5),
+            ("100%", 1.0),
+            ("150%", 1.5),
+            ("200%", 2.0),
+            ("400%", 4.0),
+        ] {
+            if ui
+                .selectable_label((clip.speed - speed).abs() < 1e-6, label)
+                .clicked()
+            {
                 pick(ClipMenu::Speed(speed));
             }
         }
@@ -5157,18 +5608,30 @@ fn clip_menu(ui: &mut egui::Ui, clip: &Clip, has_sound: bool, action: &mut Optio
         }
         ui.label(RichText::new("More in the Effects tab").size(10.5));
     });
-    if (clip.transition_in.is_some() || clip.transition_out.is_some()) && ui.button("Remove Transitions").clicked() {
+    if (clip.transition_in.is_some() || clip.transition_out.is_some())
+        && ui.button("Remove Transitions").clicked()
+    {
         pick(ClipMenu::ClearTransitions);
     }
     if has_sound {
         if ui.button("Enhance Voice").clicked() {
             pick(ClipMenu::EnhanceVoice);
         }
-        if ui.button(if clip.muted { "Unmute" } else { "Mute" }).clicked() {
+        if ui
+            .button(if clip.muted { "Unmute" } else { "Mute" })
+            .clicked()
+        {
             pick(ClipMenu::ToggleMute);
         }
     }
-    if ui.button(if clip.video_on { "Hide Picture" } else { "Show Picture" }).clicked() {
+    if ui
+        .button(if clip.video_on {
+            "Hide Picture"
+        } else {
+            "Show Picture"
+        })
+        .clicked()
+    {
         pick(ClipMenu::TogglePicture);
     }
     if ui.button("Reset All Effects").clicked() {
@@ -5365,8 +5828,12 @@ fn dock_panel<R>(ui: &mut egui::Ui, focused: bool, add: impl FnOnce(&mut egui::U
             add(ui)
         });
     let panel_rect = frame.response.rect;
-    ui.ctx()
-        .input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|pt| panel_rect.contains(pt)))
+    ui.ctx().input(|i| {
+        i.pointer.any_pressed()
+            && i.pointer
+                .interact_pos()
+                .is_some_and(|pt| panel_rect.contains(pt))
+    })
 }
 
 fn panel_tab_bar<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
@@ -5422,7 +5889,12 @@ fn nle_section(ui: &mut egui::Ui, title: &str) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
     ui.painter()
         .rect_filled(rect, CornerRadius::same(2), p.panel_header);
-    disclosure(ui.painter(), pos2(rect.left() + 11.0, rect.center().y), true, p.text_soft);
+    disclosure(
+        ui.painter(),
+        pos2(rect.left() + 11.0, rect.center().y),
+        true,
+        p.text_soft,
+    );
     ui.painter().text(
         pos2(rect.left() + 20.0, rect.center().y),
         Align2::LEFT_CENTER,
@@ -5432,7 +5904,10 @@ fn nle_section(ui: &mut egui::Ui, title: &str) {
     );
     icons::paint(
         ui.painter(),
-        Rect::from_center_size(pos2(rect.right() - 12.0, rect.center().y), Vec2::splat(11.5)),
+        Rect::from_center_size(
+            pos2(rect.right() - 12.0, rect.center().y),
+            Vec2::splat(11.5),
+        ),
         Icon::Stopwatch,
         p.muted_dim,
     );
@@ -5442,9 +5917,17 @@ fn nle_section(ui: &mut egui::Ui, title: &str) {
 /// A small open (▾) or closed (▸) triangle centred on `center`.
 fn disclosure(painter: &egui::Painter, center: egui::Pos2, open: bool, color: Color32) {
     let points = if open {
-        vec![center + vec2(-4.0, -2.5), center + vec2(4.0, -2.5), center + vec2(0.0, 3.0)]
+        vec![
+            center + vec2(-4.0, -2.5),
+            center + vec2(4.0, -2.5),
+            center + vec2(0.0, 3.0),
+        ]
     } else {
-        vec![center + vec2(-2.5, -4.0), center + vec2(3.0, 0.0), center + vec2(-2.5, 4.0)]
+        vec![
+            center + vec2(-2.5, -4.0),
+            center + vec2(3.0, 0.0),
+            center + vec2(-2.5, 4.0),
+        ]
     };
     painter.add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
 }
@@ -5559,14 +6042,19 @@ fn text_button(ui: &mut egui::Ui, text: &str, tooltip: &str) -> egui::Response {
     let p = pal();
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
     if resp.hovered() && ui.is_enabled() {
-        ui.painter().rect_filled(rect, CornerRadius::same(3), p.surface_hover);
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(3), p.surface_hover);
     }
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
         text,
         FontId::new(14.0, theme::bold()),
-        if ui.is_enabled() { p.text_soft } else { p.muted_dim },
+        if ui.is_enabled() {
+            p.text_soft
+        } else {
+            p.muted_dim
+        },
     );
     resp.on_hover_text(tooltip)
 }
@@ -5637,9 +6125,18 @@ fn track_chip_btn(ui: &mut egui::Ui, label: &str, tooltip: &str, accent: bool) -
     } else {
         p.surface
     };
-    let border = if hovered && accent { p.accent } else { p.border };
-    ui.painter()
-        .rect(rect, CornerRadius::same(2), fill, Stroke::new(1.0, border), StrokeKind::Inside);
+    let border = if hovered && accent {
+        p.accent
+    } else {
+        p.border
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(2),
+        fill,
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
@@ -5653,7 +6150,12 @@ fn track_chip_btn(ui: &mut egui::Ui, label: &str, tooltip: &str, accent: bool) -
     resp.on_hover_text(tooltip)
 }
 
-fn pill_choice(ui: &mut egui::Ui, label: &str, active: bool, active_color: Color32) -> egui::Response {
+fn pill_choice(
+    ui: &mut egui::Ui,
+    label: &str,
+    active: bool,
+    active_color: Color32,
+) -> egui::Response {
     let p = pal();
     let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 20.0), Sense::click());
     let hovered = resp.hovered();
@@ -5747,10 +6249,10 @@ mod tests {
     fn non_overlapping_start_pushes_past_same_track_clip() {
         let mut ed = Editor::new(&egui::Context::default());
         ed.clips = vec![Clip::new(1, 0, 0.0, 4.0, 2.0)];
-        let t = ed.non_overlapping_start(0, 0, false, 3.0, 2.0, 2);
+        let t = ed.non_overlapping_start(0, 0, true, false, 3.0, 2.0, 2);
         assert!((t - 6.0).abs() < 1e-9);
         // On V2 (v_track=1), 3.0 does not overlap V1 and stays at 3.0
-        let t_v2 = ed.non_overlapping_start(1, 1, false, 3.0, 2.0, 2);
+        let t_v2 = ed.non_overlapping_start(1, 1, true, false, 3.0, 2.0, 2);
         assert!((t_v2 - 3.0).abs() < 1e-9);
     }
 
@@ -5772,7 +6274,10 @@ mod tests {
         clip.vfx.scale.set_key(0.0, 100.0);
         clip.vfx.scale.set_key(4.0, 200.0);
         let (left, right) = split_clip(&clip, 1.0, 2);
-        assert_eq!((left.start, left.end, right.start, right.end), (0.0, 1.0, 1.0, 4.0));
+        assert_eq!(
+            (left.start, left.end, right.start, right.end),
+            (0.0, 1.0, 1.0, 4.0)
+        );
         assert!((right.timeline_start - 1.0).abs() < 1e-9);
         assert_eq!(left.vfx.fade_out, 0.0);
         assert_eq!(right.vfx.fade_in, 0.0);
@@ -5788,7 +6293,10 @@ mod tests {
         let v2 = r#"{"version":2,"sources":["a.mp4"],"clips":[{"source":0,"start":1.0,"end":3.0,"timeline_start":0.5,"v_track":1,"a_track":0,"volume":0.5,"muted":false}],"video_tracks":2,"audio_tracks":2}"#;
         let file: ProjectFile = serde_json::from_str(v2).unwrap();
         let clip = &file.clips[0];
-        assert_eq!((clip.speed, clip.video_on, clip.audio_on), (1.0, true, true));
+        assert_eq!(
+            (clip.speed, clip.video_on, clip.audio_on),
+            (1.0, true, true)
+        );
         assert!(clip.vfx.is_default() && clip.transition_in.is_none());
         assert!(file.markers.is_empty() && file.sequence.is_none());
 
@@ -5809,8 +6317,32 @@ mod tests {
     }
 
     #[test]
+    fn titles_round_trip_through_project_files() {
+        let ctx = egui::Context::default();
+        let mut ed = Editor::new(&ctx);
+        ed.add_generated(Generated::Title(title::Template::LowerThird.spec()));
+        ed.add_generated(Generated::Color([1, 2, 3]));
+        assert_eq!(ed.clips.len(), 2);
+        // The matte overlaps the title, so it goes on the next track up.
+        assert_eq!((ed.clips[0].v_track, ed.clips[1].v_track), (0, 1));
+        let source = &ed.sources[0];
+        assert!(source.path.is_file(), "title rendered to {:?}", source.path);
+        assert_eq!(source.info.as_ref().map(|i| (i.width, i.height)), Some((1920, 1080)));
+
+        let file = ed.project_file();
+        assert!(matches!(file.generated.first(), Some(Some(Generated::Title(_)))));
+        let text = serde_json::to_string(&file).unwrap();
+        let back: ProjectFile = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.generated.len(), 2);
+        assert!(matches!(back.generated[1], Some(Generated::Color([1, 2, 3]))));
+    }
+
+    #[test]
     fn workspace_layout_preserves_user_split_ratios() {
-        let workspace = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0 + SPLITTER_GAP, 720.0 + SPLITTER_GAP));
+        let workspace = Rect::from_min_size(
+            pos2(0.0, 0.0),
+            vec2(1280.0 + SPLITTER_GAP, 720.0 + SPLITTER_GAP),
+        );
         let layout = compute_workspace_rects(workspace, 0.40, 0.25, 0.20);
         assert!((layout.inspector.width() - 320.0).abs() < 1e-3);
         assert!((layout.program.width() - 960.0).abs() < 1e-3);

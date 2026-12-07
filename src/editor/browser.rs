@@ -1,6 +1,9 @@
 //! The Effects and Markers tabs of the Project panel.
 
-use egui::{pos2, vec2, Align, Align2, CornerRadius, FontId, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
+use egui::{
+    pos2, vec2, Align, Align2, CornerRadius, FontId, Rect, RichText, Sense, Stroke, StrokeKind,
+    Vec2,
+};
 
 use super::fx::{Effect, EffectKind, Look, Transition, TransitionKind};
 use super::{fmt_timecode, Clip, Editor, MarkerColor};
@@ -70,7 +73,9 @@ impl BrowserItem {
         match self {
             BrowserItem::Transition(kind) => {
                 let transition = Some(Transition {
-                    duration: Transition::DEFAULT_DURATION.min(clip.len() as f32 * 0.5).max(0.1),
+                    duration: Transition::DEFAULT_DURATION
+                        .min(clip.len() as f32 * 0.5)
+                        .max(0.1),
                     ..Transition::new(kind)
                 });
                 if at_end {
@@ -100,7 +105,9 @@ impl BrowserItem {
                         clip.afx.fade_in = d;
                         clip.afx.fade_out = d;
                     }
-                    AudioPreset::MonoFromLeft => clip.afx.channels = super::fx::Channels::LeftToBoth,
+                    AudioPreset::MonoFromLeft => {
+                        clip.afx.channels = super::fx::Channels::LeftToBoth
+                    }
                 }
                 format!("{} applied", preset.label())
             }
@@ -120,9 +127,18 @@ fn group_header(ui: &mut egui::Ui, id: &str, title: &str, count: usize, force_op
     ui.painter().rect_filled(
         rect,
         CornerRadius::same(3),
-        if resp.hovered() { p.surface_hover } else { p.panel_header },
+        if resp.hovered() {
+            p.surface_hover
+        } else {
+            p.panel_header
+        },
     );
-    super::disclosure(ui.painter(), pos2(rect.left() + 11.0, rect.center().y), open, p.text_soft);
+    super::disclosure(
+        ui.painter(),
+        pos2(rect.left() + 11.0, rect.center().y),
+        open,
+        p.text_soft,
+    );
     ui.painter().text(
         pos2(rect.left() + 21.0, rect.center().y),
         Align2::LEFT_CENTER,
@@ -181,7 +197,10 @@ impl Editor {
             (
                 "effects",
                 "Video Effects",
-                EffectKind::ALL.iter().map(|k| BrowserItem::Effect(*k)).collect(),
+                EffectKind::ALL
+                    .iter()
+                    .map(|k| BrowserItem::Effect(*k))
+                    .collect(),
             ),
             (
                 "looks",
@@ -195,7 +214,10 @@ impl Editor {
             (
                 "audio",
                 "Audio",
-                AudioPreset::ALL.iter().map(|a| BrowserItem::Audio(*a)).collect(),
+                AudioPreset::ALL
+                    .iter()
+                    .map(|a| BrowserItem::Audio(*a))
+                    .collect(),
             ),
         ];
 
@@ -219,8 +241,10 @@ impl Editor {
                         let row_id = ui.scope_id().with(("browser-item", item.label(), id));
                         let response = ui
                             .dnd_drag_source(row_id, item, |ui| {
-                                let (rect, _) =
-                                    ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+                                let (rect, _) = ui.allocate_exact_size(
+                                    vec2(ui.available_width(), 24.0),
+                                    Sense::hover(),
+                                );
                                 let hovered = ui.rect_contains_pointer(rect);
                                 if hovered {
                                     ui.painter().rect(
@@ -233,7 +257,10 @@ impl Editor {
                                 }
                                 icons::paint(
                                     ui.painter(),
-                                    Rect::from_center_size(pos2(rect.left() + 14.0, rect.center().y), Vec2::splat(12.0)),
+                                    Rect::from_center_size(
+                                        pos2(rect.left() + 14.0, rect.center().y),
+                                        Vec2::splat(12.0),
+                                    ),
                                     item.icon(),
                                     p.muted,
                                 );
@@ -302,9 +329,11 @@ impl Editor {
         ui.add_space(6.0);
         if self.markers.is_empty() {
             ui.label(
-                RichText::new("No markers yet. Press M on the timeline to add one at the playhead.")
-                    .size(11.5)
-                    .color(p.muted_dim),
+                RichText::new(
+                    "No markers yet. Press M on the timeline to add one at the playhead.",
+                )
+                .size(11.5)
+                .color(p.muted_dim),
             );
             return;
         }
@@ -324,20 +353,29 @@ impl Editor {
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 let color = marker.color.color();
-                                let (dot, dot_resp) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
+                                let (dot, dot_resp) =
+                                    ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
                                 ui.painter().circle_filled(dot.center(), 5.5, color);
                                 egui::Popup::menu(&dot_resp).show(|ui| {
                                     for c in MarkerColor::ALL {
-                                        if ui.selectable_label(marker.color == c, c.label()).clicked() {
+                                        if ui
+                                            .selectable_label(marker.color == c, c.label())
+                                            .clicked()
+                                        {
                                             marker.color = c;
                                             changed = true;
                                         }
                                     }
                                 });
                                 if ui
-                                    .add(egui::Button::new(
-                                        RichText::new(fmt_timecode(marker.t)).font(FontId::monospace(11.0)).color(p.timecode),
-                                    ).frame(false))
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(fmt_timecode(marker.t))
+                                                .font(FontId::monospace(11.0))
+                                                .color(p.timecode),
+                                        )
+                                        .frame(false),
+                                    )
                                     .on_hover_text("Go to marker")
                                     .clicked()
                                 {
@@ -345,7 +383,10 @@ impl Editor {
                                 }
                                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                                     if ui
-                                        .add(egui::Button::new(RichText::new("✕").size(10.0)).frame(false))
+                                        .add(
+                                            egui::Button::new(RichText::new("✕").size(10.0))
+                                                .frame(false),
+                                        )
                                         .on_hover_text("Delete marker")
                                         .clicked()
                                     {

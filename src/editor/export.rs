@@ -160,7 +160,10 @@ impl ExportFormat {
     }
 
     pub fn has_video(self) -> bool {
-        !matches!(self, ExportFormat::Mp3 | ExportFormat::Wav | ExportFormat::M4a)
+        !matches!(
+            self,
+            ExportFormat::Mp3 | ExportFormat::Wav | ExportFormat::M4a
+        )
     }
 
     pub fn has_audio(self) -> bool {
@@ -168,14 +171,29 @@ impl ExportFormat {
     }
 
     /// Picks the encoders for this format from what FFmpeg offers.
-    fn encoders(self, available: &[String]) -> Option<(Option<&'static str>, Option<&'static str>)> {
+    fn encoders(
+        self,
+        available: &[String],
+    ) -> Option<(Option<&'static str>, Option<&'static str>)> {
         let has = |name: &str| available.iter().any(|a| a == name);
         let pick = |names: &[&'static str]| names.iter().copied().find(|n| has(n));
         Some(match self {
-            ExportFormat::H264 => (Some(tools::pick_encoder(Codec::H264, available)?), Some("aac")),
-            ExportFormat::Hevc => (Some(tools::pick_encoder(Codec::Hevc, available)?), Some("aac")),
-            ExportFormat::ProRes => (Some(pick(&["prores_ks", "prores_videotoolbox", "prores"])?), Some("pcm_s16le")),
-            ExportFormat::WebM => (Some(pick(&["libvpx-vp9"])?), Some(pick(&["libopus", "libvorbis"])?)),
+            ExportFormat::H264 => (
+                Some(tools::pick_encoder(Codec::H264, available)?),
+                Some("aac"),
+            ),
+            ExportFormat::Hevc => (
+                Some(tools::pick_encoder(Codec::Hevc, available)?),
+                Some("aac"),
+            ),
+            ExportFormat::ProRes => (
+                Some(pick(&["prores_ks", "prores_videotoolbox", "prores"])?),
+                Some("pcm_s16le"),
+            ),
+            ExportFormat::WebM => (
+                Some(pick(&["libvpx-vp9"])?),
+                Some(pick(&["libopus", "libvorbis"])?),
+            ),
             ExportFormat::Gif => (Some(pick(&["gif"])?), None),
             ExportFormat::Mp3 => (None, Some(pick(&["libmp3lame"])?)),
             ExportFormat::Wav => (None, Some("pcm_s16le")),
@@ -248,9 +266,15 @@ impl ExportJob {
         if let Some(encoder) = video_encoder {
             match self.format {
                 ExportFormat::H264 | ExportFormat::Hevc => {
-                    let bitrate = (self.width as f64 * self.height as f64 * fps as f64 * self.quality.bpp())
-                        .clamp(1_500_000.0, 240_000_000.0) as u32;
-                    args.extend(tools::encoder_args(encoder, bitrate, fps, Some(self.quality.crf())));
+                    let bitrate =
+                        (self.width as f64 * self.height as f64 * fps as f64 * self.quality.bpp())
+                            .clamp(1_500_000.0, 240_000_000.0) as u32;
+                    args.extend(tools::encoder_args(
+                        encoder,
+                        bitrate,
+                        fps,
+                        Some(self.quality.crf()),
+                    ));
                     args.extend(["-pix_fmt".into(), "yuv420p".into()]);
                     if self.format == ExportFormat::Hevc {
                         // Lets Apple players recognise the stream.
@@ -260,7 +284,12 @@ impl ExportJob {
                 ExportFormat::ProRes => {
                     args.extend(["-c:v".into(), encoder.into()]);
                     if encoder == "prores_ks" {
-                        args.extend(["-profile:v".into(), "3".into(), "-vendor".into(), "apl0".into()]);
+                        args.extend([
+                            "-profile:v".into(),
+                            "3".into(),
+                            "-vendor".into(),
+                            "apl0".into(),
+                        ]);
                     }
                     args.extend(["-pix_fmt".into(), "yuv422p10le".into()]);
                 }
@@ -284,7 +313,9 @@ impl ExportJob {
                     .iter()
                     .map(|s| s.to_string()),
                 ),
-                ExportFormat::Gif => args.extend(["-c:v".into(), "gif".into(), "-loop".into(), "0".into()]),
+                ExportFormat::Gif => {
+                    args.extend(["-c:v".into(), "gif".into(), "-loop".into(), "0".into()])
+                }
                 ExportFormat::Mp3 | ExportFormat::Wav | ExportFormat::M4a => {}
             }
         }
@@ -298,7 +329,10 @@ impl ExportJob {
             }
             args.extend(["-ar".into(), "48000".into()]);
         }
-        if matches!(self.format, ExportFormat::H264 | ExportFormat::Hevc | ExportFormat::ProRes | ExportFormat::M4a) {
+        if matches!(
+            self.format,
+            ExportFormat::H264 | ExportFormat::Hevc | ExportFormat::ProRes | ExportFormat::M4a
+        ) {
             args.extend(["-movflags".into(), "+faststart".into()]);
         }
         args.extend(
@@ -328,7 +362,8 @@ impl ExportHandle {
     /// Estimated seconds left, once there is enough progress to tell.
     pub fn remaining(&self) -> Option<f64> {
         let fraction = self.fraction() as f64;
-        (fraction > 0.03).then(|| self.started.elapsed().as_secs_f64() * (1.0 - fraction) / fraction)
+        (fraction > 0.03)
+            .then(|| self.started.elapsed().as_secs_f64() * (1.0 - fraction) / fraction)
     }
 
     pub fn cancel(&self) {
@@ -493,7 +528,10 @@ mod tests {
 
     fn job(format: ExportFormat) -> ExportJob {
         let timeline = Timeline {
-            clips: vec![clip("a.mp4", 1.0, 3.5, 0.0, 0), clip("b.mp4", 0.0, 2.0, 2.5, 1)],
+            clips: vec![
+                clip("a.mp4", 1.0, 3.5, 0.0, 0),
+                clip("b.mp4", 0.0, 2.0, 2.5, 1),
+            ],
             size: (1280, 720),
             fps: 30,
             fill: false,
@@ -545,8 +583,25 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let src = dir.join("src.mp4");
         assert!(Command::new(&ffmpeg)
-            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=3"])
-            .args(["-f", "lavfi", "-i", "sine=f=440:d=3", "-shortest", "-pix_fmt", "yuv420p"])
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=320x180:r=30:d=3"
+            ])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=f=440:d=3",
+                "-shortest",
+                "-pix_fmt",
+                "yuv420p"
+            ])
             .arg(&src)
             .status()
             .unwrap()
@@ -559,7 +614,9 @@ mod tests {
         b.start = 1.5;
         b.end = 3.0;
         b.timeline_start = 1.5;
-        b.transition_in = Some(crate::editor::fx::Transition::new(crate::editor::fx::TransitionKind::CrossDissolve));
+        b.transition_in = Some(crate::editor::fx::Transition::new(
+            crate::editor::fx::TransitionKind::CrossDissolve,
+        ));
         b.afx.enhance_voice();
         let timeline = Timeline {
             clips: vec![a, b],
@@ -584,7 +641,10 @@ mod tests {
             let result = handle.done.recv().unwrap();
             assert!(result.is_ok(), "{format:?}: {result:?}");
             let info = crate::editor::media::probe_any(&output);
-            assert!(info.is_some_and(|d| (d - 3.0).abs() < 0.25), "{format:?}: duration {info:?}");
+            assert!(
+                info.is_some_and(|d| (d - 3.0).abs() < 0.25),
+                "{format:?}: duration {info:?}"
+            );
         }
         let frame = dir.join("frame.png");
         export_frame(&timeline, 1.5, (320, 180), &frame).unwrap();

@@ -24,7 +24,13 @@ pub enum Ease {
 }
 
 impl Ease {
-    pub const ALL: [Ease; 5] = [Ease::Linear, Ease::Smooth, Ease::EaseIn, Ease::EaseOut, Ease::Hold];
+    pub const ALL: [Ease; 5] = [
+        Ease::Linear,
+        Ease::Smooth,
+        Ease::EaseIn,
+        Ease::EaseOut,
+        Ease::Hold,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -131,7 +137,11 @@ impl Anim {
             );
             out = format!("if(lt({time},{}),{segment},{out})", num(b.t as f64));
         }
-        format!("if(lt({time},{}),{},{out})", num(keys[0].t as f64), num(keys[0].v as f64))
+        format!(
+            "if(lt({time},{}),{},{out})",
+            num(keys[0].t as f64),
+            num(keys[0].v as f64)
+        )
     }
 
     /// Adds or replaces the keyframe at `t` (seconds into the clip).
@@ -250,7 +260,9 @@ impl Look {
             Look::Warm => "colorbalance=rs=.08:gs=.02:bs=-.08:rm=.06:bm=-.06:rh=.04:bh=-.04",
             Look::Cool => "colorbalance=rs=-.06:bs=.08:rm=-.05:bm=.07:rh=-.03:bh=.05",
             Look::Vintage => "curves=preset=vintage",
-            Look::TealOrange => "colorbalance=rs=-.12:gs=.02:bs=.14:rm=.02:rh=.14:gh=.04:bh=-.12,eq=saturation=1.15",
+            Look::TealOrange => {
+                "colorbalance=rs=-.12:gs=.02:bs=.14:rm=.02:rh=.14:gh=.04:bh=-.12,eq=saturation=1.15"
+            }
             Look::Faded => "curves=m='0/0.12 0.5/0.52 1/0.9',eq=saturation=0.8",
             Look::Vivid => "eq=saturation=1.45:contrast=1.08",
             Look::Noir => "hue=s=0,curves=m='0/0 0.3/0.18 0.7/0.82 1/1'",
@@ -306,10 +318,12 @@ impl Default for ColorFx {
 
 impl ColorFx {
     pub fn is_neutral(&self) -> bool {
-        *self == ColorFx {
-            look_amount: self.look_amount,
-            ..ColorFx::default()
-        } && (self.look == Look::None || self.look_amount <= 0.0)
+        *self
+            == ColorFx {
+                look_amount: self.look_amount,
+                ..ColorFx::default()
+            }
+            && (self.look == Look::None || self.look_amount <= 0.0)
     }
 
     fn filters(&self, out: &mut Vec<String>) {
@@ -415,7 +429,13 @@ pub struct ParamSpec {
     pub suffix: &'static str,
 }
 
-const fn param(label: &'static str, min: f32, max: f32, default: f32, suffix: &'static str) -> ParamSpec {
+const fn param(
+    label: &'static str,
+    min: f32,
+    max: f32,
+    default: f32,
+    suffix: &'static str,
+) -> ParamSpec {
     ParamSpec {
         label,
         min,
@@ -460,12 +480,15 @@ impl EffectKind {
 
     pub fn category(self) -> &'static str {
         match self {
-            EffectKind::GaussianBlur | EffectKind::Sharpen | EffectKind::Denoise => "Blur & Sharpen",
+            EffectKind::GaussianBlur | EffectKind::Sharpen | EffectKind::Denoise => {
+                "Blur & Sharpen"
+            }
             EffectKind::Vignette | EffectKind::Glow | EffectKind::FilmGrain => "Stylize",
             EffectKind::ChromaKey => "Keying",
-            EffectKind::Pixelate | EffectKind::Posterize | EffectKind::EdgeDetect | EffectKind::Invert => {
-                "Stylize"
-            }
+            EffectKind::Pixelate
+            | EffectKind::Posterize
+            | EffectKind::EdgeDetect
+            | EffectKind::Invert => "Stylize",
             EffectKind::MirrorHorizontal => "Transform",
         }
     }
@@ -893,7 +916,9 @@ impl TransitionKind {
             | TransitionKind::Radial
             | TransitionKind::BarnDoorOpen
             | TransitionKind::BarnDoorClose => "Iris",
-            TransitionKind::ZoomIn | TransitionKind::Pixelize | TransitionKind::Distance => "Stylize",
+            TransitionKind::ZoomIn | TransitionKind::Pixelize | TransitionKind::Distance => {
+                "Stylize"
+            }
         }
     }
 
@@ -1050,7 +1075,10 @@ pub fn video_chain(fx: &VideoFx, geo: &ClipGeometry, local: &str) -> (Vec<String
         ));
     }
     if fx.fade_in > 0.0 {
-        chain.push(format!("fade=t=in:st=0:d={}:alpha=1", num(fx.fade_in as f64)));
+        chain.push(format!(
+            "fade=t=in:st=0:d={}:alpha=1",
+            num(fx.fade_in as f64)
+        ));
     }
     if fx.fade_out > 0.0 {
         let d = (fx.fade_out as f64).min(geo.len);
@@ -1106,7 +1134,10 @@ pub fn audio_chain(fx: &AudioFx, volume: f32, len: f64) -> Vec<String> {
         chain.push(format!("bass=g={}:f=120", num(fx.eq_low as f64)));
     }
     if fx.eq_mid.abs() > 0.01 {
-        chain.push(format!("equalizer=f=2500:t=q:w=1:g={}", num(fx.eq_mid as f64)));
+        chain.push(format!(
+            "equalizer=f=2500:t=q:w=1:g={}",
+            num(fx.eq_mid as f64)
+        ));
     }
     if fx.eq_high.abs() > 0.01 {
         chain.push(format!("treble=g={}:f=8000", num(fx.eq_high as f64)));
@@ -1131,7 +1162,11 @@ pub fn audio_chain(fx: &AudioFx, volume: f32, len: f64) -> Vec<String> {
     }
     if fx.pan.abs() > 0.01 {
         let p = (fx.pan as f64).clamp(-1.0, 1.0);
-        let (l, r) = if p > 0.0 { (1.0 - p, 1.0) } else { (1.0, 1.0 + p) };
+        let (l, r) = if p > 0.0 {
+            (1.0 - p, 1.0)
+        } else {
+            (1.0, 1.0 + p)
+        };
         chain.push(format!("pan=stereo|c0={}*c0|c1={}*c1", num(l), num(r)));
     }
     if fx.fade_in > 0.0 {
@@ -1139,7 +1174,11 @@ pub fn audio_chain(fx: &AudioFx, volume: f32, len: f64) -> Vec<String> {
     }
     if fx.fade_out > 0.0 {
         let d = (fx.fade_out as f64).min(len);
-        chain.push(format!("afade=t=out:st={}:d={}", num((len - d).max(0.0)), num(d)));
+        chain.push(format!(
+            "afade=t=out:st={}:d={}",
+            num((len - d).max(0.0)),
+            num(d)
+        ));
     }
     chain
 }
