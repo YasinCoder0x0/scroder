@@ -49,42 +49,61 @@ def squircle_distance(px: float, py: float, size: float) -> float:
     return ((nx ** 5 + ny ** 5) ** 0.2 - 1.0) * half
 
 
-def arc_distance(px, py, cx, cy, radius, start, end):
-    """Distance to a circular arc covering `start`..`end` degrees (clockwise
-    on screen, y pointing down), with round ends."""
-    angle = math.degrees(math.atan2(py - cy, px - cx))
-    span = (end - start) % 360
-    if (angle - start) % 360 <= span:
-        return abs(math.hypot(px - cx, py - cy) - radius)
-    ends = [
-        (cx + radius * math.cos(math.radians(a)), cy + radius * math.sin(math.radians(a)))
-        for a in (start, end)
+def seg_dist(px, py, ax, ay, bx, by):
+    vx, vy = bx - ax, by - ay
+    t = max(0.0, min(1.0, ((px - ax) * vx + (py - ay) * vy) / (vx * vx + vy * vy)))
+    return math.hypot(px - (ax + vx * t), py - (ay + vy * t))
+
+
+def polygon_distance(px, py, pts):
+    """Signed distance to a polygon (negative inside)."""
+    inside = False
+    nearest = float("inf")
+    for i, (ax, ay) in enumerate(pts):
+        bx, by = pts[(i + 1) % len(pts)]
+        nearest = min(nearest, seg_dist(px, py, ax, ay, bx, by))
+        if (ay > py) != (by > py) and px < ax + (py - ay) * (bx - ax) / (by - ay):
+            inside = not inside
+    return -nearest if inside else nearest
+
+
+def s_outline(size: float):
+    """The bold S: straight strokes with crisp inner corners, chamfered outer
+    corners and short hooks on both ends that turn back toward the center.
+    Coordinates are fractions of the icon, y pointing down."""
+    left, right, top, bottom = 0.27, 0.73, 0.19, 0.81
+    stroke, chamfer, hook = 0.145, 0.07, 0.045
+    mid_top, mid_bottom = 0.5 - stroke / 2, 0.5 + stroke / 2
+    pts = [
+        (right - chamfer, top),
+        (left + chamfer, top),
+        (left, top + chamfer),
+        (left, mid_bottom),
+        (right - stroke, mid_bottom),
+        (right - stroke, bottom - stroke),
+        (left + stroke, bottom - stroke),
+        (left + stroke, bottom - stroke - hook),
+        (left, bottom - stroke - hook),
+        (left, bottom - chamfer),
+        (left + chamfer, bottom),
+        (right - chamfer, bottom),
+        (right, bottom - chamfer),
+        (right, mid_top),
+        (left + stroke, mid_top),
+        (left + stroke, top + stroke),
+        (right - stroke, top + stroke),
+        (right - stroke, top + stroke + hook),
+        (right, top + stroke + hook),
+        (right, top + chamfer),
     ]
-    return min(math.hypot(px - ex, py - ey) for ex, ey in ends)
+    return [(x * size, y * size) for x, y in pts]
 
 
 def render_hires(size: int, ss: int = 1):
-    """Returns straight-alpha RGBA tuples at size*ss resolution.
-
-    The mark is a rounded "S" built from two arcs. Its upper stroke stops
-    short and finishes in a separate dot, so the S doubles as a recording
-    indicator. At taskbar sizes the S is drawn whole and bolder.
-    """
+    """Returns straight-alpha RGBA tuples at size*ss resolution: a bold,
+    sharp-edged white S on the green rounded square."""
     hi = size * ss
-    c = hi * 0.5
-    tiny = size <= 24
-    radius = hi * (0.142 if tiny else 0.15)
-    stroke = hi * (0.14 if tiny else 0.105)
-    upper = (c, c - radius)
-    lower = (c, c + radius)
-    # The upper arc runs from the middle of the S (90 degrees) over the top;
-    # the lower arc from the middle round to the bottom-left end.
-    upper_end = 330 if tiny else 285
-    dot = (
-        upper[0] + radius * math.cos(math.radians(-20)),
-        upper[1] + radius * math.sin(math.radians(-20)),
-    )
-    dot_r = stroke * 0.62
+    outline = s_outline(hi)
 
     pixels = []
     for y in range(hi):
@@ -98,15 +117,7 @@ def render_hires(size: int, ss: int = 1):
             col = mix(PRIMARY_LIGHT, PRIMARY, t * 1.6) if t < 0.5 else mix(PRIMARY, PRIMARY_DEEP, (t - 0.5) * 2.0)
             glow = max(0.0, 1.0 - math.hypot(px / hi - 0.3, py / hi - 0.15) * 2.2)
             col = mix(col, WHITE, glow * 0.10)
-
-            d = min(
-                arc_distance(px, py, *upper, radius, 90, upper_end),
-                arc_distance(px, py, *lower, radius, 270, 150),
-            )
-            ink = coverage(d - stroke * 0.5)
-            if not tiny:
-                ink = max(ink, coverage(math.hypot(px - dot[0], py - dot[1]) - dot_r))
-            col = mix(col, WHITE, ink)
+            col = mix(col, WHITE, coverage(polygon_distance(px, py, outline)))
 
             r, g, b = (int(round(v)) for v in col)
             pixels.append((r, g, b, int(round(bg * 255))))
