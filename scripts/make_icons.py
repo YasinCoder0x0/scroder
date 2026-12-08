@@ -25,6 +25,7 @@ PRIMARY = (66, 160, 70)        # #42A046
 PRIMARY_LIGHT = (96, 182, 86)
 PRIMARY_DEEP = (44, 132, 58)
 WHITE = (255, 255, 255)
+RECORD_RED = (229, 72, 77)  # the record button red used in the app
 
 
 def lerp(a: float, b: float, t: float) -> float:
@@ -67,43 +68,40 @@ def polygon_distance(px, py, pts):
     return -nearest if inside else nearest
 
 
-def s_outline(size: float):
-    """The bold S: straight strokes with crisp inner corners, chamfered outer
-    corners and short hooks on both ends that turn back toward the center.
-    Coordinates are fractions of the icon, y pointing down."""
+def s_pieces(size: float):
+    """The two halves of the bold S, with its middle stroke left out for the
+    record light: the top bar running down the left side, and the right side
+    running into the bottom bar. Straight strokes, crisp inner corners,
+    chamfered outer corners and short hooks on both ends. Coordinates are
+    fractions of the icon, y pointing down."""
     left, right, top, bottom = 0.27, 0.73, 0.19, 0.81
     stroke, chamfer, hook = 0.145, 0.07, 0.045
-    mid_top, mid_bottom = 0.5 - stroke / 2, 0.5 + stroke / 2
-    pts = [
+    upper = [
         (right - chamfer, top),
         (left + chamfer, top),
         (left, top + chamfer),
-        (left, mid_bottom),
-        (right - stroke, mid_bottom),
-        (right - stroke, bottom - stroke),
-        (left + stroke, bottom - stroke),
-        (left + stroke, bottom - stroke - hook),
-        (left, bottom - stroke - hook),
-        (left, bottom - chamfer),
-        (left + chamfer, bottom),
-        (right - chamfer, bottom),
-        (right, bottom - chamfer),
-        (right, mid_top),
-        (left + stroke, mid_top),
+        (left, 0.5),
+        (left + stroke, 0.5),
         (left + stroke, top + stroke),
         (right - stroke, top + stroke),
         (right - stroke, top + stroke + hook),
         (right, top + stroke + hook),
         (right, top + chamfer),
     ]
-    return [(x * size, y * size) for x, y in pts]
+    # The lower half is the upper half turned half a circle.
+    lower = [(1.0 - x, 1.0 - y) for x, y in upper]
+    return [[(x * size, y * size) for x, y in piece] for piece in (upper, lower)]
 
 
 def render_hires(size: int, ss: int = 1):
     """Returns straight-alpha RGBA tuples at size*ss resolution: a bold,
-    sharp-edged white S on the green rounded square."""
+    sharp-edged white S on the green rounded square, with a red record light
+    in a white ring where its middle stroke would be."""
     hi = size * ss
-    outline = s_outline(hi)
+    pieces = s_pieces(hi)
+    center = hi * 0.5
+    dot = hi * 0.072
+    ring = hi * 0.022
 
     pixels = []
     for y in range(hi):
@@ -117,7 +115,11 @@ def render_hires(size: int, ss: int = 1):
             col = mix(PRIMARY_LIGHT, PRIMARY, t * 1.6) if t < 0.5 else mix(PRIMARY, PRIMARY_DEEP, (t - 0.5) * 2.0)
             glow = max(0.0, 1.0 - math.hypot(px / hi - 0.3, py / hi - 0.15) * 2.2)
             col = mix(col, WHITE, glow * 0.10)
-            col = mix(col, WHITE, coverage(polygon_distance(px, py, outline)))
+            letter = min(polygon_distance(px, py, piece) for piece in pieces)
+            col = mix(col, WHITE, coverage(letter))
+            d = math.hypot(px - center, py - center)
+            col = mix(col, WHITE, coverage(d - dot - ring))
+            col = mix(col, RECORD_RED, coverage(d - dot))
 
             r, g, b = (int(round(v)) for v in col)
             pixels.append((r, g, b, int(round(bg * 255))))

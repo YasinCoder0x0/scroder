@@ -5402,9 +5402,13 @@ mod tests {
             assert!(got.abs_diff(want) <= 3, "icon {px:?} vs brand {brand:?}");
         }
         assert_eq!(px[3], 255);
-        // The letter is white: the middle of the S.
-        let off = (128 * 256 + 128) * 4;
+        // The letter is white: the middle of its top bar.
+        let off = (60 * 256 + 128) * 4;
         assert!(rgba[off..off + 3].iter().all(|v| *v > 240));
+        // The record light sits where the S's middle stroke would be.
+        let off = (128 * 256 + 128) * 4;
+        let (r, g, b) = (rgba[off], rgba[off + 1], rgba[off + 2]);
+        assert!(r > 200 && g < 100 && b < 100, "center {r},{g},{b}");
     }
 
     #[test]
