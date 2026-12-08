@@ -25,5 +25,10 @@
     <category>Video</category>
     <category>AudioVideoEditing</category>
   </categories>
+  <url type="homepage">https://github.com/YasinCoder0x0/scroder</url>
+  <url type="bugtracker">https://github.com/YasinCoder0x0/scroder/issues</url>
   <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-12-08"/>
+  </releases>
 </component>
