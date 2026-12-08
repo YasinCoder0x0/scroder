@@ -5402,8 +5402,8 @@ mod tests {
             assert!(got.abs_diff(want) <= 3, "icon {px:?} vs brand {brand:?}");
         }
         assert_eq!(px[3], 255);
-        // The letter is white: a point on the left side of the C ring.
-        let off = (128 * 256 + 61) * 4;
+        // The letter is white: the middle of the S.
+        let off = (128 * 256 + 128) * 4;
         assert!(rgba[off..off + 3].iter().all(|v| *v > 240));
     }
 

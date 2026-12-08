@@ -41,12 +41,6 @@ def coverage(distance: float) -> float:
     return max(0.0, min(1.0, 0.5 - distance))
 
 
-def seg_dist(px, py, ax, ay, bx, by):
-    vx, vy = bx - ax, by - ay
-    t = max(0.0, min(1.0, ((px - ax) * vx + (py - ay) * vy) / (vx * vx + vy * vy)))
-    return math.hypot(px - (ax + vx * t), py - (ay + vy * t))
-
-
 def squircle_distance(px: float, py: float, size: float) -> float:
     """Approximate signed distance to the superellipse |x|^5 + |y|^5 = 1."""
     half = size * 0.5 * 0.94
@@ -55,50 +49,42 @@ def squircle_distance(px: float, py: float, size: float) -> float:
     return ((nx ** 5 + ny ** 5) ** 0.2 - 1.0) * half
 
 
-def arc_distance(px, py, cx, cy, radius, gap):
-    """Distance to a circular arc open on the right by +-`gap` radians, with
-    round ends."""
-    angle = math.atan2(py - cy, px - cx)
-    if abs(angle) >= gap:
+def arc_distance(px, py, cx, cy, radius, start, end):
+    """Distance to a circular arc covering `start`..`end` degrees (clockwise
+    on screen, y pointing down), with round ends."""
+    angle = math.degrees(math.atan2(py - cy, px - cx))
+    span = (end - start) % 360
+    if (angle - start) % 360 <= span:
         return abs(math.hypot(px - cx, py - cy) - radius)
-    ends = [(cx + radius * math.cos(a), cy + radius * math.sin(a)) for a in (gap, -gap)]
+    ends = [
+        (cx + radius * math.cos(math.radians(a)), cy + radius * math.sin(math.radians(a)))
+        for a in (start, end)
+    ]
     return min(math.hypot(px - ex, py - ey) for ex, ey in ends)
-
-
-def triangle_distance(px, py, pts, round_r):
-    """Signed distance to a triangle with corners rounded by `round_r`.
-    `pts` is the triangle already shrunk by `round_r`."""
-    sides = []
-    for i in range(3):
-        ax, ay = pts[i]
-        bx, by = pts[(i + 1) % 3]
-        sides.append((bx - ax) * (py - ay) - (by - ay) * (px - ax))
-    if all(v >= 0 for v in sides) or all(v <= 0 for v in sides):
-        return -round_r
-    edge = min(seg_dist(px, py, *pts[i], *pts[(i + 1) % 3]) for i in range(3))
-    return edge - round_r
 
 
 def render_hires(size: int, ss: int = 1):
     """Returns straight-alpha RGBA tuples at size*ss resolution.
 
-    The mark is a rounded "C" opening to the right, with a play symbol
-    inside it: a recorder and an editor in one letter.
+    The mark is a rounded "S" built from two arcs. Its upper stroke stops
+    short and finishes in a separate dot, so the S doubles as a recording
+    indicator. At taskbar sizes the S is drawn whole and bolder.
     """
     hi = size * ss
     c = hi * 0.5
-    small = size <= 32
-    radius = hi * (0.255 if small else 0.262)
-    stroke = hi * (0.15 if small else 0.118)
-    gap = math.radians(48 if small else 44)
-    tri = hi * 0.105
-    tri_round = hi * 0.022
-    tri_cx = c + hi * 0.012
-    # Equilateral-ish play symbol pointing right, then shrunk for rounding.
-    raw = [(tri_cx - tri * 0.62, c - tri), (tri_cx - tri * 0.62, c + tri), (tri_cx + tri, c)]
-    centroid = (sum(x for x, _ in raw) / 3, sum(y for _, y in raw) / 3)
-    shrink = 1.0 - tri_round * 2.6 / tri
-    pts = [(centroid[0] + (x - centroid[0]) * shrink, centroid[1] + (y - centroid[1]) * shrink) for x, y in raw]
+    tiny = size <= 24
+    radius = hi * (0.142 if tiny else 0.15)
+    stroke = hi * (0.14 if tiny else 0.105)
+    upper = (c, c - radius)
+    lower = (c, c + radius)
+    # The upper arc runs from the middle of the S (90 degrees) over the top;
+    # the lower arc from the middle round to the bottom-left end.
+    upper_end = 330 if tiny else 285
+    dot = (
+        upper[0] + radius * math.cos(math.radians(-20)),
+        upper[1] + radius * math.sin(math.radians(-20)),
+    )
+    dot_r = stroke * 0.62
 
     pixels = []
     for y in range(hi):
@@ -113,9 +99,13 @@ def render_hires(size: int, ss: int = 1):
             glow = max(0.0, 1.0 - math.hypot(px / hi - 0.3, py / hi - 0.15) * 2.2)
             col = mix(col, WHITE, glow * 0.10)
 
-            ink = coverage(arc_distance(px, py, c, c, radius, gap) - stroke * 0.5)
-            if not small:
-                ink = max(ink, coverage(triangle_distance(px, py, pts, tri_round)))
+            d = min(
+                arc_distance(px, py, *upper, radius, 90, upper_end),
+                arc_distance(px, py, *lower, radius, 270, 150),
+            )
+            ink = coverage(d - stroke * 0.5)
+            if not tiny:
+                ink = max(ink, coverage(math.hypot(px - dot[0], py - dot[1]) - dot_r))
             col = mix(col, WHITE, ink)
 
             r, g, b = (int(round(v)) for v in col)
