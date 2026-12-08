@@ -1324,8 +1324,13 @@ impl App {
         let (tx, rx) = mpsc::channel();
         let wake = ctx.clone();
         std::thread::spawn(move || {
-            let result = backend::grab(&target).map_err(|err| err.to_string());
-            let _ = tx.send(result);
+            // The desktop's screenshot service occasionally fails a first
+            // request; one retry makes region selection dependable.
+            let result = backend::grab(&target).or_else(|_| {
+                std::thread::sleep(Duration::from_millis(300));
+                backend::grab(&target)
+            });
+            let _ = tx.send(result.map_err(|err| err.to_string()));
             wake.request_repaint();
         });
 
@@ -1337,7 +1342,7 @@ impl App {
     }
 
     fn drive_region_picker(&mut self, ctx: &egui::Context) {
-        let (viewport_id, monitor, fullscreen, has_preview) = {
+        let (viewport_id, monitor, fullscreen) = {
             let mut guard = self.region_picker.lock();
             let Some(picker) = guard.as_mut() else {
                 return;
@@ -1353,12 +1358,7 @@ impl App {
                 *guard = None;
                 return;
             }
-            (
-                picker.viewport_id,
-                picker.monitor.clone(),
-                picker.fullscreen,
-                picker.preview_frame.is_some(),
-            )
+            (picker.viewport_id, picker.monitor.clone(), picker.fullscreen)
         };
 
         let (px, py) = monitor.logical_position();
@@ -1368,7 +1368,6 @@ impl App {
             .with_decorations(false)
             .with_resizable(false)
             .with_always_on_top()
-            .with_transparent(!has_preview)
             .with_icon(window_icon());
         builder = if fullscreen {
             builder.with_fullscreen(true)
@@ -1489,7 +1488,7 @@ impl App {
                             Color32::WHITE,
                         );
                     }
-                    let dim = Color32::from_black_alpha(135);
+                    let dim = Color32::from_black_alpha(95);
                     let accent = theme::DARK.accent_hi;
 
                     if let Some(sel) = selection.filter(|s| s.width() > 0.0 && s.height() > 0.0) {
@@ -1769,20 +1768,18 @@ impl App {
                         preview_texture: None,
                     });
                 }
-                Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
-                    *self.region_picker.lock() = Some(RegionPicker {
-                        viewport_id: egui::ViewportId::from_hash_of("scroder-region-picker"),
-                        monitor,
-                        fullscreen,
-                        aspect_ratio: self.aspect_ratio,
-                        start: None,
-                        current: None,
-                        result: None,
-                        done: false,
-                        focused_once: false,
-                        preview_frame: None,
-                        preview_texture: None,
-                    });
+                Ok(Err(err)) => {
+                    // Without a snapshot there is nothing to draw on: an
+                    // overlay would only darken the screen.
+                    eprintln!("region selection: could not capture the screen: {err}");
+                    self.region_enabled = false;
+                    self.error = Some(format!(
+                        "Could not capture the screen to select a region ({err}). Try Region again."
+                    ));
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.region_enabled = false;
+                    self.error = Some("Could not capture the screen to select a region. Try Region again.".into());
                 }
                 Err(TryRecvError::Empty) => {
                     self.task = Task::GrabbingRegion {
