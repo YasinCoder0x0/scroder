@@ -26,8 +26,10 @@ use crate::util;
 
 const HISTORY_PREVIEW: usize = 6;
 mod capture_ui;
+mod region_picker;
 
 use capture_ui::{CardActions, CardInfo, CardRequest, CardView};
+use region_picker::{PickAction, PickOutcome, RegionPicker};
 
 const RECORDING_BAR_TITLE: &str = "Scroder recording controls";
 const PANEL_GAP: f32 = 4.0;
@@ -388,6 +390,30 @@ fn live_screenshot(live: &Arc<Mutex<LiveCapture>>, fallback_dir: Option<&str>) {
     live.lock().screenshot_rx = Some(rx);
 }
 
+/// Saves an image already in hand (an area of the selector's snapshot) as a
+/// screenshot, reported like any other.
+fn live_save_image(live: &Arc<Mutex<LiveCapture>>, image: PreviewFrame, dir: PathBuf) {
+    if live.lock().screenshot_rx.is_some() {
+        return;
+    }
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("scroder-screenshot".to_string())
+        .spawn(move || {
+            let result = std::fs::create_dir_all(&dir)
+                .map_err(|err| format!("Cannot create the screenshots folder: {err}"))
+                .and_then(|()| {
+                    let path = util::timestamped_path(&dir, "png");
+                    util::write_png(&path, image.width, image.height, &image.rgba)
+                        .map(|()| path)
+                        .map_err(|err| format!("Cannot save the screenshot: {err}"))
+                });
+            let _ = tx.send(result);
+        })
+        .ok();
+    live.lock().screenshot_rx = Some(rx);
+}
+
 fn live_tick(live: &Arc<Mutex<LiveCapture>>, ctx: &egui::Context) {
     let mut start_opts: Option<RecordingOptions> = None;
     let mut stop_reason: Option<Option<String>> = None;
@@ -583,51 +609,6 @@ fn live_tick(live: &Arc<Mutex<LiveCapture>>, ctx: &egui::Context) {
     }
 }
 
-struct RegionPicker {
-    viewport_id: egui::ViewportId,
-    monitor: DisplaySource,
-    fullscreen: bool,
-    aspect_ratio: AspectRatio,
-    start: Option<egui::Pos2>,
-    current: Option<egui::Pos2>,
-    result: Option<Region>,
-    done: bool,
-    focused_once: bool,
-    preview_frame: Option<PreviewFrame>,
-    preview_texture: Option<egui::TextureHandle>,
-}
-
-fn constrain_region_rect(
-    a: egui::Pos2,
-    b: egui::Pos2,
-    screen: Rect,
-    aspect_ratio: AspectRatio,
-) -> Rect {
-    let raw = Rect::from_two_pos(a, b);
-    let constrained = if let Some((rw, rh)) = aspect_ratio.ratio() {
-        let target_ratio = rw as f32 / rh as f32;
-        let dx = b.x - a.x;
-        let dy = b.y - a.y;
-        let w = raw.width();
-        let h = raw.height();
-        let (cw, ch) = if w / h.max(1.0) >= target_ratio {
-            (w, (w / target_ratio).max(2.0))
-        } else {
-            ((h * target_ratio).max(2.0), h)
-        };
-        Rect::from_two_pos(
-            a,
-            pos2(
-                a.x + if dx >= 0.0 { cw } else { -cw },
-                a.y + if dy >= 0.0 { ch } else { -ch },
-            ),
-        )
-    } else {
-        raw
-    };
-    constrained.intersect(screen)
-}
-
 fn legacy_prefs_version() -> u8 {
     0
 }
@@ -729,6 +710,10 @@ pub struct App {
     region_width: u32,
     region_height: u32,
     region_picker: Arc<Mutex<Option<RegionPicker>>>,
+    /// What the area selector's capture button does; remembered between uses.
+    region_action: PickAction,
+    /// When to start recording the area just chosen, once the selector is gone.
+    pending_region_record: Option<Instant>,
 
     max_duration_secs: u64,
 
@@ -824,6 +809,8 @@ impl App {
             region_width: prefs.region_width,
             region_height: prefs.region_height,
             region_picker: Arc::new(Mutex::new(None)),
+            region_action: PickAction::Record,
+            pending_region_record: None,
             max_duration_secs: prefs.max_duration_secs,
             webcam_enabled: prefs.webcam_enabled,
             webcam_devices: Vec::new(),
@@ -1342,228 +1329,62 @@ impl App {
     }
 
     fn drive_region_picker(&mut self, ctx: &egui::Context) {
-        let (viewport_id, monitor, fullscreen) = {
-            let mut guard = self.region_picker.lock();
-            let Some(picker) = guard.as_mut() else {
-                return;
-            };
-            if picker.done {
-                if let Some(region) = picker.result.take() {
-                    self.region_enabled = true;
-                    self.region_x = region.x;
-                    self.region_y = region.y;
-                    self.region_width = region.width;
-                    self.region_height = region.height;
-                }
-                *guard = None;
-                return;
-            }
-            (picker.viewport_id, picker.monitor.clone(), picker.fullscreen)
-        };
-
-        let (px, py) = monitor.logical_position();
-        let (sw, sh) = monitor.logical_size();
-        let mut builder = egui::ViewportBuilder::default()
-            .with_title("Select recording region")
-            .with_decorations(false)
-            .with_resizable(false)
-            .with_always_on_top()
-            .with_icon(window_icon());
-        builder = if fullscreen {
-            builder.with_fullscreen(true)
-        } else {
-            builder
-                .with_position(egui::pos2(px, py))
-                .with_inner_size([sw, sh])
-        };
-
-        let shared = Arc::clone(&self.region_picker);
-        ctx.show_viewport_deferred(viewport_id, builder, move |rctx, _class| {
-            let close_now = {
-                let mut guard = shared.lock();
-                match guard.as_mut() {
-                    Some(picker) if !picker.done => {
-                        if !picker.focused_once {
-                            picker.focused_once = true;
-                            rctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                        }
-                        false
-                    }
-                    _ => true,
-                }
-            };
-            if close_now {
-                rctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                rctx.request_repaint_of(egui::ViewportId::ROOT);
-                return;
-            }
-
-            if rctx.input(|i| i.viewport().close_requested())
-                || rctx.input(|i| i.key_pressed(egui::Key::Escape))
-                || rctx.input(|i| i.pointer.secondary_clicked())
-            {
-                if let Some(picker) = shared.lock().as_mut() {
-                    picker.result = None;
-                    picker.done = true;
-                }
-                rctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                rctx.request_repaint_of(egui::ViewportId::ROOT);
-                return;
-            }
-
-            let mut finish_with = None;
-            egui::CentralPanel::default()
-                .frame(egui::Frame::NONE)
-                .show(rctx, |ui| {
-                    let screen = ui.ctx().content_rect();
-                    ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
-
-                    let pointer = ui.input(|i| i.pointer.interact_pos());
-                    let primary_down = ui.input(|i| i.pointer.primary_down());
-                    let primary_released = ui.input(|i| i.pointer.primary_released());
-
-                    let mut guard = shared.lock();
-                    let Some(picker) = guard.as_mut() else {
-                        return;
-                    };
-
-                    if picker.preview_texture.is_none() {
-                        if let Some(frame) = picker.preview_frame.take() {
-                            let image = egui::ColorImage::from_rgba_unmultiplied(
-                                [frame.width as usize, frame.height as usize],
-                                &frame.rgba,
-                            );
-                            picker.preview_texture = Some(ui.ctx().load_texture(
-                                "region-picker-preview",
-                                image,
-                                egui::TextureOptions::LINEAR,
-                            ));
-                        }
-                    }
-
-                    if primary_down {
-                        if picker.start.is_none() {
-                            picker.start = pointer;
-                        }
-                        if let Some(pos) = pointer {
-                            picker.current = Some(pos);
-                        }
-                    }
-
-                    let to_pixels = |rect: Rect| -> Region {
-                        let sx = picker.monitor.width as f32 / screen.width().max(1.0);
-                        let sy = picker.monitor.height as f32 / screen.height().max(1.0);
-                        Region {
-                            x: ((rect.min.x - screen.min.x) * sx).round().max(0.0) as u32,
-                            y: ((rect.min.y - screen.min.y) * sy).round().max(0.0) as u32,
-                            width: (rect.width() * sx).round().max(2.0) as u32,
-                            height: (rect.height() * sy).round().max(2.0) as u32,
-                        }
-                    };
-
-                    let selection = match (picker.start, picker.current) {
-                        (Some(a), Some(b)) => Some(constrain_region_rect(a, b, screen, picker.aspect_ratio)),
-                        _ => None,
-                    };
-
-                    if primary_released && picker.start.is_some() {
-                        if let Some(rect) = selection.filter(|r| r.width() > 8.0 && r.height() > 8.0) {
-                            let region = to_pixels(rect);
-                            let norm = region
-                                .normalized(picker.monitor.width, picker.monitor.height)
-                                .unwrap_or(region);
-                            finish_with = Some(Some(norm));
-                        } else {
-                            picker.start = None;
-                            picker.current = None;
-                        }
-                    }
-
-                    let painter = ui.painter();
-                    if let Some(texture) = &picker.preview_texture {
-                        painter.image(
-                            texture.id(),
-                            screen,
-                            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                            Color32::WHITE,
-                        );
-                    }
-                    let dim = Color32::from_black_alpha(95);
-                    let accent = theme::DARK.accent_hi;
-
-                    if let Some(sel) = selection.filter(|s| s.width() > 0.0 && s.height() > 0.0) {
-                        for band in [
-                            Rect::from_min_max(screen.min, pos2(screen.max.x, sel.min.y)),
-                            Rect::from_min_max(pos2(screen.min.x, sel.max.y), screen.max),
-                            Rect::from_min_max(pos2(screen.min.x, sel.min.y), pos2(sel.min.x, sel.max.y)),
-                            Rect::from_min_max(pos2(sel.max.x, sel.min.y), pos2(screen.max.x, sel.max.y)),
-                        ] {
-                            painter.rect_filled(band, 0.0, dim);
-                        }
-                        painter.rect_stroke(
-                            sel,
-                            CornerRadius::same(2),
-                            Stroke::new(2.0, accent),
-                            StrokeKind::Inside,
-                        );
-                        let pixels = to_pixels(sel);
-                        let label = if picker.aspect_ratio != AspectRatio::Auto {
-                            format!(
-                                "{} × {} ({})",
-                                pixels.width,
-                                pixels.height,
-                                picker.aspect_ratio.short()
-                            )
-                        } else {
-                            format!("{} × {}", pixels.width, pixels.height)
-                        };
-                        let galley = painter.layout_no_wrap(label, FontId::monospace(13.0), Color32::WHITE);
-                        let tag = Rect::from_min_size(
-                            pos2(
-                                sel.min.x,
-                                (sel.min.y - galley.size().y - 10.0).max(screen.min.y),
-                            ),
-                            galley.size() + vec2(12.0, 6.0),
-                        );
-                        painter.rect_filled(tag, CornerRadius::same(2), accent);
-                        painter.galley(tag.min + vec2(6.0, 3.0), galley, Color32::WHITE);
-                    } else {
-                        painter.rect_filled(screen, 0.0, dim);
-                    }
-
-                    let hint = "Drag to select recording region   ·   Esc or right-click to cancel";
-                    let galley = painter.layout_no_wrap(
-                        hint.to_string(),
-                        FontId::proportional(14.5),
-                        Color32::WHITE,
-                    );
-                    let pill_rect = Rect::from_center_size(
-                        pos2(screen.center().x, screen.min.y + 40.0),
-                        galley.size() + vec2(26.0, 14.0),
-                    );
-                    painter.rect_filled(
-                        pill_rect,
-                        CornerRadius::same(4),
-                        Color32::from_black_alpha(195),
-                    );
-                    painter.galley(
-                        pill_rect.center() - galley.size() / 2.0,
-                        galley,
-                        Color32::WHITE,
-                    );
-                });
-
-            if let Some(outcome) = finish_with {
-                if let Some(picker) = shared.lock().as_mut() {
-                    picker.result = outcome;
-                    picker.done = true;
-                }
-                rctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                rctx.request_repaint_of(egui::ViewportId::ROOT);
+        if let Some(at) = self.pending_region_record {
+            if Instant::now() >= at {
+                self.pending_region_record = None;
+                self.request_start();
             } else {
-                rctx.request_repaint_after(Duration::from_millis(16));
+                ctx.request_repaint_after(at - Instant::now());
             }
-        });
+        }
+
+        let finished = {
+            let mut guard = self.region_picker.lock();
+            match guard.as_ref() {
+                Some(picker) if picker.done => guard.take(),
+                _ => None,
+            }
+        };
+        let Some(mut picker) = finished else {
+            region_picker::show(ctx, &self.region_picker);
+            return;
+        };
+
+        self.region_action = picker.action;
+        if let Some(region) = picker.region {
+            self.region_enabled = true;
+            self.region_x = region.x;
+            self.region_y = region.y;
+            self.region_width = region.width;
+            self.region_height = region.height;
+        } else if !self.current_region().is_valid() {
+            self.region_enabled = false;
+        }
+        match (picker.outcome, picker.region) {
+            (PickOutcome::Capture(PickAction::Screenshot), Some(region)) => {
+                // Like the desktop's own tool, save exactly what was shown
+                // while selecting, without the selector in it.
+                let (mw, mh) = picker.monitor_size();
+                match picker
+                    .take_frame()
+                    .and_then(|frame| region_picker::crop_frame(&frame, region, mw, mh))
+                {
+                    Some(image) => {
+                        self.error = None;
+                        let dir = folder_or(&self.screenshot_dir, util::screenshots_dir);
+                        live_save_image(&self.live, image, dir);
+                    }
+                    None => self.take_screenshot(),
+                }
+            }
+            (PickOutcome::Capture(PickAction::Record), Some(_)) => {
+                // Give the selector's window time to leave the screen.
+                self.pending_region_record = Some(Instant::now() + Duration::from_millis(250));
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+            _ => {}
+        }
+        ctx.request_repaint();
     }
 
     fn handle_hotkey(&mut self, action: HotkeyAction) {
@@ -1754,19 +1575,15 @@ impl App {
                         monitor.width = frame.width;
                         monitor.height = frame.height;
                     }
-                    *self.region_picker.lock() = Some(RegionPicker {
-                        viewport_id: egui::ViewportId::from_hash_of("scroder-region-picker"),
+                    let initial = Some(self.current_region()).filter(|r| r.is_valid());
+                    *self.region_picker.lock() = Some(RegionPicker::new(
                         monitor,
                         fullscreen,
-                        aspect_ratio: self.aspect_ratio,
-                        start: None,
-                        current: None,
-                        result: None,
-                        done: false,
-                        focused_once: false,
-                        preview_frame: Some(frame),
-                        preview_texture: None,
-                    });
+                        self.aspect_ratio,
+                        initial,
+                        self.region_action,
+                        frame,
+                    ));
                 }
                 Ok(Err(err)) => {
                     // Without a snapshot there is nothing to draw on: an
@@ -4373,6 +4190,7 @@ impl eframe::App for App {
         self.recording_bar(&ctx);
         let card_info = self.live.lock().card.clone();
         capture_ui::snapshot_preview(ui, &card_info);
+        region_picker::snapshot_preview(&ctx);
         if cfg!(not(target_os = "macos")) {
             handle_window_resize(&ctx);
         }

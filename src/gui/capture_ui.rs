@@ -133,7 +133,7 @@ impl App {
             CaptureMode::Region => {
                 self.mode = TargetMode::Monitor;
                 self.region_enabled = true;
-                // Draw the area right away; choosing Region again redraws it.
+                // Choose the area right away; choosing Region again adjusts it.
                 self.start_region_picker(ctx);
             }
         }
@@ -224,7 +224,7 @@ impl App {
                     CaptureMode::Screen => "Capture a whole display",
                     CaptureMode::Window => "Capture a single application window",
                     CaptureMode::Region => {
-                        "Draw the area to capture on screen (click again to redraw)"
+                        "Choose the area to capture on screen (click again to adjust it)"
                     }
                 };
                 if resp.on_hover_text(tip).clicked() && available {
