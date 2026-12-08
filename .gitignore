@@ -13,3 +13,7 @@ Thumbs.db
 # Editor/swap files
 *.swp
 *~
+
+# Python caches (scripts/)
+__pycache__/
+*.pyc

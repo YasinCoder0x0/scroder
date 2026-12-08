@@ -1,58 +1,89 @@
-name: Build & release
+name: Release
 
-# Builds installable packages for Windows, macOS and Linux on every push and
-# pull request. Pushing a tag such as `v0.2.0` also publishes a GitHub release
-# with all packages attached.
+# Pushing a version tag (for example `v0.1.0`) builds the installers for
+# Windows, macOS and Linux, writes SHA256SUMS.txt and publishes a GitHub
+# release with everything attached. The tag must match the version in
+# Cargo.toml.
 #
 # Every package includes FFmpeg (built from pinned sources on Linux and macOS
-# by scripts/build-ffmpeg.sh), so users install nothing else.
+# by scripts/build-ffmpeg.sh, downloaded and verified on Windows by
+# scripts/fetch-ffmpeg.ps1), so users install nothing else.
 on:
   push:
-    branches: [main]
-    tags: ["v*"]
-  pull_request:
-  workflow_dispatch:
+    tags: ["v*.*.*"]
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  windows:
-    name: Windows (installer + portable)
-    runs-on: windows-latest
+  build:
+    name: Package (${{ matrix.name }})
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+          # The oldest supported Ubuntu keeps the glibc requirement low, so
+          # the .deb, .rpm and tarball run on older distributions too.
+          - name: Linux
+            os: ubuntu-22.04
+          # Apple Silicon runner; the Intel half of the universal app is
+          # cross-compiled.
+          - name: macOS
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check that the tag matches the app version
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "${GITHUB_REF_NAME#v}" != "$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # ---------------------------------------------------------------- Windows
       - name: Install Inno Setup
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
             choco install innosetup -y --no-progress
           }
-      - name: Build and package
+      - name: Build installer and portable zip
+        if: runner.os == 'Windows'
         shell: cmd
         run: package.bat
-      - uses: actions/upload-artifact@v4
-        with:
-          name: windows
-          path: |
-            dist/Scroder-Setup-*.exe
-            dist/Scroder-Portable-*.zip
-          if-no-files-found: error
+      - name: Collect Windows packages
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          mkdir -p release
+          cp "dist/Scroder-Setup-$VERSION.exe" "release/Scroder-$VERSION-windows-x64-setup.exe"
+          cp "dist/Scroder-Portable-$VERSION.zip" "release/Scroder-$VERSION-windows-x64-portable.zip"
 
-  linux:
-    name: Linux (.deb, .rpm, .tar.gz)
-    # The oldest supported runner keeps the glibc requirement low.
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Install build dependencies
+      # ------------------------------------------------------------------ Linux
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -60,83 +91,90 @@ jobs:
             libxkbcommon-dev libwayland-dev libgl1-mesa-dev libegl1-mesa-dev \
             nasm zlib1g-dev libxcb1-dev libxcb-shm0-dev libxcb-xfixes0-dev \
             libxcb-shape0-dev libpulse-dev
-      - name: Cache FFmpeg
-        id: ffmpeg-cache
-        uses: actions/cache@v4
+      - name: Cache FFmpeg (Linux)
+        if: runner.os == 'Linux'
+        id: ffmpeg-linux
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/ffmpeg/linux
           key: ffmpeg-linux-x86_64-${{ hashFiles('scripts/build-ffmpeg.sh') }}
-      - name: Build FFmpeg
-        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+      - name: Build FFmpeg (Linux)
+        if: runner.os == 'Linux' && steps.ffmpeg-linux.outputs.cache-hit != 'true'
         run: sh scripts/build-ffmpeg.sh target/ffmpeg/linux
-      - name: Build
-        run: cargo build --release
-      - name: Test
-        run: cargo test --release
-      - name: Install packagers
-        run: cargo install --locked cargo-deb cargo-generate-rpm
-      - name: Package
+      - name: Build and test (Linux)
+        if: runner.os == 'Linux'
         run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          mkdir -p dist
-          cargo deb --no-build --output dist/
-          cargo generate-rpm --output dist/
-          staging="scroder-$version-linux-x86_64"
+          cargo build --release --locked
+          cargo test --release --locked
+      - name: Build .deb, .rpm and tarball
+        if: runner.os == 'Linux'
+        run: |
+          cargo install --locked cargo-deb@3.8.0 cargo-generate-rpm@0.21.1
+          mkdir -p release
+          cargo deb --no-build --output release/
+          cargo generate-rpm --output release/
+          staging="scroder-$VERSION-linux-x86_64"
           mkdir -p "$staging"
           cp target/release/scroder "$staging/scroder"
-          cp packaging/linux/scroder.desktop packaging/linux/install.sh packaging/linux/uninstall.sh "$staging/"
+          cp packaging/linux/scroder.desktop packaging/linux/install.sh \
+            packaging/linux/uninstall.sh packaging/linux/scroder.metainfo.xml "$staging/"
           cp resources/icon_256.png "$staging/scroder.png"
-          cp packaging/linux/scroder.metainfo.xml "$staging/"
+          cp LICENSE "$staging/"
           cp -R target/ffmpeg/linux "$staging/ffmpeg"
           chmod +x "$staging/install.sh" "$staging/uninstall.sh" "$staging/scroder" \
             "$staging/ffmpeg/ffmpeg" "$staging/ffmpeg/ffprobe"
-          tar -czf "dist/$staging.tar.gz" "$staging"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: linux
-          path: |
-            dist/*.deb
-            dist/*.rpm
-            dist/*.tar.gz
-          if-no-files-found: error
+          tar -czf "release/$staging.tar.gz" "$staging"
 
-  macos:
-    name: macOS (universal .dmg)
-    # Apple Silicon runner; Intel slices are cross-compiled. GitHub retires
-    # versioned macOS images over time, so follow the current one.
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
-      - name: Cache FFmpeg
-        uses: actions/cache@v4
+      # ------------------------------------------------------------------ macOS
+      - name: Cache FFmpeg (macOS)
+        if: runner.os == 'macOS'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             target/ffmpeg/macos-arm64
             target/ffmpeg/macos-x86_64
           key: ffmpeg-macos-${{ hashFiles('scripts/build-ffmpeg.sh') }}
       - name: Build universal app and disk image
-        run: sh packaging/macos/bundle.sh --universal
-      - uses: actions/upload-artifact@v4
-        with:
-          name: macos
-          path: dist/*.dmg
-          if-no-files-found: error
+        if: runner.os == 'macOS'
+        run: |
+          sh packaging/macos/bundle.sh --universal
+          mkdir -p release
+          cp "dist/Scroder-$VERSION-macOS-universal.dmg" "release/Scroder-$VERSION-macos-universal.dmg"
 
-  release:
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages-${{ matrix.name }}
+          path: release/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
     name: Publish release
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, linux, macos]
+    needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          path: artifacts
+          persist-credentials: false
+          sparse-checkout: .github/release-notes.md
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: packages-*
+          path: release
           merge-multiple: true
-      - uses: softprops/action-gh-release@v2
+      - name: Write SHA256SUMS.txt
+        working-directory: release
+        run: |
+          sha256sum -- * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
-          files: artifacts/*
+          name: Scroder ${{ github.ref_name }}
+          body_path: .github/release-notes.md
           generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: true
+          files: release/*
