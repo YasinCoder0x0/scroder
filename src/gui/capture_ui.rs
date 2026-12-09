@@ -13,6 +13,7 @@ use egui::{
     StrokeKind, Vec2,
 };
 
+use super::region_picker::PickAction;
 use super::{App, TargetMode};
 use crate::icons::{self, Icon};
 use crate::theme::{self, pal};
@@ -40,7 +41,7 @@ impl CaptureMode {
         }
     }
 
-    fn title(self) -> &'static str {
+    pub(super) fn title(self) -> &'static str {
         match self {
             CaptureMode::Screen => "Full Screen",
             CaptureMode::Window => "Window",
@@ -48,15 +49,7 @@ impl CaptureMode {
         }
     }
 
-    fn hint(self) -> &'static str {
-        match self {
-            CaptureMode::Screen => "An entire display",
-            CaptureMode::Window => "One application window",
-            CaptureMode::Region => "A custom area you draw",
-        }
-    }
-
-    fn icon(self) -> Icon {
+    pub(super) fn icon(self) -> Icon {
         match self {
             CaptureMode::Screen => Icon::Monitor,
             CaptureMode::Window => Icon::Window,
@@ -69,6 +62,8 @@ impl CaptureMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CardRequest {
     Mode(CaptureMode),
+    /// Record or take a screenshot once the area is confirmed (Region mode).
+    Capture(PickAction),
     SystemAudio,
     Microphone,
     Camera,
@@ -134,106 +129,8 @@ impl App {
                 self.mode = TargetMode::Monitor;
                 self.region_enabled = true;
                 // Choose the area right away; choosing Region again adjusts it.
-                self.start_region_picker(ctx);
+                self.start_region_picker(ctx, None);
             }
-        }
-    }
-
-    /// Three large tiles choosing what to capture, shared by recording and
-    /// screenshots.
-    pub(super) fn capture_mode_tiles(&mut self, ui: &mut egui::Ui) {
-        let p = pal();
-        let current = self.capture_mode();
-        let gap = 8.0;
-        let width = ((ui.available_width() - gap * 2.0) / 3.0).max(90.0);
-        let height = 64.0;
-        let mut picked = None;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            for mode in CaptureMode::ALL {
-                let available = self.mode_available(mode);
-                let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
-                let active = current == mode;
-                let hovered = resp.hovered() && available;
-                let (fill, stroke) = if active {
-                    (p.accent_tint, Stroke::new(1.5, p.accent))
-                } else if hovered {
-                    (p.surface_hover, Stroke::new(1.0, p.border_hi))
-                } else {
-                    (p.surface_elevated, Stroke::new(1.0, p.border))
-                };
-                ui.painter().rect(
-                    rect,
-                    CornerRadius::same(8),
-                    fill,
-                    stroke,
-                    StrokeKind::Inside,
-                );
-                let badge = Rect::from_center_size(
-                    pos2(rect.left() + 26.0, rect.center().y),
-                    Vec2::splat(34.0),
-                );
-                ui.painter().rect_filled(
-                    badge,
-                    CornerRadius::same(8),
-                    if active { p.accent } else { p.surface_active },
-                );
-                let fg = if !available {
-                    p.muted_dim
-                } else if active {
-                    Color32::WHITE
-                } else {
-                    p.text_soft
-                };
-                icons::paint(ui.painter(), badge.shrink(8.5), mode.icon(), fg);
-                let text_x = badge.right() + 10.0;
-                ui.painter().text(
-                    pos2(text_x, rect.center().y - 8.0),
-                    Align2::LEFT_CENTER,
-                    mode.title(),
-                    FontId::new(13.0, theme::bold()),
-                    if available { p.text } else { p.muted_dim },
-                );
-                let hint = if available {
-                    mode.hint()
-                } else {
-                    "Not available here"
-                };
-                let mut job = egui::text::LayoutJob::simple_singleline(
-                    hint.to_string(),
-                    FontId::proportional(11.0),
-                    p.muted,
-                );
-                job.wrap = egui::text::TextWrapping::truncate_at_width(
-                    (rect.right() - text_x - 8.0).max(20.0),
-                );
-                let galley = ui.painter().layout_job(job);
-                ui.painter()
-                    .galley(pos2(text_x, rect.center().y + 2.0), galley, p.muted);
-                if active {
-                    ui.painter().circle_filled(
-                        pos2(rect.right() - 12.0, rect.top() + 12.0),
-                        3.5,
-                        p.accent_hi,
-                    );
-                }
-                if hovered {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                }
-                let tip = match mode {
-                    CaptureMode::Screen => "Capture a whole display",
-                    CaptureMode::Window => "Capture a single application window",
-                    CaptureMode::Region => {
-                        "Choose the area to capture on screen (click again to adjust it)"
-                    }
-                };
-                if resp.on_hover_text(tip).clicked() && available {
-                    picked = Some(mode);
-                }
-            }
-        });
-        if let Some(mode) = picked {
-            self.set_capture_mode(mode, ui.ctx());
         }
     }
 
@@ -244,6 +141,7 @@ impl App {
         for request in requests {
             match request {
                 CardRequest::Mode(mode) => self.set_capture_mode(mode, ctx),
+                CardRequest::Capture(action) => self.pending_pick = Some(action),
                 CardRequest::SystemAudio if self.caps.system_audio => {
                     self.system_audio = !self.system_audio
                 }

@@ -66,6 +66,9 @@ ashpd = { version = "0.13.13", default-features = false, features = [
 ] }
 pollster = "0.4.0"
 x11rb = { version = "0.13.2", features = ["randr", "resource_manager"] }
+# Lets the app choose XWayland on Wayland sessions, where only X11 windows can
+# ask to stay on top (the floating capture card).
+winit = { version = "0.30.13", default-features = false, features = ["x11"] }
 
 [profile.release]
 opt-level = 3

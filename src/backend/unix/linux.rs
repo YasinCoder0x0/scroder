@@ -223,6 +223,59 @@ pub fn list_displays() -> Vec<DisplaySource> {
     list
 }
 
+/// The X server's displays in the order winit lists them (one per active
+/// CRTC), so an index here is an index into the windowing library's monitor
+/// list. Works under XWayland too, where `list_displays` reports none.
+pub fn x11_window_monitors() -> Vec<DisplaySource> {
+    let Some((conn, root)) = connect() else {
+        return Vec::new();
+    };
+    let scale = x11_scale(&conn);
+    let Some(resources) = conn
+        .randr_get_screen_resources_current(root)
+        .ok()
+        .and_then(|c| c.reply().ok())
+    else {
+        return Vec::new();
+    };
+    let primary = conn
+        .randr_get_output_primary(root)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|r| r.output)
+        .unwrap_or(0);
+    let mut list: Vec<DisplaySource> = resources
+        .crtcs
+        .iter()
+        .filter_map(|&crtc| {
+            conn.randr_get_crtc_info(crtc, resources.config_timestamp)
+                .ok()?
+                .reply()
+                .ok()
+        })
+        .filter(|crtc| crtc.width > 0 && crtc.height > 0 && !crtc.outputs.is_empty())
+        .enumerate()
+        .map(|(index, crtc)| DisplaySource {
+            id: index as u64,
+            index,
+            name: format!("Display {}", index + 1),
+            x: crtc.x as i32,
+            y: crtc.y as i32,
+            width: crtc.width as u32,
+            height: crtc.height as u32,
+            scale,
+            refresh_hz: 0,
+            primary: crtc.outputs[0] == primary,
+        })
+        .collect();
+    if !list.iter().any(|d| d.primary) {
+        if let Some(first) = list.first_mut() {
+            first.primary = true;
+        }
+    }
+    list
+}
+
 fn monitor_refresh_hz(
     conn: &RustConnection,
     res: &x11rb::protocol::randr::GetScreenResourcesCurrentReply,

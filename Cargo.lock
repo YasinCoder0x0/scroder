@@ -2586,6 +2586,7 @@ dependencies = [
  "wasapi",
  "windows",
  "windows-capture",
+ "winit",
  "x11rb",
 ]
 

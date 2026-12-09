@@ -45,6 +45,8 @@ use crate::media::{
 };
 
 pub use self::platform::{ffmpeg_missing, list_cameras, list_displays, list_windows};
+#[cfg(target_os = "linux")]
+pub use self::linux::{is_wayland as is_wayland_session, x11_window_monitors};
 
 pub fn set_dpi_awareness() {}
 

@@ -17,7 +17,7 @@ use crate::history::{self, HistoryEntry};
 use crate::hotkey::{HotkeyAction, HotkeyListener};
 use crate::icons::{self, Icon};
 use crate::media::{
-    truncate, AspectRatio, Capabilities, CaptureTarget, Codec, Corner, DisplaySource,
+    AspectRatio, Capabilities, CaptureTarget, Codec, Corner, DisplaySource,
     PreviewFrame, RecordingOptions, Region, WebcamOptions, WindowSource,
 };
 use crate::shell;
@@ -26,10 +26,13 @@ use crate::util;
 
 const HISTORY_PREVIEW: usize = 6;
 mod capture_ui;
+mod recorder_page;
+mod settings;
 mod region_picker;
 
-use capture_ui::{CardActions, CardInfo, CardRequest, CardView};
+use capture_ui::{CaptureMode, CardActions, CardInfo, CardRequest, CardView};
 use region_picker::{PickAction, PickOutcome, RegionPicker};
+use settings::SettingsSection;
 
 const RECORDING_BAR_TITLE: &str = "Scroder recording controls";
 const PANEL_GAP: f32 = 4.0;
@@ -129,11 +132,6 @@ enum Task {
     PickingPortalSource {
         window: bool,
         rx: Receiver<Result<(u32, u32), String>>,
-    },
-    GrabbingRegion {
-        monitor: DisplaySource,
-        fullscreen: bool,
-        rx: Receiver<Result<PreviewFrame, String>>,
     },
 }
 
@@ -390,30 +388,6 @@ fn live_screenshot(live: &Arc<Mutex<LiveCapture>>, fallback_dir: Option<&str>) {
     live.lock().screenshot_rx = Some(rx);
 }
 
-/// Saves an image already in hand (an area of the selector's snapshot) as a
-/// screenshot, reported like any other.
-fn live_save_image(live: &Arc<Mutex<LiveCapture>>, image: PreviewFrame, dir: PathBuf) {
-    if live.lock().screenshot_rx.is_some() {
-        return;
-    }
-    let (tx, rx) = mpsc::channel();
-    std::thread::Builder::new()
-        .name("scroder-screenshot".to_string())
-        .spawn(move || {
-            let result = std::fs::create_dir_all(&dir)
-                .map_err(|err| format!("Cannot create the screenshots folder: {err}"))
-                .and_then(|()| {
-                    let path = util::timestamped_path(&dir, "png");
-                    util::write_png(&path, image.width, image.height, &image.rgba)
-                        .map(|()| path)
-                        .map_err(|err| format!("Cannot save the screenshot: {err}"))
-                });
-            let _ = tx.send(result);
-        })
-        .ok();
-    live.lock().screenshot_rx = Some(rx);
-}
-
 fn live_tick(live: &Arc<Mutex<LiveCapture>>, ctx: &egui::Context) {
     let mut start_opts: Option<RecordingOptions> = None;
     let mut stop_reason: Option<Option<String>> = None;
@@ -609,6 +583,37 @@ fn live_tick(live: &Arc<Mutex<LiveCapture>>, ctx: &egui::Context) {
     }
 }
 
+/// Where our windows are X11 windows, the windowing library's index for the
+/// display with `monitor`'s geometry.
+fn window_monitor_index(monitor: &DisplaySource) -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        if backend::is_wayland_session() && !windows_on_xwayland() {
+            return None;
+        }
+        backend::x11_window_monitors().iter().position(|m| {
+            (m.x, m.y, m.width, m.height) == (monitor.x, monitor.y, monitor.width, monitor.height)
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = monitor;
+        None
+    }
+}
+
+/// `region`, measured on a display of `from` pixels, on one of `to` pixels.
+fn scale_region(region: Region, from: (u32, u32), to: (u32, u32)) -> Region {
+    let sx = to.0 as f64 / from.0.max(1) as f64;
+    let sy = to.1 as f64 / from.1.max(1) as f64;
+    Region {
+        x: (region.x as f64 * sx).round() as u32,
+        y: (region.y as f64 * sy).round() as u32,
+        width: (region.width as f64 * sx).round() as u32,
+        height: (region.height as f64 * sy).round() as u32,
+    }
+}
+
 fn legacy_prefs_version() -> u8 {
     0
 }
@@ -712,8 +717,11 @@ pub struct App {
     region_picker: Arc<Mutex<Option<RegionPicker>>>,
     /// What the area selector's capture button does; remembered between uses.
     region_action: PickAction,
-    /// When to start recording the area just chosen, once the selector is gone.
-    pending_region_record: Option<Instant>,
+    /// The capture asked for in the area selector, and when to take it: once
+    /// the selector has left the screen.
+    pending_region_capture: Option<(Instant, PickAction)>,
+    /// A capture waiting for the area selector to confirm the area.
+    pending_pick: Option<PickAction>,
 
     max_duration_secs: u64,
 
@@ -734,6 +742,8 @@ pub struct App {
     saved: Option<PathBuf>,
 
     confirm_quit: bool,
+    settings_open: bool,
+    settings_section: SettingsSection,
     allow_close: bool,
 
     saved_prefs: Option<Prefs>,
@@ -747,7 +757,6 @@ pub struct App {
     titlebar_themed: bool,
     hotkeys: Option<HotkeyListener>,
     hotkey_error: Option<String>,
-    recorder_preview_h: f32,
     portal_screen: Option<(u32, u32)>,
     portal_scale: f32,
     snapshot: Option<crate::snapshot::Snapshot>,
@@ -810,7 +819,8 @@ impl App {
             region_height: prefs.region_height,
             region_picker: Arc::new(Mutex::new(None)),
             region_action: PickAction::Record,
-            pending_region_record: None,
+            pending_region_capture: None,
+            pending_pick: None,
             max_duration_secs: prefs.max_duration_secs,
             webcam_enabled: prefs.webcam_enabled,
             webcam_devices: Vec::new(),
@@ -826,6 +836,8 @@ impl App {
             error: None,
             saved: None,
             confirm_quit: false,
+            settings_open: false,
+            settings_section: SettingsSection::default(),
             allow_close: false,
             saved_prefs: None,
             window_title: crate::APP_NAME.to_string(),
@@ -837,7 +849,6 @@ impl App {
             titlebar_themed: false,
             hotkeys: None,
             hotkey_error: None,
-            recorder_preview_h: 280.0,
             portal_screen: None,
             portal_scale: 1.0,
             caps,
@@ -1120,7 +1131,17 @@ impl App {
         );
     }
 
+    /// Starts a recording. In Region mode the area selector opens first, and
+    /// the recording starts from its Start Recording button.
     fn request_start(&mut self) {
+        if self.region_active() {
+            self.pending_pick = Some(PickAction::Record);
+            return;
+        }
+        self.start_now();
+    }
+
+    fn start_now(&mut self) {
         if self.page == Page::Edit {
             self.editor.stop();
             self.page = Page::Record;
@@ -1161,7 +1182,17 @@ impl App {
         live_toggle_pause(&self.live);
     }
 
+    /// Takes a screenshot. In Region mode the area selector opens first,
+    /// unless a recording is running (the selector would show in it).
     fn take_screenshot(&mut self) {
+        if self.region_active() && self.live.lock().recording.is_none() {
+            self.pending_pick = Some(PickAction::Screenshot);
+            return;
+        }
+        self.take_screenshot_now();
+    }
+
+    fn take_screenshot_now(&mut self) {
         if self.live.lock().is_busy() && self.live.lock().recording.is_none() {
             return;
         }
@@ -1279,62 +1310,103 @@ impl App {
         self.task = Task::PickingPortalSource { window, rx };
     }
 
-    fn start_region_picker(&mut self, ctx: &egui::Context) {
-        if matches!(self.task, Task::GrabbingRegion { .. }) || self.region_picker.lock().is_some() {
+    fn start_region_picker(&mut self, ctx: &egui::Context, action: Option<PickAction>) {
+        if self.region_picker.lock().is_some() || self.pending_region_capture.is_some() {
             return;
         }
-        let (monitor, target, fullscreen) = if self.caps.portal_source {
-            let (pw, ph) = self.portal_screen.unwrap_or((1920, 1080));
-            let scale = self.portal_scale.max(0.1);
-            let synth = DisplaySource {
-                id: 0,
-                index: 0,
-                name: "Wayland Display".into(),
-                x: 0,
-                y: 0,
-                width: pw,
-                height: ph,
-                scale,
-                refresh_hz: 0,
-                primary: true,
-            };
-            (synth, CaptureTarget::Portal { window: false }, true)
+        let (monitor, fullscreen) = if self.caps.portal_source {
+            match self.monitor_under_window(ctx) {
+                // XWayland: the display Scroder's window is on.
+                Some(monitor) => (monitor, true),
+                None => {
+                    // The selector covers the display the desktop puts it on
+                    // and measures it; this size only places the saved area.
+                    let (pw, ph) = self.portal_screen.unwrap_or((1920, 1080));
+                    let synth = DisplaySource {
+                        id: 0,
+                        index: 0,
+                        name: "Wayland Display".into(),
+                        x: 0,
+                        y: 0,
+                        width: pw,
+                        height: ph,
+                        scale: self.portal_scale.max(0.1),
+                        refresh_hz: 0,
+                        primary: true,
+                    };
+                    (synth, true)
+                }
+            }
         } else {
             let Some(monitor) = self.monitors.get(self.selected_monitor).cloned() else {
                 self.error = Some("Select a display first.".to_string());
                 return;
             };
-            (monitor.clone(), CaptureTarget::Display(monitor), false)
+            (monitor, false)
         };
+        // Where the windowing system can name the display, cover it fully
+        // (over the top bar and docks) as a fullscreen window.
+        let fullscreen_on = window_monitor_index(&monitor);
         self.error = None;
+        let initial = Some(self.current_region()).filter(Region::is_valid);
+        *self.region_picker.lock() = Some(
+            RegionPicker::new(
+                monitor,
+                fullscreen,
+                self.aspect_ratio,
+                initial,
+                action.unwrap_or(self.region_action),
+            )
+            .fullscreen_on(fullscreen_on),
+        );
+        ctx.request_repaint();
+    }
 
-        let (tx, rx) = mpsc::channel();
-        let wake = ctx.clone();
-        std::thread::spawn(move || {
-            // The desktop's screenshot service occasionally fails a first
-            // request; one retry makes region selection dependable.
-            let result = backend::grab(&target).or_else(|_| {
-                std::thread::sleep(Duration::from_millis(300));
-                backend::grab(&target)
-            });
-            let _ = tx.send(result.map_err(|err| err.to_string()));
-            wake.request_repaint();
-        });
-
-        self.task = Task::GrabbingRegion {
-            monitor,
-            fullscreen,
-            rx,
-        };
+    /// On XWayland, the display under Scroder's main window (or the primary
+    /// one), as the X server reports it.
+    fn monitor_under_window(&self, ctx: &egui::Context) -> Option<DisplaySource> {
+        if !windows_on_xwayland() {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let monitors = backend::x11_window_monitors();
+            let center = ctx.input(|i| i.viewport().outer_rect).map(|r| r.center());
+            let contains = |m: &DisplaySource| {
+                let (x, y) = m.logical_position();
+                let (w, h) = m.logical_size();
+                center.is_some_and(|c| Rect::from_min_size(pos2(x, y), vec2(w, h)).contains(c))
+            };
+            monitors
+                .iter()
+                .find(|m| contains(m))
+                .or_else(|| monitors.iter().find(|m| m.primary))
+                .or_else(|| monitors.first())
+                .cloned()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = ctx;
+            None
+        }
     }
 
     fn drive_region_picker(&mut self, ctx: &egui::Context) {
-        if let Some(at) = self.pending_region_record {
-            if Instant::now() >= at {
-                self.pending_region_record = None;
-                self.request_start();
+        if let Some(action) = self.pending_pick.take() {
+            if !self.is_busy() && matches!(self.task, Task::Idle) {
+                self.start_region_picker(ctx, Some(action));
+            }
+        }
+        if let Some((at, action)) = self.pending_region_capture {
+            let now = Instant::now();
+            if now >= at {
+                self.pending_region_capture = None;
+                match action {
+                    PickAction::Screenshot => self.take_screenshot_now(),
+                    PickAction::Record => self.start_now(),
+                }
             } else {
-                ctx.request_repaint_after(at - Instant::now());
+                ctx.request_repaint_after(at - now);
             }
         }
 
@@ -1345,13 +1417,29 @@ impl App {
                 _ => None,
             }
         };
-        let Some(mut picker) = finished else {
+        let Some(picker) = finished else {
             region_picker::show(ctx, &self.region_picker);
             return;
         };
 
         self.region_action = picker.action;
-        if let Some(region) = picker.region {
+        let region = picker.region.map(|region| {
+            if !self.caps.portal_source {
+                return region;
+            }
+            // The screen-sharing stream may report another pixel size than
+            // the selector measured; keep the area in the stream's pixels.
+            let measured = picker.monitor_size();
+            match self.portal_screen {
+                Some(stream) if stream != measured => scale_region(region, measured, stream),
+                Some(_) => region,
+                None => {
+                    self.portal_screen = Some(measured);
+                    region
+                }
+            }
+        });
+        if let Some(region) = region {
             self.region_enabled = true;
             self.region_x = region.x;
             self.region_y = region.y;
@@ -1360,29 +1448,11 @@ impl App {
         } else if !self.current_region().is_valid() {
             self.region_enabled = false;
         }
-        match (picker.outcome, picker.region) {
-            (PickOutcome::Capture(PickAction::Screenshot), Some(region)) => {
-                // Like the desktop's own tool, save exactly what was shown
-                // while selecting, without the selector in it.
-                let (mw, mh) = picker.monitor_size();
-                match picker
-                    .take_frame()
-                    .and_then(|frame| region_picker::crop_frame(&frame, region, mw, mh))
-                {
-                    Some(image) => {
-                        self.error = None;
-                        let dir = folder_or(&self.screenshot_dir, util::screenshots_dir);
-                        live_save_image(&self.live, image, dir);
-                    }
-                    None => self.take_screenshot(),
-                }
-            }
-            (PickOutcome::Capture(PickAction::Record), Some(_)) => {
-                // Give the selector's window time to leave the screen.
-                self.pending_region_record = Some(Instant::now() + Duration::from_millis(250));
-                ctx.request_repaint_after(Duration::from_millis(250));
-            }
-            _ => {}
+        if let (PickOutcome::Capture(action), Some(_)) = (picker.outcome, region) {
+            // Give the selector's window time to leave the screen first.
+            let delay = Duration::from_millis(300);
+            self.pending_region_capture = Some((Instant::now() + delay, action));
+            ctx.request_repaint_after(delay);
         }
         ctx.request_repaint();
     }
@@ -1403,6 +1473,8 @@ impl App {
                     self.begin_stop();
                 } else if has_cd {
                     self.live.lock().countdown = None;
+                } else if has_ready && self.region_active() {
+                    self.pending_pick = Some(PickAction::Record);
                 } else if has_ready {
                     live_begin_from_ready(&self.live);
                 } else if !busy && matches!(self.task, Task::Idle) {
@@ -1564,48 +1636,6 @@ impl App {
                     self.task = Task::PickingPortalSource { window, rx };
                 }
             },
-            Task::GrabbingRegion {
-                mut monitor,
-                fullscreen,
-                rx,
-            } => match rx.try_recv() {
-                Ok(Ok(frame)) => {
-                    if self.caps.portal_source {
-                        self.portal_screen = Some((frame.width, frame.height));
-                        monitor.width = frame.width;
-                        monitor.height = frame.height;
-                    }
-                    let initial = Some(self.current_region()).filter(|r| r.is_valid());
-                    *self.region_picker.lock() = Some(RegionPicker::new(
-                        monitor,
-                        fullscreen,
-                        self.aspect_ratio,
-                        initial,
-                        self.region_action,
-                        frame,
-                    ));
-                }
-                Ok(Err(err)) => {
-                    // Without a snapshot there is nothing to draw on: an
-                    // overlay would only darken the screen.
-                    eprintln!("region selection: could not capture the screen: {err}");
-                    self.region_enabled = false;
-                    self.error = Some(format!(
-                        "Could not capture the screen to select a region ({err}). Try Region again."
-                    ));
-                }
-                Err(TryRecvError::Disconnected) => {
-                    self.region_enabled = false;
-                    self.error = Some("Could not capture the screen to select a region. Try Region again.".into());
-                }
-                Err(TryRecvError::Empty) => {
-                    self.task = Task::GrabbingRegion {
-                        monitor,
-                        fullscreen,
-                        rx,
-                    };
-                }
-            },
             Task::Idle => {}
         }
     }
@@ -1692,7 +1722,7 @@ impl App {
             return;
         }
         let active = self.live.lock().is_busy()
-            || self.editor.has_unsaved_edits()
+            || self.editor.needs_save_prompt()
             || self.editor.is_exporting();
         if active {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -1833,23 +1863,19 @@ impl App {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!("v{}", crate::VERSION))
-                                .font(FontId::monospace(11.0))
-                                .color(p.muted_dim),
-                        );
-                        ui.label(RichText::new("·").size(11.0).color(p.border_hi));
-                        ui.label(
-                            RichText::new(&self.caps.encoder_label)
-                                .size(11.5)
-                                .color(p.muted),
-                        );
-                        ui.label(RichText::new("·").size(11.0).color(p.border_hi));
-                        ui.label(
-                            RichText::new(self.caps.platform)
-                                .size(11.5)
-                                .color(p.text_soft),
-                        );
+                        if button_sized(
+                            ui,
+                            Some(Icon::Sliders),
+                            "Settings",
+                            ButtonKind::Secondary,
+                            100.0,
+                            26.0,
+                        )
+                        .on_hover_text("Recording, audio, storage and shortcuts (Ctrl+,)")
+                        .clicked()
+                        {
+                            self.open_settings();
+                        }
                     });
                 });
             });
@@ -2008,7 +2034,7 @@ impl App {
         };
 
         studio_panel(ui, |ui| {
-            studio_tab_bar(ui, "Capture Source", Some(&meta));
+            studio_tab_bar(ui, "Preview", Some(&meta));
             egui::Frame::new()
                 .inner_margin(Margin::same(8))
                 .show(ui, |ui| {
@@ -2228,494 +2254,8 @@ impl App {
                         }
                     }
 
-                    if let Some((w, h)) = dims {
-                        let text = if self.aspect_ratio != AspectRatio::Auto {
-                            format!("{w} × {h} · {}", self.aspect_ratio.short())
-                        } else {
-                            format!("{w} × {h}")
-                        };
-                        let galley = painter.layout_no_wrap(
-                            text,
-                            FontId::monospace(11.0),
-                            p.text_soft,
-                        );
-                        let chip = Rect::from_min_size(
-                            pos2(area.left() + 6.0, area.bottom() - galley.size().y - 10.0),
-                            galley.size() + vec2(10.0, 4.0),
-                        );
-                        painter.rect_filled(
-                            chip,
-                            CornerRadius::same(2),
-                            Color32::from_black_alpha(190),
-                        );
-                        painter.galley(chip.min + vec2(5.0, 2.0), galley, p.text_soft);
-                    }
-
-                    // Source toolbar directly below preview
-                    ui.add_space(8.0);
-                    self.source_toolbar(ui);
-                });
-        });
-    }
-
-    fn source_toolbar(&mut self, ui: &mut egui::Ui) {
-        let p = pal();
-        // What to capture: whole screen, one window or a drawn region. The
-        // choice applies to recordings and screenshots alike.
-        self.capture_mode_tiles(ui);
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            let mut pick_portal: Option<bool> = None;
-            if self.caps.portal_source {
-                let is_window = self.mode == TargetMode::Window;
-                let has_saved = backend::has_saved_portal_source(is_window);
-                let what = if is_window { "Window" } else { "Screen" };
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(if has_saved {
-                        format!("Selected {what} ready")
-                    } else {
-                        format!("Choose {what} or pick on start")
-                    })
-                    .size(12.0)
-                    .color(p.muted),
-                );
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    let btn_label = if has_saved {
-                        format!("Change {what}…")
-                    } else {
-                        format!("Select {what}…")
-                    };
-                    if button_sized(
-                        ui,
-                        Some(if is_window { Icon::Window } else { Icon::Refresh }),
-                        &btn_label,
-                        if has_saved { ButtonKind::Secondary } else { ButtonKind::Primary },
-                        136.0,
-                        CONTROL_H,
-                    )
-                    .on_hover_text(format!("Open desktop {what} selector"))
-                    .clicked()
-                    {
-                        pick_portal = Some(is_window);
-                    }
-                });
-                if let Some(win) = pick_portal {
-                    self.start_pick_portal_source(win, ui.ctx());
-                }
-            } else {
-                match self.mode {
-                    TargetMode::Monitor => {
-                        let labels: Vec<String> = self.monitors.iter().map(|m| m.label()).collect();
-                        let current = labels
-                            .get(self.selected_monitor)
-                            .cloned()
-                            .unwrap_or_else(|| "No displays detected".to_string());
-                        let picker_w = (ui.available_width() - 34.0).max(120.0);
-                        ui.allocate_ui_with_layout(
-                            vec2(picker_w, CONTROL_H),
-                            egui::Layout::left_to_right(Align::Center),
-                            |ui| {
-                                select_index(ui, "monitor", &current, &labels, &mut self.selected_monitor);
-                            },
-                        );
-                        if icon_button_sized(ui, Icon::Refresh, "Refresh displays", CONTROL_H)
-                            .clicked()
-                        {
-                            self.refresh_sources();
-                        }
-                    }
-                    TargetMode::Window => {
-                        let labels: Vec<String> = self.windows.iter().map(|w| w.label()).collect();
-                        let current = labels
-                            .get(self.selected_window)
-                            .cloned()
-                            .unwrap_or_else(|| "No windows detected".to_string());
-                        let picker_w = (ui.available_width() - 34.0).max(120.0);
-                        ui.allocate_ui_with_layout(
-                            vec2(picker_w, CONTROL_H),
-                            egui::Layout::left_to_right(Align::Center),
-                            |ui| {
-                                select_index(ui, "window", &current, &labels, &mut self.selected_window);
-                            },
-                        );
-                        if icon_button_sized(ui, Icon::Refresh, "Refresh windows", CONTROL_H)
-                            .clicked()
-                        {
-                            self.refresh_windows();
-                        }
-                    }
-                }
-            }
-        });
-
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Aspect Ratio").size(11.5).color(p.muted));
-            let before_ratio = self.aspect_ratio;
-            let opts: Vec<(AspectRatio, &str)> =
-                AspectRatio::ALL.iter().map(|r| (*r, r.label())).collect();
-            select_enum(
-                ui,
-                "recorder_aspect_ratio",
-                self.aspect_ratio.short(),
-                &opts,
-                &mut self.aspect_ratio,
-            );
-            if before_ratio != self.aspect_ratio && self.region_enabled {
-                self.apply_ratio_to_region();
-            }
-            if self.aspect_ratio != AspectRatio::Auto && !self.region_active() {
-                segmented_sized(
-                    ui,
-                    "recorder_aspect_crop",
-                    &mut self.aspect_crop,
-                    &[(true, None, "Crop"), (false, None, "Fit")],
-                    vec2(124.0, CONTROL_H),
-                );
-            }
-        });
-
-        if self.region_active() {
-            ui.add_space(6.0);
-            self.region_toolbar(ui);
-        }
-    }
-
-    fn region_toolbar(&mut self, ui: &mut egui::Ui) {
-        let p = pal();
-        let (max_w, max_h) = if self.caps.portal_source {
-            self.portal_screen.unwrap_or((3840, 2160))
-        } else {
-            self.monitors
-                .get(self.selected_monitor)
-                .map(|m| (m.width, m.height))
-                .unwrap_or((0, 0))
-        };
-
-        egui::Frame::new()
-            .fill(p.input_bg)
-            .stroke(Stroke::new(1.0, p.border_soft))
-            .corner_radius(CornerRadius::same(theme::RADIUS))
-            .inner_margin(Margin::symmetric(8, 6))
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    number_field(ui, "X", &mut self.region_x, 0..=max_w);
-                    number_field(ui, "Y", &mut self.region_y, 0..=max_h);
-                    number_field(ui, "W", &mut self.region_width, 2..=max_w.max(2));
-                    number_field(ui, "H", &mut self.region_height, 2..=max_h.max(2));
-                    ui.add_space(4.0);
-                    if button_sized(
-                        ui,
-                        Some(Icon::Crop),
-                        "Select on screen",
-                        ButtonKind::Secondary,
-                        138.0,
-                        26.0,
-                    )
-                    .clicked()
-                    {
-                        self.start_region_picker(ui.ctx());
-                    }
-                    if button_sized(
-                        ui,
-                        Some(Icon::Monitor),
-                        "Full Screen",
-                        ButtonKind::Secondary,
-                        108.0,
-                        26.0,
-                    )
-                    .on_hover_text("Turn off region and capture the full screen")
-                    .clicked()
-                    {
-                        self.region_enabled = false;
-                    }
-                });
-                if self.current_region().normalized(max_w, max_h).is_none() {
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("Select an area on screen or enter valid dimensions.")
-                            .size(11.0)
-                            .color(p.caution),
-                    );
-                }
-            });
-    }
-
-    fn mixer_panel(&mut self, ui: &mut egui::Ui) {
-        let p = pal();
-        studio_panel(ui, |ui| {
-            studio_tab_bar(ui, "Inputs", None);
-            egui::Frame::new()
-                .inner_margin(Margin::same(8))
-                .show(ui, |ui| {
-                    ui.columns(3, |cols| {
-                        // Channel 1: System Audio
-                        let sys_avail = self.caps.system_audio;
-                        let mut sys_on = self.system_audio && sys_avail;
-                        let sys_note = self
-                            .caps
-                            .system_audio_note
-                            .as_deref()
-                            .unwrap_or("Desktop output");
-                        mixer_channel(
-                            &mut cols[0],
-                            "mixer_sys",
-                            Icon::Speaker,
-                            "System Audio",
-                            if sys_avail { "Active desktop sink" } else { "Unavailable" },
-                            &mut sys_on,
-                            sys_avail,
-                            sys_note,
-                        );
-                        if sys_avail {
-                            self.system_audio = sys_on;
-                        }
-
-                        // Channel 2: Microphone
-                        mixer_channel(
-                            &mut cols[1],
-                            "mixer_mic",
-                            Icon::Microphone,
-                            "Microphone",
-                            "Default input",
-                            &mut self.microphone,
-                            true,
-                            "Record microphone input",
-                        );
-
-                        // Channel 3: Webcam
-                        let cam_avail = !self.webcam_devices.is_empty();
-                        let cam_sub = if cam_avail {
-                            self.webcam_devices
-                                .get(self.webcam_device)
-                                .map(|s| truncate(s, 22))
-                                .unwrap_or_else(|| "Camera".into())
-                        } else {
-                            "No camera".into()
-                        };
-                        mixer_channel(
-                            &mut cols[2],
-                            "mixer_cam",
-                            Icon::Camera,
-                            "Webcam Overlay",
-                            &cam_sub,
-                            &mut self.webcam_enabled,
-                            cam_avail,
-                            "Composite webcam bubble into recording",
-                        );
-                    });
-
-                    if self.webcam_enabled && !self.webcam_devices.is_empty() {
-                        ui.add_space(6.0);
-                        egui::Frame::new()
-                            .fill(p.input_bg)
-                            .stroke(Stroke::new(1.0, p.border_soft))
-                            .corner_radius(CornerRadius::same(theme::RADIUS))
-                            .inner_margin(Margin::symmetric(8, 6))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    let labels: Vec<String> = self
-                                        .webcam_devices
-                                        .iter()
-                                        .map(|n| truncate(n, 32))
-                                        .collect();
-                                    let current = labels
-                                        .get(self.webcam_device)
-                                        .cloned()
-                                        .unwrap_or_else(|| "Camera".into());
-                                    ui.allocate_ui_with_layout(
-                                        vec2(170.0, 26.0),
-                                        egui::Layout::left_to_right(Align::Center),
-                                        |ui| {
-                                            select_index(
-                                                ui,
-                                                "webcam_device",
-                                                &current,
-                                                &labels,
-                                                &mut self.webcam_device,
-                                            );
-                                        },
-                                    );
-                                    if icon_button_sized(
-                                        ui,
-                                        Icon::Refresh,
-                                        "Refresh cameras",
-                                        26.0,
-                                    )
-                                    .clicked()
-                                    {
-                                        self.refresh_webcams();
-                                    }
-                                    ui.add_space(4.0);
-                                    ui.spacing_mut().slider_width = 76.0;
-                                    ui.add(
-                                        egui::Slider::new(&mut self.webcam_size, 8..=60)
-                                            .suffix("%")
-                                            .show_value(true),
-                                    )
-                                    .on_hover_text("Overlay size (% of video height)");
-                                    ui.allocate_ui_with_layout(
-                                        vec2(110.0, 26.0),
-                                        egui::Layout::left_to_right(Align::Center),
-                                        |ui| {
-                                            select_enum(
-                                                ui,
-                                                "webcam_corner",
-                                                self.webcam_corner.label(),
-                                                &Corner::ALL
-                                                    .map(|c| (c, c.label())),
-                                                &mut self.webcam_corner,
-                                            );
-                                        },
-                                    );
-                                    let mirror_kind = if self.webcam_mirror {
-                                        ButtonKind::Primary
-                                    } else {
-                                        ButtonKind::Secondary
-                                    };
-                                    if button_sized(
-                                        ui,
-                                        Some(Icon::Mirror),
-                                        "Mirror",
-                                        mirror_kind,
-                                        72.0,
-                                        26.0,
-                                    )
-                                    .clicked()
-                                    {
-                                        self.webcam_mirror = !self.webcam_mirror;
-                                    }
-                                });
-                            });
-                    }
-                });
-        });
-    }
-
-    fn settings_panel(&mut self, ui: &mut egui::Ui) {
-        let p = pal();
-        studio_panel(ui, |ui| {
-            studio_tab_bar(ui, "Recording Settings", None);
-            egui::Frame::new()
-                .inner_margin(Margin::same(10))
-                .show(ui, |ui| {
-                    ui.columns(2, |cols| {
-                        // Left column: Video Encoding
-                        cols[0].vertical(|ui| {
-                            ui.label(RichText::new("Frame Rate").size(11.5).color(p.muted));
-                            segmented_sized(
-                                ui,
-                                "fps",
-                                &mut self.fps,
-                                &[
-                                    (24u32, None, "24"),
-                                    (30, None, "30"),
-                                    (60, None, "60"),
-                                    (120, None, "120"),
-                                ],
-                                vec2(ui.available_width(), 26.0),
-                            );
-                            ui.add_space(6.0);
-                            ui.columns(2, |sub| {
-                                sub[0].vertical(|ui| {
-                                    ui.label(RichText::new("Quality").size(11.5).color(p.muted));
-                                    select_enum(
-                                        ui,
-                                        "quality",
-                                        self.quality.short(),
-                                        &Quality::ALL.map(|q| (q, q.label())),
-                                        &mut self.quality,
-                                    );
-                                });
-                                sub[1].vertical(|ui| {
-                                    ui.label(RichText::new("Codec").size(11.5).color(p.muted));
-                                    if self.caps.hevc {
-                                        select_enum(
-                                            ui,
-                                            "codec",
-                                            self.codec.label(),
-                                            &[
-                                                (Codec::H264, "H.264"),
-                                                (Codec::Hevc, "HEVC"),
-                                            ],
-                                            &mut self.codec,
-                                        );
-                                    } else {
-                                        ui.add_enabled_ui(false, |ui| {
-                                            select_enum(
-                                                ui,
-                                                "codec",
-                                                "H.264",
-                                                &[(Codec::H264, "H.264")],
-                                                &mut self.codec,
-                                            );
-                                        })
-                                        .response
-                                        .on_disabled_hover_text(
-                                            "HEVC is not available with this encoder",
-                                        );
-                                    }
-                                });
-                            });
-                        });
-
-                        // Right column: Timing & Behavior
-                        cols[1].vertical(|ui| {
-                            ui.label(RichText::new("Countdown").size(11.5).color(p.muted));
-                            segmented_sized(
-                                ui,
-                                "countdown",
-                                &mut self.countdown_secs,
-                                &[
-                                    (0u8, None, "Off"),
-                                    (3, None, "3s"),
-                                    (5, None, "5s"),
-                                    (10, None, "10s"),
-                                ],
-                                vec2(ui.available_width(), 26.0),
-                            );
-                            ui.add_space(6.0);
-                            ui.label(RichText::new("Auto-Stop").size(11.5).color(p.muted));
-                            segmented_sized(
-                                ui,
-                                "max_duration",
-                                &mut self.max_duration_secs,
-                                &[
-                                    (0u64, None, "Off"),
-                                    (60, None, "1m"),
-                                    (300, None, "5m"),
-                                    (600, None, "10m"),
-                                    (1800, None, "30m"),
-                                    (3600, None, "1h"),
-                                ],
-                                vec2(ui.available_width(), 26.0),
-                            );
-                        });
-                    });
-
-                    ui.add_space(8.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.checkbox(&mut self.capture_cursor, "Show cursor");
-                        ui.add_space(8.0);
-                        ui.checkbox(&mut self.minimize_on_record, "Minimize while recording");
-                        if self.caps.global_hotkeys {
-                            ui.add_space(8.0);
-                            ui.checkbox(&mut self.hotkeys_enabled, "Global hotkeys (F9–F11)");
-                        }
-                    });
-                    if let Some(err) = &self.hotkey_error {
-                        ui.add_space(4.0);
-                        info_note(
-                            ui,
-                            Icon::Alert,
-                            &format!("Global hotkeys unavailable: {err}"),
-                            p.caution,
-                        );
-                    } else if let Some(note) = &self.caps.hotkey_note {
-                        ui.add_space(4.0);
-                        info_note(ui, Icon::Keyboard, note, p.muted_dim);
-                    }
+                    ui.add_space(6.0);
+                    self.source_row(ui);
                 });
         });
     }
@@ -2838,8 +2378,6 @@ impl App {
                             ("Select Window", "Choose window in system dialog")
                         } else if matches!(self.task, Task::PickingPortalSource { window: false, .. }) {
                             ("Select Screen", "Choose screen in system dialog")
-                        } else if matches!(self.task, Task::GrabbingRegion { .. }) {
-                            ("Preparing Region", "Capturing screen preview for selection")
                         } else {
                             ("Working", "Please wait")
                         };
@@ -2869,51 +2407,8 @@ impl App {
     }
 
     fn idle_view(&mut self, ui: &mut egui::Ui, shortcuts: bool) {
-        let p = pal();
         let blocked = self.setup_needed();
 
-        let source = self.source_summary();
-        let ratio_str = if self.aspect_ratio == AspectRatio::Auto {
-            String::new()
-        } else {
-            format!(" ({})", self.aspect_ratio.short())
-        };
-        let output = match self.output_dimensions() {
-            Some((w, h)) => format!("{w}×{h}{ratio_str} · {}fps · {}", self.fps, self.quality.short()),
-            None => format!("{}fps{ratio_str} · {} · {}", self.fps, self.codec.label(), self.quality.short()),
-        };
-        let mut audio = Vec::new();
-        if self.system_audio && self.caps.system_audio {
-            audio.push("System");
-        }
-        if self.microphone {
-            audio.push("Mic");
-        }
-        let audio_text = if audio.is_empty() {
-            "Muted".to_string()
-        } else {
-            audio.join(" + ")
-        };
-
-        egui::Frame::new()
-            .fill(p.input_bg)
-            .stroke(Stroke::new(1.0, p.border_soft))
-            .corner_radius(CornerRadius::same(theme::RADIUS))
-            .inner_margin(Margin::symmetric(8, 6))
-            .show(ui, |ui| {
-                detail_row(ui, "Source", &source);
-                detail_row(ui, "Format", &output);
-                detail_row(ui, "Audio", &audio_text);
-                if self.webcam_enabled && !self.webcam_devices.is_empty() {
-                    detail_row(
-                        ui,
-                        "Webcam",
-                        &format!("{}% · {}", self.webcam_size, self.webcam_corner.label()),
-                    );
-                }
-            });
-
-        ui.add_space(10.0);
         let mut open_card = false;
         let mut shot = false;
         let card_ready = self.live.lock().ready.is_some();
@@ -2923,29 +2418,45 @@ impl App {
             } else {
                 "New Recording"
             };
-            if studio_record_action(ui, rec_label, 44.0)
-                .on_hover_text("Open the capture card to choose what to record and start (F9)")
+            let height = 42.0;
+            let gap = 8.0;
+            let shot_w = ((ui.available_width() - gap) * 0.4).max(110.0);
+            let rec_w = (ui.available_width() - gap - shot_w).max(120.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.allocate_ui_with_layout(
+                    vec2(rec_w, height),
+                    egui::Layout::left_to_right(Align::Center),
+                    |ui| {
+                        if studio_record_action(ui, rec_label, height)
+                            .on_hover_text(
+                                "Open the capture card to choose what to record and start (F9)",
+                            )
+                            .clicked()
+                        {
+                            open_card = true;
+                        }
+                    },
+                );
+                let tip = if shortcuts {
+                    "Take a screenshot (F11)"
+                } else {
+                    "Take a screenshot"
+                };
+                if button_sized(
+                    ui,
+                    Some(Icon::Screenshot),
+                    "Screenshot",
+                    ButtonKind::Secondary,
+                    shot_w,
+                    height,
+                )
+                .on_hover_text(tip)
                 .clicked()
-            {
-                open_card = true;
-            }
-            ui.add_space(6.0);
-            let shot_label = if shortcuts {
-                "Take Screenshot   [F11]"
-            } else {
-                "Take Screenshot"
-            };
-            if wide_button(
-                ui,
-                Some(Icon::Screenshot),
-                shot_label,
-                ButtonKind::Secondary,
-                34.0,
-            )
-            .clicked()
-            {
-                shot = true;
-            }
+                {
+                    shot = true;
+                }
+            });
         });
         if open_card {
             self.open_recorder_card(ui.ctx());
@@ -3381,72 +2892,67 @@ impl App {
         });
     }
 
-    fn destination_panel(&mut self, ui: &mut egui::Ui) {
+    /// The recordings and screenshots folders (Settings › Storage).
+    fn folder_rows(&mut self, ui: &mut egui::Ui) {
         let p = pal();
-        studio_panel(ui, |ui| {
-            studio_tab_bar(ui, "Save Locations", None);
-            egui::Frame::new()
-                .inner_margin(Margin::same(8))
-                .show(ui, |ui| {
-                    let mut browse = None;
-                    let mut open = None;
-                    for (kind, label) in [
-                        (FolderKind::Recordings, "Videos"),
-                        (FolderKind::Screenshots, "Shots"),
-                    ] {
-                        let value = match kind {
-                            FolderKind::Recordings => &mut self.output_dir,
-                            FolderKind::Screenshots => &mut self.screenshot_dir,
-                        };
-                        ui.horizontal(|ui| {
-                            ui.allocate_ui_with_layout(
-                                vec2(44.0, 26.0),
-                                egui::Layout::left_to_right(Align::Center),
-                                |ui| {
-                                    ui.label(RichText::new(label).size(11.5).color(p.muted));
-                                },
-                            );
-                            let btn_space = 2.0 * 26.0 + 2.0 * ui.spacing().item_spacing.x + 2.0;
-                            let input_w = (ui.available_width() - btn_space).max(60.0);
-                            let input = egui::TextEdit::singleline(value)
-                                .desired_width(input_w)
-                                .font(FontId::monospace(11.0))
-                                .text_color(p.text_soft)
-                                .hint_text("Folder path")
-                                .frame(
-                                    egui::Frame::new()
-                                        .fill(p.input_bg)
-                                        .corner_radius(CornerRadius::same(theme::RADIUS))
-                                        .stroke(Stroke::new(1.0, p.border))
-                                        .inner_margin(Margin::symmetric(6, 5)),
-                                );
-                            ui.add_sized(vec2(input_w, 26.0), input)
-                                .on_hover_text(value.as_str());
-                            if icon_button_sized(ui, Icon::Folder, "Browse…", 26.0).clicked() {
-                                browse = Some(kind);
-                            }
-                            if icon_button_sized(ui, Icon::Open, "Open folder", 26.0).clicked() {
-                                open = Some(kind);
-                            }
-                        });
-                    }
+        let mut browse = None;
+        let mut open = None;
+        for (kind, label) in [
+            (FolderKind::Recordings, "Recordings"),
+            (FolderKind::Screenshots, "Screenshots"),
+        ] {
+            let value = match kind {
+                FolderKind::Recordings => &mut self.output_dir,
+                FolderKind::Screenshots => &mut self.screenshot_dir,
+            };
+            ui.horizontal(|ui| {
+                let (label_rect, _) = ui.allocate_exact_size(vec2(96.0, 26.0), Sense::hover());
+                ui.painter().text(
+                    label_rect.left_center(),
+                    Align2::LEFT_CENTER,
+                    label,
+                    FontId::proportional(12.5),
+                    p.text_soft,
+                );
+                let btn_space = 2.0 * 26.0 + 2.0 * ui.spacing().item_spacing.x + 2.0;
+                let input_w = (ui.available_width() - btn_space).max(60.0);
+                let input = egui::TextEdit::singleline(value)
+                    .desired_width(input_w)
+                    .font(FontId::monospace(11.0))
+                    .text_color(p.text_soft)
+                    .hint_text("Folder path")
+                    .frame(
+                        egui::Frame::new()
+                            .fill(p.input_bg)
+                            .corner_radius(CornerRadius::same(theme::RADIUS))
+                            .stroke(Stroke::new(1.0, p.border))
+                            .inner_margin(Margin::symmetric(6, 5)),
+                    );
+                ui.add_sized(vec2(input_w, 26.0), input)
+                    .on_hover_text(value.as_str());
+                if icon_button_sized(ui, Icon::Folder, "Browse…", 26.0).clicked() {
+                    browse = Some(kind);
+                }
+                if icon_button_sized(ui, Icon::Open, "Open folder", 26.0).clicked() {
+                    open = Some(kind);
+                }
+            });
+        }
 
-                    if let Some(kind) = browse {
-                        self.browse_folder(kind);
-                    }
-                    match open {
-                        Some(FolderKind::Recordings) => {
-                            let dir = self.output_dir.clone();
-                            self.open_folder(&dir, util::recordings_dir);
-                        }
-                        Some(FolderKind::Screenshots) => {
-                            let dir = self.screenshot_dir.clone();
-                            self.open_folder(&dir, util::screenshots_dir);
-                        }
-                        None => {}
-                    }
-                });
-        });
+        if let Some(kind) = browse {
+            self.browse_folder(kind);
+        }
+        match open {
+            Some(FolderKind::Recordings) => {
+                let dir = self.output_dir.clone();
+                self.open_folder(&dir, util::recordings_dir);
+            }
+            Some(FolderKind::Screenshots) => {
+                let dir = self.screenshot_dir.clone();
+                self.open_folder(&dir, util::screenshots_dir);
+            }
+            None => {}
+        }
     }
 
     fn notifications(&mut self, ui: &mut egui::Ui) {
@@ -3823,6 +3329,14 @@ impl App {
                     key_esc = true;
                 }
             });
+            // In Region mode the area selector confirms the area before a
+            // recording or screenshot starts; the main window opens it.
+            let region_mode = live.lock().card.mode == CaptureMode::Region;
+            let card_ctx = bctx.clone();
+            let pick = |action: PickAction| {
+                live.lock().card_requests.push(CardRequest::Capture(action));
+                card_ctx.request_repaint_of(egui::ViewportId::ROOT);
+            };
             if key_f9 {
                 let (has_rec, has_ready) = {
                     let l = live.lock();
@@ -3830,6 +3344,8 @@ impl App {
                 };
                 if has_rec {
                     live_stop(&live);
+                } else if has_ready && region_mode {
+                    pick(PickAction::Record);
                 } else if has_ready {
                     live_begin_from_ready(&live);
                 }
@@ -3837,8 +3353,13 @@ impl App {
             if key_f10 {
                 live_toggle_pause(&live);
             }
+            let recording_now = live.lock().recording.is_some();
             if key_f11 {
-                live_screenshot(&live, None);
+                if region_mode && !recording_now {
+                    pick(PickAction::Screenshot);
+                } else {
+                    live_screenshot(&live, None);
+                }
             }
             if key_esc {
                 let mut l = live.lock();
@@ -3950,7 +3471,11 @@ impl App {
                 bctx.request_repaint_of(egui::ViewportId::ROOT);
             }
             if acts.start {
-                live_begin_from_ready(&live);
+                if region_mode {
+                    pick(PickAction::Record);
+                } else {
+                    live_begin_from_ready(&live);
+                }
             }
             if acts.restart {
                 live_restart(&live);
@@ -3962,7 +3487,11 @@ impl App {
                 live_stop(&live);
             }
             if acts.shot {
-                live_screenshot(&live, None);
+                if region_mode && !recording_now {
+                    pick(PickAction::Screenshot);
+                } else {
+                    live_screenshot(&live, None);
+                }
             }
             if acts.cancel_countdown {
                 live.lock().countdown = None;
@@ -4148,6 +3677,13 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// Transparent, so the see-through windows (the floating card's rounded
+    /// corners and the area selector) show what is behind them. The main
+    /// window paints every pixel itself.
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0; 4]
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if let Some(snapshot) = &mut self.snapshot {
             snapshot.tick(ctx);
@@ -4196,6 +3732,9 @@ impl eframe::App for App {
         }
 
         let p = pal();
+        // The window allows transparency (see `run`); keep it opaque.
+        ctx.layer_painter(egui::LayerId::background())
+            .rect_filled(ctx.content_rect(), 0.0, p.bg);
 
         let header_h = if cfg!(target_os = "macos") { 36.0 } else { 66.0 };
         egui::Panel::top("app_header")
@@ -4215,6 +3754,11 @@ impl eframe::App for App {
             });
 
         self.handle_dropped_files(&ctx);
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
+            self.open_settings();
+        }
+        self.snapshot_settings();
+        self.settings_window(&ctx);
 
         if self.page == Page::Edit {
             let events = self.editor.ui(ui);
@@ -4240,7 +3784,6 @@ impl eframe::App for App {
             .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin::same(gap)))
             .show_separator_line(true)
             .show(ui, |ui| {
-                let locked = self.is_busy();
                 egui::ScrollArea::vertical()
                     .id_salt("control_scroll")
                     .auto_shrink([false, false])
@@ -4248,7 +3791,6 @@ impl eframe::App for App {
                         ui.spacing_mut().item_spacing.y = PANEL_GAP;
                         self.controls_panel(ui);
                         self.recent_panel(ui);
-                        ui.add_enabled_ui(!locked, |ui| self.destination_panel(ui));
                     });
             });
 
@@ -4256,37 +3798,10 @@ impl eframe::App for App {
             .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin::same(gap)))
             .show(ui, |ui| {
                 let locked = self.is_busy();
-                let avail_h = ui.available_height();
-                let max_preview = (avail_h - 240.0).max(160.0);
-                let monitor_h = self.recorder_preview_h.clamp(140.0, max_preview);
-                egui::ScrollArea::vertical()
-                    .id_salt("studio_scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.add_enabled_ui(!locked, |ui| {
-                            self.studio_stage_panel(ui, monitor_h);
-                            let (split_rect, split_resp) = ui.allocate_exact_size(
-                                vec2(ui.available_width(), 6.0),
-                                Sense::drag(),
-                            );
-                            if split_resp.hovered() || split_resp.dragged() {
-                                ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
-                                ui.painter().line_segment(
-                                    [split_rect.left_center(), split_rect.right_center()],
-                                    Stroke::new(1.5, p.accent),
-                                );
-                            }
-                            if split_resp.dragged() {
-                                self.recorder_preview_h = (self.recorder_preview_h
-                                    + split_resp.drag_delta().y)
-                                    .clamp(140.0, max_preview);
-                            }
-                            self.mixer_panel(ui);
-                            ui.add_space(PANEL_GAP);
-                            self.settings_panel(ui);
-                        });
-                    });
+                // The preview takes the whole column; the panel header and the
+                // source line under it take the rest.
+                let monitor_h = (ui.available_height() - 98.0).max(160.0);
+                ui.add_enabled_ui(!locked, |ui| self.studio_stage_panel(ui, monitor_h));
             });
 
         self.quit_dialog(&ctx);
@@ -4403,104 +3918,6 @@ fn panel_header_with_action(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn mixer_channel(
-    ui: &mut egui::Ui,
-    id: &str,
-    icon: Icon,
-    name: &str,
-    sub: &str,
-    value: &mut bool,
-    available: bool,
-    tooltip: &str,
-) {
-    let p = pal();
-    let enabled = ui.is_enabled() && available;
-    let sense = if enabled {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
-    let resp = ui.interact(rect, ui.scope_id().with(id), sense);
-    if resp.clicked() {
-        *value = !*value;
-    }
-    let on = *value && available;
-    let hovered = resp.hovered() && enabled;
-    let fill = match (on, hovered) {
-        (true, true) => p.surface_elevated,
-        (true, false) => p.accent_tint,
-        (false, true) => p.surface_elevated,
-        (false, false) => p.input_bg,
-    };
-    let border = match (on, hovered) {
-        (true, _) => p.accent_border.gamma_multiply(0.7),
-        (false, true) => p.border_hi,
-        (false, false) => p.border_soft,
-    };
-    ui.painter().rect(
-        rect,
-        CornerRadius::same(theme::RADIUS),
-        fill,
-        Stroke::new(1.0, border),
-        StrokeKind::Inside,
-    );
-
-    let painter = ui.painter_at(rect);
-    icons::paint(
-        &painter,
-        Rect::from_center_size(pos2(rect.left() + 16.0, rect.top() + 18.0), Vec2::splat(16.0)),
-        icon,
-        if on { p.accent_hi } else { p.muted_dim },
-    );
-    painter.text(
-        pos2(rect.left() + 30.0, rect.top() + 18.0),
-        Align2::LEFT_CENTER,
-        name,
-        FontId::new(12.0, theme::bold()),
-        if available { p.text } else { p.muted_dim },
-    );
-
-    let pill_rect = Rect::from_min_size(
-        pos2(rect.right() - 42.0, rect.top() + 9.0),
-        vec2(34.0, 18.0),
-    );
-    painter.rect(
-        pill_rect,
-        CornerRadius::same(2),
-        if on { p.accent } else { p.surface_elevated },
-        Stroke::new(1.0, if on { p.accent_hi } else { p.border }),
-        StrokeKind::Inside,
-    );
-    painter.text(
-        pill_rect.center(),
-        Align2::CENTER_CENTER,
-        if !available {
-            "N/A"
-        } else if on {
-            "ON"
-        } else {
-            "OFF"
-        },
-        FontId::new(10.0, theme::bold()),
-        if on { Color32::WHITE } else { p.muted },
-    );
-
-    let mut job = egui::text::LayoutJob::simple_singleline(
-        sub.to_string(),
-        FontId::proportional(11.0),
-        if on { p.text_soft } else { p.muted_dim },
-    );
-    job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() - 16.0);
-    let galley = painter.layout_job(job);
-    painter.galley(pos2(rect.left() + 10.0, rect.bottom() - 19.0), galley, p.muted);
-
-    if hovered {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    resp.on_hover_text(tooltip);
-}
-
 fn studio_record_action(ui: &mut egui::Ui, label: &str, height: f32) -> egui::Response {
     let p = pal();
     let (rect, response) =
@@ -4882,27 +4299,6 @@ pub(crate) fn segmented_sized<T: PartialEq + Copy>(
     outer
 }
 
-
-fn number_field(
-    ui: &mut egui::Ui,
-    label: &str,
-    value: &mut u32,
-    range: std::ops::RangeInclusive<u32>,
-) {
-    let p = pal();
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        ui.label(RichText::new(label).size(11.0).color(p.muted_dim));
-        ui.add_sized(
-            vec2(64.0, 24.0),
-            egui::DragValue::new(value)
-                .range(range)
-                .speed(1.0)
-                .suffix(" px"),
-        );
-    });
-}
-
 pub(crate) fn button_sized(
     ui: &mut egui::Ui,
     icon: Option<Icon>,
@@ -5062,17 +4458,6 @@ fn stat(ui: &mut egui::Ui, label: &str, value: &str) {
     });
 }
 
-fn detail_row(ui: &mut egui::Ui, label: &str, value: &str) {
-    let p = pal();
-    ui.horizontal(|ui| {
-        ui.set_height(18.0);
-        ui.label(RichText::new(label).size(11.5).color(p.muted));
-        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-            ui.add(egui::Label::new(RichText::new(value).size(11.5).color(p.text_soft)).truncate())
-                .on_hover_text(value);
-        });
-    });
-}
 
 // ---------------------------------------------------------------------------
 // Misc
@@ -5166,6 +4551,45 @@ fn window_icon() -> egui::IconData {
     }
 }
 
+/// On a Wayland session, run the windows through XWayland when it is there.
+///
+/// Wayland gives applications no way to keep a window above the others, and
+/// the floating capture card has to stay visible while the user works in other
+/// apps. Capture itself still goes through the desktop portal, which does not
+/// depend on how our windows are shown. `SCRODER_NATIVE_WAYLAND=1` keeps the
+/// native Wayland windows.
+#[cfg(target_os = "linux")]
+fn x11_event_loop() -> Option<eframe::EventLoopBuilderHook> {
+    if !windows_on_xwayland() {
+        return None;
+    }
+    Some(Box::new(|builder| {
+        use winit::platform::x11::EventLoopBuilderExtX11;
+        builder.with_x11();
+    }))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn x11_event_loop() -> Option<eframe::EventLoopBuilderHook> {
+    None
+}
+
+/// Whether this Wayland session shows our windows through XWayland.
+#[cfg(target_os = "linux")]
+fn windows_on_xwayland() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let has_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+        let native = std::env::var_os("SCRODER_NATIVE_WAYLAND").is_some_and(|v| v != "0");
+        backend::is_wayland_session() && has_x11 && !native
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn windows_on_xwayland() -> bool {
+    false
+}
+
 pub fn run(open: Vec<PathBuf>) -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -5175,7 +4599,12 @@ pub fn run(open: Vec<PathBuf>) -> anyhow::Result<()> {
             .with_icon(window_icon())
             .with_inner_size([1180.0, 780.0])
             .with_min_inner_size([980.0, 640.0])
-            .with_resizable(true),
+            .with_resizable(true)
+            // All windows share the main window's graphics setup, so it has
+            // to allow transparency for the floating card and the area
+            // selector to be see-through. It paints itself fully opaque.
+            .with_transparent(cfg!(target_os = "linux")),
+        event_loop_builder: x11_event_loop(),
         ..Default::default()
     };
 

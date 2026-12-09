@@ -1004,6 +1004,12 @@ impl Editor {
         self.dirty && !self.clips.is_empty()
     }
 
+    /// Whether closing would lose work: the timeline changed since it was
+    /// saved, or it was never saved as a project.
+    pub fn needs_save_prompt(&self) -> bool {
+        !self.clips.is_empty() && (self.dirty || self.project_path.is_none())
+    }
+
     pub fn is_exporting(&self) -> bool {
         matches!(self.export, ExportState::Running(_))
     }
