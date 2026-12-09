@@ -156,7 +156,10 @@ else
     set -- "$@" \
         --enable-videotoolbox --enable-audiotoolbox --enable-avfoundation \
         --enable-coreimage --enable-securetransport --enable-pthreads \
-        --enable-zlib --enable-bzlib --enable-iconv
+        --enable-zlib --enable-bzlib --enable-iconv \
+        --extra-libs=-liconv
+    # With --disable-autodetect, configure expects iconv in the C library and
+    # never adds -liconv. On macOS iconv lives in the system's libiconv.
     if [ -n "$arch" ]; then
         flags="-arch $arch -mmacosx-version-min=11.0"
         set -- "$@" --enable-cross-compile --target-os=darwin --arch="$arch" \
