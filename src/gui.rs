@@ -37,6 +37,8 @@ use settings::SettingsSection;
 const RECORDING_BAR_TITLE: &str = "Scroder recording controls";
 const PANEL_GAP: f32 = 4.0;
 const PANEL_TAB_H: f32 = 28.0;
+/// Height of the title bar.
+const HEADER_H: f32 = 42.0;
 /// Height shared by buttons, inputs and dropdowns that sit side by side.
 pub(crate) const CONTROL_H: f32 = 28.0;
 
@@ -1744,147 +1746,118 @@ impl App {
     // Studio Top Bar & Footer
     // -----------------------------------------------------------------
 
+    /// The single bar across the top: brand on the left, the Recorder /
+    /// Editor switch in the middle, Settings and (where Scroder draws its own
+    /// frame) the window controls on the right. The empty parts of the bar
+    /// move the window and double-click to maximize.
     fn header(&mut self, ui: &mut egui::Ui) {
         let p = pal();
         let ctx = ui.ctx().clone();
         let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         let custom_chrome = cfg!(not(target_os = "macos"));
-
-        if custom_chrome {
-            let title_frame = egui::Frame::new()
-                .fill(p.bg)
-                .inner_margin(Margin::ZERO)
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.set_height(30.0);
-                    let bar_rect = ui.available_rect_before_wrap();
-                    let ctrls_w = 3.0 * 38.0;
-                    let drag_rect = Rect::from_min_max(
-                        bar_rect.min,
-                        pos2((bar_rect.max.x - ctrls_w).max(bar_rect.min.x + 80.0), bar_rect.max.y),
-                    );
-                    let drag_resp = ui.interact(
-                        drag_rect,
-                        ui.scope_id().with("window-title-drag"),
-                        Sense::click_and_drag(),
-                    );
-                    if drag_resp.drag_started() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                    }
-                    if drag_resp.double_clicked() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
-                    }
-
-                    ui.horizontal_centered(|ui| {
-                        ui.add_space(10.0);
-                        ui.add(
-                            egui::Image::new(&self.logo_texture)
-                                .fit_to_exact_size(Vec2::splat(16.0))
-                                .corner_radius(CornerRadius::same(2)),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(&self.window_title)
-                                .size(12.0)
-                                .family(theme::bold())
-                                .color(p.text_soft),
-                        );
-
-                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 0.0;
-                            if window_ctrl_button(ui, Icon::Close, "Close", true).clicked() {
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                            }
-                            if window_ctrl_button(
-                                ui,
-                                if maximized {
-                                    Icon::WinRestore
-                                } else {
-                                    Icon::WinMaximize
-                                },
-                                if maximized { "Restore" } else { "Maximize" },
-                                false,
-                            )
-                            .clicked()
-                            {
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
-                            }
-                            if window_ctrl_button(ui, Icon::WinMinimize, "Minimize", false)
-                                .clicked()
-                            {
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                            }
-                        });
-                    });
-                });
-            let r = title_frame.response.rect;
-            ui.painter().line_segment(
-                [r.left_bottom(), r.right_bottom()],
-                Stroke::new(1.0, p.border_soft),
-            );
-        }
-
-        let nav_frame = egui::Frame::new()
-            .fill(p.panel_header)
-            .inner_margin(Margin::symmetric(10, 4))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.set_height(28.0);
-                ui.horizontal_centered(|ui| {
-                    if !custom_chrome {
-                        ui.add(
-                            egui::Image::new(&self.logo_texture)
-                                .fit_to_exact_size(Vec2::splat(20.0))
-                                .corner_radius(CornerRadius::same(3)),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(crate::APP_NAME)
-                                .size(13.5)
-                                .family(theme::bold())
-                                .color(p.text),
-                        );
-                        ui.add_space(12.0);
-                    }
-
-                    let before = self.page;
-                    segmented_sized(
-                        ui,
-                        "page",
-                        &mut self.page,
-                        &[
-                            (Page::Record, Some(Icon::Record), "Recorder"),
-                            (Page::Edit, Some(Icon::Edit), "Editor"),
-                        ],
-                        vec2(196.0, 26.0),
-                    );
-                    if before == Page::Edit && self.page != Page::Edit {
-                        self.editor.stop();
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        if button_sized(
-                            ui,
-                            Some(Icon::Sliders),
-                            "Settings",
-                            ButtonKind::Secondary,
-                            100.0,
-                            26.0,
-                        )
-                        .on_hover_text("Recording, audio, storage and shortcuts (Ctrl+,)")
-                        .clicked()
-                        {
-                            self.open_settings();
-                        }
-                    });
-                });
-            });
-
-        let rect = nav_frame.response.rect;
+        let bar = ui.max_rect();
+        ui.painter().rect_filled(bar, CornerRadius::ZERO, p.panel_header);
         ui.painter().line_segment(
-            [rect.left_bottom(), rect.right_bottom()],
+            [bar.left_bottom(), bar.right_bottom()],
             Stroke::new(1.0, p.border_soft),
         );
+
+        if custom_chrome {
+            let drag = ui.interact(bar, ui.scope_id().with("window-drag"), Sense::click_and_drag());
+            if drag.drag_started() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+            if drag.double_clicked() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+            }
+        }
+
+        let recording = {
+            let l = self.live.lock();
+            l.recording
+                .as_ref()
+                .map(|r| (r.elapsed(), r.is_paused()))
+        };
+
+        // Brand and recording state.
+        let mut left = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(bar.shrink2(vec2(12.0, 0.0)))
+                .layout(egui::Layout::left_to_right(Align::Center)),
+        );
+        left.spacing_mut().item_spacing.x = 8.0;
+        left.add(
+            egui::Image::new(&self.logo_texture)
+                .fit_to_exact_size(Vec2::splat(18.0))
+                .corner_radius(CornerRadius::same(4)),
+        );
+        left.label(
+            RichText::new(crate::APP_NAME)
+                .size(13.0)
+                .family(theme::bold())
+                .color(p.text),
+        );
+        if let Some((elapsed, paused)) = recording {
+            left.add_space(4.0);
+            rec_badge(&mut left, elapsed, paused);
+        }
+
+        // The workspace switch, centered on the window.
+        let switch = Rect::from_center_size(bar.center(), vec2(212.0, 28.0));
+        let mut middle = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(switch)
+                .layout(egui::Layout::left_to_right(Align::Center)),
+        );
+        let before = self.page;
+        segmented_sized(
+            &mut middle,
+            "page",
+            &mut self.page,
+            &[
+                (Page::Record, Some(Icon::Record), "Recorder"),
+                (Page::Edit, Some(Icon::Edit), "Editor"),
+            ],
+            switch.size(),
+        );
+        if before == Page::Edit && self.page != Page::Edit {
+            self.editor.stop();
+        }
+
+        // Settings and window controls.
+        let mut right = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(bar)
+                .layout(egui::Layout::right_to_left(Align::Center)),
+        );
+        right.spacing_mut().item_spacing.x = 0.0;
+        if custom_chrome {
+            if window_ctrl_button(&mut right, Icon::Close, "Close", true).clicked() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            let (icon, tip) = if maximized {
+                (Icon::WinRestore, "Restore")
+            } else {
+                (Icon::WinMaximize, "Maximize")
+            };
+            if window_ctrl_button(&mut right, icon, tip, false).clicked() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+            }
+            if window_ctrl_button(&mut right, Icon::WinMinimize, "Minimize", false).clicked() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+            right.add_space(6.0);
+            let (sep, _) = right.allocate_exact_size(vec2(1.0, 18.0), Sense::hover());
+            right
+                .painter()
+                .rect_filled(sep, CornerRadius::ZERO, p.border);
+            right.add_space(6.0);
+        } else {
+            right.add_space(10.0);
+        }
+        if icon_button_sized(&mut right, Icon::Sliders, "Settings (Ctrl+,)", 30.0).clicked() {
+            self.open_settings();
+        }
     }
 
     fn status_bar(&self, ui: &mut egui::Ui) {
@@ -2458,11 +2431,51 @@ impl App {
                 }
             });
         });
+        ui.add_space(4.0);
+        ui.add_enabled_ui(!blocked, |ui| self.input_chips(ui));
         if open_card {
             self.open_recorder_card(ui.ctx());
         } else if shot {
             self.take_screenshot();
         }
+    }
+
+    /// One-click switches for what goes into the next recording.
+    fn input_chips(&mut self, ui: &mut egui::Ui) {
+        let sys_available = self.caps.system_audio;
+        let sys_tip = self
+            .caps
+            .system_audio_note
+            .clone()
+            .unwrap_or_else(|| "Record the sound playing on this computer".into());
+        let cam_available = !self.webcam_devices.is_empty();
+        let gap = 6.0;
+        let w = ((ui.available_width() - 3.0 * gap) / 4.0).floor();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            let mut sys_on = self.system_audio && sys_available;
+            if input_chip(ui, Icon::Speaker, "System", &mut sys_on, sys_available, w)
+                .on_hover_text(&sys_tip)
+                .changed()
+            {
+                self.system_audio = sys_on;
+            }
+            input_chip(ui, Icon::Microphone, "Mic", &mut self.microphone, true, w)
+                .on_hover_text("Record your microphone");
+            let mut cam_on = self.webcam_enabled && cam_available;
+            if input_chip(ui, Icon::Camera, "Camera", &mut cam_on, cam_available, w)
+                .on_hover_text(if cam_available {
+                    "Show your webcam in a corner of the recording"
+                } else {
+                    "No camera found"
+                })
+                .changed()
+            {
+                self.webcam_enabled = cam_on;
+            }
+            input_chip(ui, Icon::Cursor, "Cursor", &mut self.capture_cursor, true, w)
+                .on_hover_text("Include the mouse pointer in recordings");
+        });
     }
 
     fn recording_view(&mut self, ui: &mut egui::Ui, shortcuts: bool) {
@@ -2606,10 +2619,11 @@ impl App {
         }
     }
 
-    fn recent_panel(&mut self, ui: &mut egui::Ui) {
+    fn recent_panel(&mut self, ui: &mut egui::Ui, min_height: f32) {
         let p = pal();
         let mut open_recordings = false;
         studio_panel(ui, |ui| {
+            ui.set_min_height(min_height);
             panel_header_with_action(ui, "Recordings", |ui| {
                 if icon_button_sized(ui, Icon::Open, "Open recordings folder", 22.0).clicked() {
                     open_recordings = true;
@@ -2624,15 +2638,34 @@ impl App {
                 .inner_margin(Margin::same(8))
                 .show(ui, |ui| {
                     if self.history.is_empty() {
-                        ui.vertical_centered(|ui| {
-                            ui.add_space(16.0);
-                            ui.label(
-                                RichText::new("No captures recorded yet")
-                                    .size(12.0)
-                                    .color(p.muted_dim),
-                            );
-                            ui.add_space(16.0);
-                        });
+                        let space = (min_height - PANEL_TAB_H - 16.0).max(120.0);
+                        let (rect, _) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), space),
+                            Sense::hover(),
+                        );
+                        let c = pos2(rect.center().x, rect.top() + (space * 0.4).max(60.0));
+                        let painter = ui.painter();
+                        painter.circle_filled(c - vec2(0.0, 26.0), 24.0, p.surface_elevated);
+                        icons::paint(
+                            painter,
+                            Rect::from_center_size(c - vec2(0.0, 26.0), Vec2::splat(22.0)),
+                            Icon::Film,
+                            p.muted,
+                        );
+                        painter.text(
+                            c + vec2(0.0, 14.0),
+                            Align2::CENTER_CENTER,
+                            "No recordings yet",
+                            FontId::new(13.0, theme::bold()),
+                            p.text_soft,
+                        );
+                        painter.text(
+                            c + vec2(0.0, 33.0),
+                            Align2::CENTER_CENTER,
+                            "Your recordings and screenshots appear here",
+                            FontId::proportional(11.5),
+                            p.muted_dim,
+                        );
                         return;
                     }
 
@@ -3736,9 +3769,8 @@ impl eframe::App for App {
         ctx.layer_painter(egui::LayerId::background())
             .rect_filled(ctx.content_rect(), 0.0, p.bg);
 
-        let header_h = if cfg!(target_os = "macos") { 36.0 } else { 66.0 };
         egui::Panel::top("app_header")
-            .exact_size(header_h)
+            .exact_size(HEADER_H)
             .frame(egui::Frame::NONE)
             .show_separator_line(false)
             .show(ui, |ui| {
@@ -3784,13 +3816,17 @@ impl eframe::App for App {
             .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin::same(gap)))
             .show_separator_line(true)
             .show(ui, |ui| {
+                let column_h = ui.available_height();
                 egui::ScrollArea::vertical()
                     .id_salt("control_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = PANEL_GAP;
+                        let top = ui.cursor().top();
                         self.controls_panel(ui);
-                        self.recent_panel(ui);
+                        // The library takes the rest of the column.
+                        let used = ui.cursor().top() - top;
+                        self.recent_panel(ui, (column_h - used - 2.0).max(160.0));
                     });
             });
 
@@ -3824,7 +3860,7 @@ fn studio_panel<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R
     let p = pal();
     egui::Frame::new()
         .fill(p.surface)
-        .corner_radius(CornerRadius::same(8))
+        .corner_radius(CornerRadius::same(theme::RADIUS_PANEL))
         .stroke(Stroke::new(1.0, p.border))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -3833,15 +3869,14 @@ fn studio_panel<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R
         .inner
 }
 
-/// A section header: a short accent mark, the title, and optional details on
-/// the right.
+/// A panel header: the title, and optional details on the right.
 fn studio_tab_bar(ui: &mut egui::Ui, title: &str, right_meta: Option<&str>) {
     let p = pal();
     let frame = egui::Frame::new()
         .fill(p.panel_top)
         .corner_radius(CornerRadius {
-            nw: 8,
-            ne: 8,
+            nw: theme::RADIUS_PANEL,
+            ne: theme::RADIUS_PANEL,
             sw: 0,
             se: 0,
         })
@@ -3850,10 +3885,6 @@ fn studio_tab_bar(ui: &mut egui::Ui, title: &str, right_meta: Option<&str>) {
             ui.set_min_width(ui.available_width());
             ui.set_height(PANEL_TAB_H - 6.0);
             ui.horizontal_centered(|ui| {
-                let (mark, _) = ui.allocate_exact_size(vec2(3.0, 12.0), Sense::hover());
-                ui.painter()
-                    .rect_filled(mark, CornerRadius::same(1), p.accent);
-                ui.add_space(4.0);
                 ui.label(
                     RichText::new(title)
                         .size(12.5)
@@ -3887,8 +3918,8 @@ fn panel_header_with_action(
     let frame = egui::Frame::new()
         .fill(p.panel_top)
         .corner_radius(CornerRadius {
-            nw: 8,
-            ne: 8,
+            nw: theme::RADIUS_PANEL,
+            ne: theme::RADIUS_PANEL,
             sw: 0,
             se: 0,
         })
@@ -3897,10 +3928,6 @@ fn panel_header_with_action(
             ui.set_min_width(ui.available_width());
             ui.set_height(PANEL_TAB_H - 6.0);
             ui.horizontal_centered(|ui| {
-                let (mark, _) = ui.allocate_exact_size(vec2(3.0, 12.0), Sense::hover());
-                ui.painter()
-                    .rect_filled(mark, CornerRadius::same(1), p.accent);
-                ui.add_space(4.0);
                 ui.label(
                     RichText::new(title)
                         .size(12.5)
@@ -3932,7 +3959,7 @@ fn studio_record_action(ui: &mut egui::Ui, label: &str, height: f32) -> egui::Re
         p.danger
     };
     ui.painter()
-        .rect_filled(rect, CornerRadius::same(8), fill);
+        .rect_filled(rect, CornerRadius::same(theme::RADIUS_PANEL), fill);
     let fg = if enabled { Color32::WHITE } else { p.muted_dim };
     let galley = ui
         .painter()
@@ -4081,7 +4108,7 @@ fn window_ctrl_button(
     tooltip: &str,
     close: bool,
 ) -> egui::Response {
-    window_ctrl_button_sized(ui, icon, tooltip, close, vec2(38.0, 30.0), 12.0)
+    window_ctrl_button_sized(ui, icon, tooltip, close, vec2(46.0, HEADER_H), 11.0)
 }
 
 fn handle_window_resize(ctx: &egui::Context) {
@@ -4134,6 +4161,113 @@ pub(crate) fn keycap(ui: &mut egui::Ui, key: &str) {
     );
     ui.painter()
         .galley(rect.center() - galley.size() / 2.0, galley, p.text_soft);
+}
+
+/// A compact on/off chip: an icon and a short label, tinted when on.
+fn input_chip(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    label: &str,
+    value: &mut bool,
+    available: bool,
+    width: f32,
+) -> egui::Response {
+    let p = pal();
+    let enabled = available && ui.is_enabled();
+    let (rect, mut response) = ui.allocate_exact_size(
+        vec2(width, 32.0),
+        if enabled { Sense::click() } else { Sense::hover() },
+    );
+    if response.clicked() {
+        *value = !*value;
+        response.mark_changed();
+    }
+    let on = *value && available;
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, on, label));
+    let hovered = response.hovered() && enabled;
+    let (fill, stroke, fg, icon_color) = if !enabled {
+        (p.input_bg, p.border_soft, p.muted_dim, p.muted_dim)
+    } else if on {
+        (
+            if hovered { p.accent_soft } else { p.accent_tint },
+            p.accent.gamma_multiply(0.55),
+            p.text,
+            p.accent_hi,
+        )
+    } else {
+        (
+            if hovered { p.surface_hover } else { p.input_bg },
+            if hovered { p.border_hi } else { p.border },
+            p.muted,
+            p.muted,
+        )
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(theme::RADIUS),
+        fill,
+        Stroke::new(1.0, stroke),
+        StrokeKind::Inside,
+    );
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), FontId::proportional(11.5), fg);
+    let total = 14.0 + 5.0 + galley.size().x;
+    let x = rect.center().x - total / 2.0;
+    icons::paint(
+        ui.painter(),
+        Rect::from_center_size(pos2(x + 7.0, rect.center().y), Vec2::splat(14.0)),
+        icon,
+        icon_color,
+    );
+    ui.painter().galley(
+        pos2(x + 19.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        fg,
+    );
+    if !available {
+        // A diagonal stroke through the icon marks an input that cannot be used.
+        let c = pos2(x + 7.0, rect.center().y);
+        ui.painter().line_segment(
+            [c + vec2(-7.0, 7.0), c + vec2(7.0, -7.0)],
+            Stroke::new(1.5, p.muted_dim),
+        );
+    }
+    focus_ring(ui, &response, rect, theme::RADIUS);
+    if hovered {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    response
+}
+
+/// The red "REC 0:42" (or amber "PAUSED") badge shown in the title bar.
+fn rec_badge(ui: &mut egui::Ui, elapsed: Duration, paused: bool) {
+    let p = pal();
+    let color = if paused { p.caution } else { p.danger };
+    let text = format!(
+        "{}  {}",
+        if paused { "PAUSED" } else { "REC" },
+        fmt_duration(elapsed)
+    );
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text, FontId::new(11.0, theme::bold()), color);
+    let size = vec2(galley.size().x + 26.0, 20.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(10),
+        color.gamma_multiply(0.14),
+        Stroke::new(1.0, color.gamma_multiply(0.45)),
+        StrokeKind::Inside,
+    );
+    ui.painter()
+        .circle_filled(pos2(rect.left() + 10.0, rect.center().y), 3.5, color);
+    ui.painter().galley(
+        pos2(rect.left() + 18.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        color,
+    );
 }
 
 fn status_dot(ui: &mut egui::Ui, color: Color32) {
@@ -4220,13 +4354,13 @@ pub(crate) fn segmented_sized<T: PartialEq + Copy>(
     }
     ui.painter().rect(
         rect,
-        CornerRadius::same(theme::RADIUS),
+        CornerRadius::same(theme::RADIUS + 2),
         p.input_bg,
         Stroke::new(1.0, p.border_soft),
         StrokeKind::Inside,
     );
 
-    let inner = rect.shrink(2.0);
+    let inner = rect.shrink(3.0);
     let seg_w = inner.width() / options.len() as f32;
     let enabled = ui.is_enabled();
     let font = FontId::proportional(if size.y < 28.0 { 11.5 } else { 12.0 });
@@ -4250,18 +4384,23 @@ pub(crate) fn segmented_sized<T: PartialEq + Copy>(
         let selected = *value == *option;
         let hovered = response.hovered() && enabled;
         if selected {
+            ui.painter().rect_filled(
+                seg.translate(vec2(0.0, 1.0)),
+                CornerRadius::same(theme::RADIUS),
+                Color32::from_black_alpha(70),
+            );
             ui.painter().rect(
-                seg.shrink(0.5),
-                CornerRadius::same(2),
+                seg,
+                CornerRadius::same(theme::RADIUS),
                 p.surface_active,
-                Stroke::new(1.0, p.border_hi),
+                Stroke::new(1.0, p.border_hi.gamma_multiply(0.7)),
                 StrokeKind::Inside,
             );
         } else if hovered {
             ui.painter()
-                .rect_filled(seg.shrink(0.5), CornerRadius::same(2), p.surface_hover);
+                .rect_filled(seg, CornerRadius::same(theme::RADIUS), p.surface_elevated);
         }
-        focus_ring(ui, &response, seg.shrink(0.5), 2);
+        focus_ring(ui, &response, seg, theme::RADIUS);
 
         let fg = if selected {
             p.text

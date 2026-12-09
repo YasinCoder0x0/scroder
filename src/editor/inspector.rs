@@ -3,7 +3,7 @@
 //! the animatable values.
 
 use egui::{
-    pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Rect, RichText, Sense, Stroke,
+    pos2, vec2, Align, Align2, CornerRadius, FontId, Rect, RichText, Sense, Stroke,
     StrokeKind, Vec2,
 };
 
@@ -325,18 +325,25 @@ pub(super) fn chip(ui: &mut egui::Ui, text: &str, active: bool) -> egui::Respons
         .layout_no_wrap(text.to_string(), FontId::proportional(11.0), p.text);
     let size = vec2(galley.size().x + 16.0, 22.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let fill = if active {
-        p.accent
-    } else if resp.hovered() {
-        p.surface_hover
-    } else {
-        p.surface_elevated
+    let hovered = resp.hovered();
+    let fill = match (active, hovered) {
+        (true, true) => p.accent_soft,
+        (true, false) => p.accent_tint,
+        (false, true) => p.surface_hover,
+        (false, false) => p.surface_elevated,
     };
     ui.painter().rect(
         rect,
         CornerRadius::same(11),
         fill,
-        Stroke::new(1.0, if active { p.accent } else { p.border }),
+        Stroke::new(
+            1.0,
+            if active {
+                p.accent.gamma_multiply(0.6)
+            } else {
+                p.border
+            },
+        ),
         StrokeKind::Inside,
     );
     ui.painter().text(
@@ -344,7 +351,7 @@ pub(super) fn chip(ui: &mut egui::Ui, text: &str, active: bool) -> egui::Respons
         Align2::CENTER_CENTER,
         text,
         FontId::proportional(11.0),
-        if active { Color32::WHITE } else { p.text_soft },
+        if active { p.accent_hi } else { p.text_soft },
     );
     resp
 }

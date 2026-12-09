@@ -4715,12 +4715,17 @@ impl Editor {
                         }
                     }
                 }
-                let head_color = if selected || forward_selected {
-                    p.accent
-                } else if is_image_clip {
+                let base_head = if is_image_clip {
                     p.clip_image_head
                 } else {
                     p.clip_video_head
+                };
+                // Selection brightens the clip's own color (with the outline
+                // drawn later), so the clip type stays readable.
+                let head_color = if selected || forward_selected {
+                    base_head.lerp_to_gamma(Color32::WHITE, 0.4)
+                } else {
+                    base_head
                 };
                 clip_painter.rect_filled(head_rect, CornerRadius::ZERO, head_color);
                 if video_rect.width() > 54.0 {
@@ -4753,11 +4758,7 @@ impl Editor {
                         Align2::LEFT_CENTER,
                         label,
                         FontId::proportional(10.5),
-                        if selected || forward_selected {
-                            Color32::WHITE
-                        } else {
-                            Color32::from_rgb(18, 22, 28)
-                        },
+                        Color32::from_rgb(18, 22, 28),
                     );
                 } else if video_rect.width() > 24.0 {
                     clip_painter.text(
@@ -4765,7 +4766,7 @@ impl Editor {
                         Align2::LEFT_CENTER,
                         &source.name,
                         FontId::proportional(10.0),
-                        Color32::WHITE,
+                        Color32::from_rgb(18, 22, 28),
                     );
                 }
             }
@@ -4788,10 +4789,10 @@ impl Editor {
                     audio_painter.rect_filled(
                         a_head_rect,
                         CornerRadius::ZERO,
-                        if selected || forward_selected {
-                            p.accent
-                        } else if muted {
+                        if muted {
                             p.surface_elevated
+                        } else if selected || forward_selected {
+                            p.clip_audio_head.lerp_to_gamma(Color32::WHITE, 0.3)
                         } else {
                             p.clip_audio_head
                         },
@@ -4802,8 +4803,8 @@ impl Editor {
                             Align2::LEFT_CENTER,
                             &source.name,
                             FontId::proportional(10.0),
-                            if selected || forward_selected {
-                                Color32::WHITE
+                            if (selected || forward_selected) && !muted {
+                                Color32::from_rgb(12, 26, 30)
                             } else {
                                 Color32::from_rgb(235, 244, 238)
                             },
@@ -6392,14 +6393,14 @@ fn toggle_icon_button(
     if active {
         ui.painter().rect(
             rect,
-            CornerRadius::same(3),
-            p.accent_soft,
-            Stroke::new(1.0, p.accent),
+            CornerRadius::same(theme::RADIUS),
+            if hovered { p.accent_soft } else { p.accent_tint },
+            Stroke::new(1.0, p.accent.gamma_multiply(0.5)),
             StrokeKind::Inside,
         );
     } else if hovered {
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(3), p.surface_hover);
+            .rect_filled(rect, CornerRadius::same(theme::RADIUS), p.surface_hover);
     }
     if hovered {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -6507,7 +6508,7 @@ fn play_button(ui: &mut egui::Ui, playing: bool) -> egui::Response {
     };
     ui.painter().rect(
         rect,
-        CornerRadius::same(3),
+        CornerRadius::same(theme::RADIUS),
         fill,
         Stroke::new(1.0, if playing { p.accent_hi } else { p.border_hi }),
         StrokeKind::Inside,

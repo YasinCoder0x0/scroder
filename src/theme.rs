@@ -1,5 +1,5 @@
-//! Scroder dark theme: deep neutral charcoal surfaces, crisp 1px panel
-//! dividers, the brand green for selection and accents, and Inter typography.
+//! Scroder dark theme: layered graphite surfaces, crisp 1px panel dividers,
+//! the brand green for selection and accents, and Inter typography.
 
 use std::sync::Arc;
 
@@ -53,55 +53,57 @@ pub struct Palette {
 /// application icon (`scripts/make_icons.py` draws the icon in this color).
 pub const BRAND_PRIMARY: Color32 = Color32::from_rgb(66, 160, 70);
 
-/// Neutral charcoal chrome keeps color, footage and meters perceptually
-/// accurate.
+/// Graphite chrome: near-neutral greys with a faint cool cast, stepped so
+/// the background, panels, raised controls and hover states read as distinct
+/// layers. The tint stays small enough to keep footage, color tools and meters
+/// perceptually accurate.
 pub const DARK: Palette = Palette {
-    bg: Color32::from_rgb(17, 17, 17),
-    panel_top: Color32::from_rgb(26, 26, 26),
-    panel_header: Color32::from_rgb(24, 24, 24),
-    surface: Color32::from_rgb(29, 29, 29),
-    surface_elevated: Color32::from_rgb(40, 40, 40),
-    surface_hover: Color32::from_rgb(52, 52, 52),
-    surface_active: Color32::from_rgb(62, 62, 62),
-    input_bg: Color32::from_rgb(20, 20, 20),
-    stage_bg: Color32::from_rgb(11, 11, 11),
-    border: Color32::from_rgb(48, 48, 48),
-    border_soft: Color32::from_rgb(37, 37, 37),
-    border_hi: Color32::from_rgb(70, 70, 70),
-    text: Color32::from_rgb(235, 235, 235),
-    text_soft: Color32::from_rgb(202, 202, 202),
-    muted: Color32::from_rgb(150, 150, 150),
-    muted_dim: Color32::from_rgb(112, 112, 112),
+    bg: Color32::from_rgb(13, 14, 16),
+    panel_top: Color32::from_rgb(25, 26, 29),
+    panel_header: Color32::from_rgb(21, 22, 25),
+    surface: Color32::from_rgb(24, 25, 28),
+    surface_elevated: Color32::from_rgb(34, 35, 39),
+    surface_hover: Color32::from_rgb(44, 46, 51),
+    surface_active: Color32::from_rgb(55, 57, 63),
+    input_bg: Color32::from_rgb(17, 18, 21),
+    stage_bg: Color32::from_rgb(9, 9, 11),
+    border: Color32::from_rgb(41, 43, 48),
+    border_soft: Color32::from_rgb(32, 33, 37),
+    border_hi: Color32::from_rgb(66, 69, 76),
+    text: Color32::from_rgb(237, 238, 241),
+    text_soft: Color32::from_rgb(201, 204, 210),
+    muted: Color32::from_rgb(145, 149, 157),
+    muted_dim: Color32::from_rgb(104, 108, 117),
     accent: BRAND_PRIMARY,
     accent_hi: Color32::from_rgb(104, 196, 100),
-    accent_soft: Color32::from_rgb(29, 60, 33),
-    accent_tint: Color32::from_rgb(25, 40, 27),
+    accent_soft: Color32::from_rgb(30, 58, 35),
+    accent_tint: Color32::from_rgb(23, 37, 27),
     timecode: Color32::from_rgb(104, 196, 100),
-    clip_video: Color32::from_rgb(56, 86, 126),
-    clip_video_head: Color32::from_rgb(114, 154, 204),
-    clip_image_head: Color32::from_rgb(166, 144, 224),
-    clip_audio: Color32::from_rgb(28, 78, 92),
-    clip_audio_head: Color32::from_rgb(44, 122, 140),
+    clip_video: Color32::from_rgb(52, 80, 124),
+    clip_video_head: Color32::from_rgb(112, 152, 206),
+    clip_image_head: Color32::from_rgb(164, 142, 222),
+    clip_audio: Color32::from_rgb(26, 74, 88),
+    clip_audio_head: Color32::from_rgb(42, 120, 138),
     wave: Color32::from_rgb(120, 214, 232),
-    danger: Color32::from_rgb(220, 56, 66),
+    danger: Color32::from_rgb(222, 58, 68),
     danger_hi: Color32::from_rgb(238, 76, 86),
-    danger_soft: Color32::from_rgb(56, 26, 30),
-    danger_border: Color32::from_rgb(110, 44, 50),
+    danger_soft: Color32::from_rgb(54, 25, 29),
+    danger_border: Color32::from_rgb(108, 43, 50),
     danger_text: Color32::from_rgb(252, 148, 154),
     success: Color32::from_rgb(44, 186, 108),
     success_hi: Color32::from_rgb(64, 206, 126),
-    success_soft: Color32::from_rgb(24, 52, 38),
+    success_soft: Color32::from_rgb(23, 50, 37),
     success_text: Color32::from_rgb(104, 222, 152),
     on_success: Color32::from_rgb(8, 20, 12),
     caution: Color32::from_rgb(236, 180, 68),
-    caution_soft: Color32::from_rgb(54, 44, 22),
-    toggle_off: Color32::from_rgb(56, 58, 66),
+    caution_soft: Color32::from_rgb(52, 43, 22),
+    toggle_off: Color32::from_rgb(52, 55, 61),
     focus: Color32::from_rgb(104, 196, 100),
 };
 
-/// Tight, crisp desktop radii (Premiere Pro / NLE precision).
-pub const RADIUS: u8 = 3;
-pub const RADIUS_PANEL: u8 = 4;
+/// Corner radii: controls, and the panels and cards that hold them.
+pub const RADIUS: u8 = 4;
+pub const RADIUS_PANEL: u8 = 6;
 
 pub fn pal() -> &'static Palette {
     &DARK
@@ -179,18 +181,18 @@ fn visuals(p: &Palette) -> egui::Visuals {
     v.window_stroke = Stroke::new(1.0, p.border);
     v.window_corner_radius = CornerRadius::same(RADIUS_PANEL);
     v.window_shadow = Shadow {
-        offset: [0, 8],
-        blur: 24,
+        offset: [0, 10],
+        blur: 32,
         spread: 0,
-        color: Color32::from_black_alpha(120),
+        color: Color32::from_black_alpha(140),
     };
     v.popup_shadow = Shadow {
-        offset: [0, 4],
-        blur: 12,
+        offset: [0, 6],
+        blur: 18,
         spread: 0,
-        color: Color32::from_black_alpha(100),
+        color: Color32::from_black_alpha(110),
     };
-    v.menu_corner_radius = r;
+    v.menu_corner_radius = CornerRadius::same(RADIUS_PANEL);
     v.override_text_color = Some(p.text);
     v.selection.bg_fill = p.accent_soft;
     v.selection.stroke = Stroke::new(1.0, p.accent_hi);
