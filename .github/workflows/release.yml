@@ -8,9 +8,14 @@ name: Release
 # Every package includes FFmpeg (built from pinned sources on Linux and macOS
 # by scripts/build-ffmpeg.sh, downloaded and verified on Windows by
 # scripts/fetch-ffmpeg.ps1), so users install nothing else.
+#
+# Running the workflow by hand (Actions > Release > Run workflow) builds every
+# package from the chosen branch without publishing anything. Download them
+# from the run's Artifacts to test them before tagging a release.
 on:
   push:
     tags: ["v*.*.*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -49,7 +54,7 @@ jobs:
         shell: bash
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          if [ "${GITHUB_REF_NAME#v}" != "$version" ]; then
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "${GITHUB_REF_NAME#v}" != "$version" ]; then
             echo "::error::Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
             exit 1
           fi
@@ -153,6 +158,8 @@ jobs:
   publish:
     name: Publish release
     needs: build
+    # Manual runs only build the packages.
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
       contents: write
