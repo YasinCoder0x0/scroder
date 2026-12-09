@@ -4,15 +4,19 @@
 | --- | --- |
 | Windows 10 (1809+) / 11 | `Scroder-<version>-windows-x64-setup.exe` (installer) or `…-portable.zip` |
 | macOS 11+ (Apple Silicon and Intel) | `Scroder-<version>-macos-universal.dmg` |
-| Ubuntu, Debian, Mint, Pop!_OS | `scroder_<version>-1_amd64.deb` |
-| Fedora, openSUSE | `scroder-<version>-1.x86_64.rpm` |
-| Any Linux distribution | `scroder-<version>-linux-x86_64.tar.gz`, then run `./install.sh` |
+| Ubuntu, Debian, Mint, Pop!_OS | `scroder_<version>-1_amd64.deb` (double-click to install) |
+| Fedora, openSUSE | `scroder-<version>-1.x86_64.rpm` (double-click to install) |
+| Any Linux distribution | `Scroder-<version>-linux-x86_64.AppImage` (runs without installing) |
 
-Every package includes FFmpeg, so there is nothing else to install.
+Every package includes FFmpeg and everything else Scroder needs, so there is nothing else to
+install. The `scroder-<version>-linux-x86_64.tar.gz` archive is also available for installing
+from a terminal with `./install.sh`.
 
-### First launch of an unsigned build
+### First launch
 
 - **Windows:** if SmartScreen says "Windows protected your PC", click **More info → Run anyway**.
+- **Linux AppImage:** right-click the file, open **Properties → Permissions** and allow it to run
+  as a program (or run `chmod +x Scroder-*.AppImage`), then double-click it.
 - **macOS:** open the disk image and drag Scroder to Applications. If macOS says the app
   "cannot be opened" or "is damaged", open **System Settings → Privacy & Security**, scroll down
   and click **Open Anyway**, or run `xattr -dr com.apple.quarantine /Applications/Scroder.app`.

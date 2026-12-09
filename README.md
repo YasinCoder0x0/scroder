@@ -57,7 +57,7 @@ install. `SHA256SUMS.txt` in each release lets you verify your download.
 | macOS 11+ (Apple Silicon and Intel) | `Scroder-<version>-macos-universal.dmg` |
 | Debian, Ubuntu, Mint, Pop!_OS | `scroder_<version>-1_amd64.deb` |
 | Fedora, openSUSE | `scroder-<version>-1.x86_64.rpm` |
-| Any Linux distribution | `scroder-<version>-linux-x86_64.tar.gz` |
+| Any Linux distribution | `Scroder-<version>-linux-x86_64.AppImage` or `scroder-<version>-linux-x86_64.tar.gz` |
 
 ### Windows
 
@@ -80,14 +80,16 @@ detect it automatically.
 
 ### Linux (X11 and Wayland)
 
-Double-click the `.deb` or `.rpm` to install it with your software center, or
-use a terminal:
+Double-click the `.deb` or `.rpm` to install it with your software center. On
+any other distribution, download the AppImage, allow it to run as a program
+(**Properties → Permissions**, or `chmod +x Scroder-*.AppImage`) and
+double-click it: it runs without installing anything. Or use a terminal:
 
 | Distribution | Install |
 | --- | --- |
 | Debian, Ubuntu, Mint, Pop!_OS | `sudo apt install ./scroder_<version>-1_amd64.deb` |
 | Fedora, openSUSE | `sudo dnf install ./scroder-<version>-1.x86_64.rpm` |
-| Any distribution | extract the `.tar.gz` and run `./install.sh` (no root needed) |
+| Any distribution | run the AppImage, or extract the `.tar.gz` and run `./install.sh` (no root needed) |
 
 On **Wayland** Scroder records through the desktop's screen-sharing dialog and
 the GStreamer PipeWire plugin that GNOME and KDE already include. Wayland does not
@@ -136,8 +138,9 @@ a pinned build on Windows.
 - **Linux:** install `libxkbcommon-dev libwayland-dev libgl1-mesa-dev`, run
   `sh scripts/build-ffmpeg.sh target/ffmpeg/linux` once, then
   `sh packaging/linux/install.sh` to build and install for your user (or
-  `sudo sh packaging/linux/install.sh --system`), or build `.deb` / `.rpm` with
-  `cargo deb` / `cargo generate-rpm`.
+  `sudo sh packaging/linux/install.sh --system`), build `.deb` / `.rpm` with
+  `cargo deb` / `cargo generate-rpm`, or build the AppImage with
+  `sh packaging/linux/appimage.sh`.
 
 Every push is built and tested on Windows, macOS and Linux
 (`.github/workflows/ci.yml`). Pushing a version tag such as `v0.1.0` builds every

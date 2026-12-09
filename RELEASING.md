@@ -11,7 +11,7 @@ Releases are built and published by GitHub Actions. Pushing a tag `vX.Y.Z` runs
    | --- | --- |
    | Windows x64 | `Scroder-X.Y.Z-windows-x64-setup.exe` (Inno Setup), `Scroder-X.Y.Z-windows-x64-portable.zip` |
    | macOS (universal: Apple Silicon + Intel) | `Scroder-X.Y.Z-macos-universal.dmg` |
-   | Linux x86_64 | `scroder_X.Y.Z-1_amd64.deb`, `scroder-X.Y.Z-1.x86_64.rpm`, `scroder-X.Y.Z-linux-x86_64.tar.gz` |
+   | Linux x86_64 | `scroder_X.Y.Z-1_amd64.deb`, `scroder-X.Y.Z-1.x86_64.rpm`, `Scroder-X.Y.Z-linux-x86_64.AppImage`, `scroder-X.Y.Z-linux-x86_64.tar.gz` |
 
 4. writes `SHA256SUMS.txt` and publishes the release with
    [`.github/release-notes.md`](.github/release-notes.md) followed by the
@@ -36,6 +36,7 @@ sh scripts/build-ffmpeg.sh target/ffmpeg/linux     # once; cached in target/
 cargo build --release --locked
 cargo install --locked cargo-deb@3.8.0 cargo-generate-rpm@0.21.1
 cargo deb --no-build --output dist/ && cargo generate-rpm --output dist/
+sh packaging/linux/appimage.sh                     # dist/Scroder-X.Y.Z-x86_64.AppImage
 sh packaging/linux/install.sh                      # or install for your user
 ```
 

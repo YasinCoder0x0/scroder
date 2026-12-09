@@ -106,7 +106,7 @@ jobs:
         run: |
           cargo build --release --locked
           cargo test --release --locked
-      - name: Build .deb, .rpm and tarball
+      - name: Build .deb, .rpm, AppImage and tarball
         if: runner.os == 'Linux'
         run: |
           cargo install --locked cargo-deb@3.8.0 cargo-generate-rpm@0.21.1
@@ -124,6 +124,8 @@ jobs:
           chmod +x "$staging/install.sh" "$staging/uninstall.sh" "$staging/scroder" \
             "$staging/ffmpeg/ffmpeg" "$staging/ffmpeg/ffprobe"
           tar -czf "release/$staging.tar.gz" "$staging"
+          sh packaging/linux/appimage.sh
+          cp "dist/Scroder-$VERSION-x86_64.AppImage" "release/Scroder-$VERSION-linux-x86_64.AppImage"
 
       # ------------------------------------------------------------------ macOS
       - name: Cache FFmpeg (macOS)

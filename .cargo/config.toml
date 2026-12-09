@@ -1,0 +1,8 @@
+# Link the Microsoft C runtime statically, so Scroder.exe does not need
+# VCRUNTIME140.dll (the Visual C++ Redistributable). The Universal CRT it
+# still uses is part of Windows 10 and 11.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
