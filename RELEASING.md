@@ -13,7 +13,9 @@ Releases are built and published by GitHub Actions. Pushing a tag `vX.Y.Z` runs
    | macOS (universal: Apple Silicon + Intel) | `Scroder-X.Y.Z-macos-universal.dmg` |
    | Linux x86_64 | `scroder_X.Y.Z-1_amd64.deb`, `scroder-X.Y.Z-1.x86_64.rpm`, `Scroder-X.Y.Z-linux-x86_64.AppImage`, `scroder-X.Y.Z-linux-x86_64.tar.gz` |
 
-4. writes `SHA256SUMS.txt` and publishes the release with
+4. adds `THIRD-PARTY-LICENSES.txt` to every package and attaches the FFmpeg
+   source code (`Scroder-X.Y.Z-ffmpeg-sources.tar.gz`),
+5. writes `SHA256SUMS.txt` and publishes the release with
    [`.github/release-notes.md`](.github/release-notes.md) followed by the
    automatic changelog. Tags with a hyphen (`v0.2.0-beta.1`) become pre-releases.
 
@@ -23,7 +25,16 @@ Every push and pull request is also built and tested on all three systems by
 ## 1. Test the builds locally (optional)
 
 The workflow builds each platform on its own runner, so you only need the
-system you are on.
+system you are on. To test the real packages without publishing anything, open
+**Actions → Release → Run workflow** and download them from the run's
+**Artifacts**.
+
+Packages include `THIRD-PARTY-LICENSES.txt`; write it first on any system:
+
+```sh
+cargo install --locked --features cli cargo-about@0.9.3
+sh scripts/third-party-licenses.sh
+```
 
 **Linux**
 
@@ -55,8 +66,9 @@ package.bat
 ## 2. Release
 
 ```sh
-# 1. Set the version (Cargo.toml) and the release date in
-#    packaging/linux/scroder.metainfo.xml, then refresh Cargo.lock:
+# 1. Set the version (Cargo.toml), add the release date in
+#    packaging/linux/scroder.metainfo.xml, move the "Unreleased" notes in
+#    CHANGELOG.md under the new version, then refresh Cargo.lock:
 cargo update -p scroder --offline
 
 # 2. Commit the release setup / version bump

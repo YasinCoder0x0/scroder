@@ -9,7 +9,9 @@
 | Any Linux distribution | `Scroder-<version>-linux-x86_64.AppImage` (runs without installing) |
 
 Every package includes FFmpeg and everything else Scroder needs, so there is nothing else to
-install. The `scroder-<version>-linux-x86_64.tar.gz` archive is also available for installing
+install. See [CHANGELOG.md](https://github.com/YasinCoder0x0/scroder/blob/main/CHANGELOG.md) for
+what changed. Scroder is MIT licensed; the source code of the bundled FFmpeg is attached below as
+`Scroder-<version>-ffmpeg-sources.tar.gz`. The `scroder-<version>-linux-x86_64.tar.gz` archive is also available for installing
 from a terminal with `./install.sh`.
 
 ### First launch
