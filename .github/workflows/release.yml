@@ -66,6 +66,14 @@ jobs:
           targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      # License notices of every Rust library in the app, shipped in every
+      # package as THIRD-PARTY-LICENSES.txt.
+      - name: Write third-party license notices
+        shell: bash
+        run: |
+          cargo install --locked --features cli cargo-about@0.9.3
+          sh scripts/third-party-licenses.sh
+
       # ---------------------------------------------------------------- Windows
       - name: Install Inno Setup
         if: runner.os == 'Windows'
@@ -124,13 +132,21 @@ jobs:
           cp packaging/linux/scroder.desktop packaging/linux/install.sh \
             packaging/linux/uninstall.sh packaging/linux/scroder.metainfo.xml "$staging/"
           cp resources/icon_256.png "$staging/scroder.png"
-          cp LICENSE "$staging/"
+          cp LICENSE THIRD-PARTY-LICENSES.txt "$staging/"
           cp -R target/ffmpeg/linux "$staging/ffmpeg"
           chmod +x "$staging/install.sh" "$staging/uninstall.sh" "$staging/scroder" \
             "$staging/ffmpeg/ffmpeg" "$staging/ffmpeg/ffprobe"
           tar -czf "release/$staging.tar.gz" "$staging"
           sh packaging/linux/appimage.sh
           cp "dist/Scroder-$VERSION-x86_64.AppImage" "release/Scroder-$VERSION-linux-x86_64.AppImage"
+      # The exact sources of the bundled FFmpeg programs (GPL/LGPL), attached
+      # to the release next to the packages.
+      - name: Collect the FFmpeg source code
+        if: runner.os == 'Linux'
+        run: |
+          name="Scroder-$VERSION-ffmpeg-sources"
+          sh scripts/build-ffmpeg.sh --sources "$name"
+          tar -czf "release/$name.tar.gz" "$name"
 
       # ------------------------------------------------------------------ macOS
       - name: Cache FFmpeg (macOS)

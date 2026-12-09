@@ -20,6 +20,7 @@ if [ -f "$here/scroder" ]; then
     icon_src="$here/scroder.png"
     meta_src="$here/scroder.metainfo.xml"
     ffmpeg_src="$here/ffmpeg"
+    docs_src="$here"
 else
     root=$(cd "$here/../.." && pwd)
     bin_src="$root/target/release/scroder"
@@ -33,6 +34,7 @@ else
     icon_src="$root/resources/icon_256.png"
     meta_src="$here/scroder.metainfo.xml"
     ffmpeg_src="$root/target/ffmpeg/linux"
+    docs_src="$root"
 fi
 
 install -Dm755 "$bin_src" "$prefix/bin/scroder"
@@ -40,6 +42,11 @@ install -Dm644 "$icon_src" "$prefix/share/icons/hicolor/256x256/apps/scroder.png
 if [ -f "$meta_src" ]; then
     install -Dm644 "$meta_src" "$prefix/share/metainfo/scroder.metainfo.xml"
 fi
+for doc in LICENSE THIRD-PARTY-LICENSES.txt; do
+    if [ -f "$docs_src/$doc" ]; then
+        install -Dm644 "$docs_src/$doc" "$prefix/share/doc/scroder/$doc"
+    fi
+done
 
 # Private copy of FFmpeg, found by Scroder in <prefix>/lib/scroder.
 bundled_ffmpeg=0

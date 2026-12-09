@@ -572,12 +572,29 @@ impl App {
         form_row(ui, "Video encoder", |ui| value_text(ui, &encoder));
         ui.add_space(14.0);
         ui.label(
+            RichText::new(format!("Copyright © 2026 {}", crate::COPYRIGHT_HOLDER))
+                .size(11.5)
+                .color(p.text_soft),
+        );
+        ui.add_space(2.0);
+        ui.label(
             RichText::new(
-                "Scroder is free software released under the MIT license. FFmpeg is \
-                 licensed under the LGPL/GPL; the Inter font under the SIL Open Font License.",
+                "Scroder is free software released under the MIT license. It includes \
+                 open source components under their own licenses: FFmpeg (LGPL/GPL), the \
+                 Inter font (SIL Open Font License) and Rust libraries (MIT, Apache 2.0 and \
+                 similar). Their notices are in LICENSE.txt and THIRD-PARTY-LICENSES.txt next \
+                 to the app.",
             )
             .size(11.5)
             .color(p.muted),
+        );
+        ui.add_space(6.0);
+        ui.hyperlink_to(
+            RichText::new("Source code and license")
+                .size(11.5)
+                .color(p.accent_hi)
+                .underline(),
+            "https://github.com/YasinCoder0x0/scroder",
         );
     }
 }

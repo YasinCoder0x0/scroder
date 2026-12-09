@@ -19,6 +19,7 @@ use media::{CaptureTarget, Codec, RecordingOptions, Region};
 
 pub const APP_NAME: &str = "Scroder";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const COPYRIGHT_HOLDER: &str = "Yasin Abdulwahab Musa (Yasin Coder)";
 
 #[derive(Default)]
 struct Args {
@@ -167,6 +168,8 @@ fn main() {
     if args.version {
         attach_console();
         println!("Scroder {VERSION}");
+        println!("Copyright (c) 2026 {COPYRIGHT_HOLDER}");
+        println!("MIT License. See LICENSE.txt and THIRD-PARTY-LICENSES.txt.");
         return;
     }
     if args.list {

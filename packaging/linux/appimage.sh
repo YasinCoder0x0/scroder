@@ -48,6 +48,11 @@ install -m 755 "$binary" "$appdir/usr/bin/scroder"
 install -m 755 "$ffmpeg_dir/ffmpeg" "$ffmpeg_dir/ffprobe" "$appdir/usr/lib/scroder/"
 install -m 644 "$ffmpeg_dir/LICENSE.txt" "$ffmpeg_dir/README.txt" "$appdir/usr/share/doc/scroder/ffmpeg/"
 install -m 644 LICENSE "$appdir/usr/share/doc/scroder/LICENSE"
+if [ -f THIRD-PARTY-LICENSES.txt ]; then
+    install -m 644 THIRD-PARTY-LICENSES.txt "$appdir/usr/share/doc/scroder/"
+else
+    echo "THIRD-PARTY-LICENSES.txt is missing: run scripts/third-party-licenses.sh for release builds." >&2
+fi
 install -m 644 packaging/linux/scroder.desktop "$appdir/usr/share/applications/scroder.desktop"
 install -m 644 packaging/linux/scroder.metainfo.xml "$appdir/usr/share/metainfo/scroder.metainfo.xml"
 install -m 644 resources/icon_256.png "$appdir/usr/share/icons/hicolor/256x256/apps/scroder.png"

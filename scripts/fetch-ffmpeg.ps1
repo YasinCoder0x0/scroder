@@ -47,6 +47,10 @@ export media. They are distributed under the license in LICENSE.txt.
 Build: https://www.gyan.dev/ffmpeg/builds/ (essentials build $Version)
 Corresponding source code: https://ffmpeg.org/releases/ffmpeg-$Version.tar.xz
 and the library sources listed at https://www.gyan.dev/ffmpeg/builds/
+
+The FFmpeg source code is also attached to every Scroder release as
+Scroder-<version>-ffmpeg-sources.tar.gz:
+https://github.com/YasinCoder0x0/scroder/releases
 "@ | Set-Content -Encoding UTF8 (Join-Path $Destination 'README.txt')
     Write-Host "FFmpeg $Version installed to $Destination"
 } finally {

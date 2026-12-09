@@ -5,6 +5,9 @@
   <summary>Fast, high-quality screen recorder and video editor</summary>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MIT</project_license>
+  <developer id="io.github.yasincoder0x0">
+    <name>Yasin Abdulwahab Musa (Yasin Coder)</name>
+  </developer>
   <description>
     <p>
       Scroder records your whole screen, a single window or a region, with
@@ -29,6 +32,6 @@
   <url type="bugtracker">https://github.com/YasinCoder0x0/scroder/issues</url>
   <content_rating type="oars-1.1"/>
   <releases>
-    <release version="0.1.0" date="2026-12-08"/>
+    <release version="0.1.0" date="2026-12-09"/>
   </releases>
 </component>

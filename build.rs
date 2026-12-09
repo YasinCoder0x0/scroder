@@ -5,6 +5,7 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=resources/scroder.rc");
     println!("cargo:rerun-if-changed=resources/Scroder.ico");
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -17,13 +18,52 @@ fn main() {
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR is set by cargo"));
     let res_file = out_dir.join("scroder.res");
+    let manifest_dir =
+        PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string()));
+
+    // resources/scroder.rc is a template: the version shown in the file's
+    // Properties comes from Cargo.toml, so the two can never disagree.
+    let Ok(template) = std::fs::read_to_string(manifest_dir.join("resources").join("scroder.rc"))
+    else {
+        println!("cargo:warning=resources/scroder.rc is missing; compiling without it");
+        return;
+    };
+    let version = env::var("CARGO_PKG_VERSION").unwrap_or_default();
+    let number = |key: &str| {
+        env::var(key)
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(0)
+    };
+    let commas = format!(
+        "{},{},{},0",
+        number("CARGO_PKG_VERSION_MAJOR"),
+        number("CARGO_PKG_VERSION_MINOR"),
+        number("CARGO_PKG_VERSION_PATCH")
+    );
+    // Resource scripts use C string escapes, so backslashes are doubled.
+    let icon = manifest_dir
+        .join("resources")
+        .join("Scroder.ico")
+        .display()
+        .to_string()
+        .replace('\\', "\\\\");
+    let script = template
+        .replace("@ICON@", &icon)
+        .replace("@VERSION_COMMAS@", &commas)
+        .replace("@VERSION@", &version);
+    let rc_file = out_dir.join("scroder.rc");
+    if std::fs::write(&rc_file, script).is_err() {
+        println!("cargo:warning=could not write the resource script; compiling without it");
+        return;
+    }
 
     let status = Command::new(&rc)
-        .current_dir(env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string()))
+        .current_dir(&manifest_dir)
         .arg("/nologo")
         .arg("/fo")
         .arg(&res_file)
-        .arg("resources\\scroder.rc")
+        .arg(&rc_file)
         .status();
 
     match status {

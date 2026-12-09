@@ -1,0 +1,40 @@
+THIRD-PARTY SOFTWARE NOTICES
+Scroder - Screen recorder and video editor
+Copyright (c) 2026 Yasin Abdulwahab Musa (Yasin Coder). MIT License.
+
+Scroder includes open source software written by others. This file lists
+each component with the license it is distributed under.
+
+FFmpeg
+  The ffmpeg and ffprobe programs that come with Scroder are licensed under
+  the GNU LGPL or GPL. Their license and source code information is in the
+  ffmpeg folder (Windows and Linux) or Contents/Resources/FFmpeg (macOS), and
+  the complete source code is attached to every Scroder release:
+  https://github.com/YasinCoder0x0/scroder/releases
+
+Inter font
+  Copyright (c) 2016 The Inter Project Authors (https://github.com/rsms/inter)
+  Licensed under the SIL Open Font License 1.1. The full license follows the
+  Rust libraries below.
+
+RUST LIBRARIES
+
+{{#each overview}}
+  {{name}}: {{count}} {{#if (eq count 1)}}library{{else}}libraries{{/if}}
+{{/each}}
+
+{{#each licenses}}
+================================================================================
+{{name}}
+
+Used by:
+{{#each used_by}}
+  {{crate.name}} {{crate.version}}{{#if crate.repository}}  {{crate.repository}}{{/if}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}
+================================================================================
+INTER FONT
+

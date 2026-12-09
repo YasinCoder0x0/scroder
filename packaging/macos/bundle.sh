@@ -54,6 +54,12 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/FFmpeg"
 cp "$binary" "$app/Contents/MacOS/Scroder"
 cp "$ffmpeg_dir/ffmpeg" "$ffmpeg_dir/ffprobe" "$app/Contents/MacOS/"
 cp "$ffmpeg_dir/LICENSE.txt" "$ffmpeg_dir/README.txt" "$app/Contents/Resources/FFmpeg/"
+cp LICENSE "$app/Contents/Resources/LICENSE.txt"
+if [ -f THIRD-PARTY-LICENSES.txt ]; then
+    cp THIRD-PARTY-LICENSES.txt "$app/Contents/Resources/"
+else
+    echo "THIRD-PARTY-LICENSES.txt is missing: run scripts/third-party-licenses.sh for release builds." >&2
+fi
 sed "s/@VERSION@/$version/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
 
 # Icon: the 1024 px master scaled into every .icns slot.

@@ -34,10 +34,17 @@ LAME_SHA256=ddfe36cab873794038ae2c1210557ad34857a4b6bdc515785d1da9e175b1da1e
 
 usage() {
     echo "usage: $0 <output-dir> [--arch x86_64|arm64]" >&2
+    echo "       $0 --sources <output-dir>" >&2
     exit 2
 }
 
 [ $# -ge 1 ] || usage
+sources_only=
+if [ "$1" = --sources ]; then
+    [ $# -eq 2 ] || usage
+    sources_only=1
+    shift
+fi
 out=$1
 shift
 arch=
@@ -83,6 +90,38 @@ fetch() { # url sha256 file
         exit 1
     fi
 }
+
+if [ -n "$sources_only" ]; then
+    # The exact sources of every FFmpeg that ships with Scroder, for the
+    # source archive attached to each release (GPL/LGPL corresponding source).
+    fetch "https://ffmpeg.org/releases/ffmpeg-$FFMPEG_VERSION.tar.xz" "$FFMPEG_SHA256" \
+        "ffmpeg-$FFMPEG_VERSION.tar.xz"
+    fetch "https://github.com/webmproject/libvpx/archive/refs/tags/v$LIBVPX_VERSION.tar.gz" \
+        "$LIBVPX_SHA256" "libvpx-$LIBVPX_VERSION.tar.gz"
+    fetch "https://downloads.xiph.org/releases/opus/opus-$OPUS_VERSION.tar.gz" \
+        "$OPUS_SHA256" "opus-$OPUS_VERSION.tar.gz"
+    fetch "https://downloads.sourceforge.net/project/lame/lame/$LAME_VERSION/lame-$LAME_VERSION.tar.gz" \
+        "$LAME_SHA256" "lame-$LAME_VERSION.tar.gz"
+    git -c advice.detachedHead=false clone --quiet --branch stable --single-branch \
+        https://code.videolan.org/videolan/x264.git "$work/x264"
+    git -C "$work/x264" archive --format=tar.gz --prefix="x264-$X264_COMMIT/" \
+        -o "$work/x264-$X264_COMMIT.tar.gz" "$X264_COMMIT"
+    cp "$work"/*.tar.* "$out/"
+    cp "$0" "$out/build-ffmpeg.sh"
+    {
+        echo "Source code of the FFmpeg programs bundled with Scroder"
+        echo
+        echo "macOS: FFmpeg $FFMPEG_VERSION (LGPL-2.1-or-later), built by build-ffmpeg.sh."
+        echo "Linux: FFmpeg $FFMPEG_VERSION with x264, libvpx $LIBVPX_VERSION, Opus $OPUS_VERSION and"
+        echo "       LAME $LAME_VERSION (GPL-2.0-or-later), built by build-ffmpeg.sh."
+        echo "Windows: the FFmpeg $FFMPEG_VERSION \"essentials\" build by Gyan Doshi"
+        echo "       (GPL-3.0-or-later). FFmpeg's source is ffmpeg-$FFMPEG_VERSION.tar.xz here; the"
+        echo "       other libraries in that build and their versions are listed at"
+        echo "       https://www.gyan.dev/ffmpeg/builds/"
+    } >"$out/README.txt"
+    echo "FFmpeg sources written to $out"
+    exit 0
+fi
 
 fetch "https://ffmpeg.org/releases/ffmpeg-$FFMPEG_VERSION.tar.xz" "$FFMPEG_SHA256" ffmpeg.tar.xz
 tar -xJf "$work/ffmpeg.tar.xz" -C "$work"
@@ -201,6 +240,10 @@ fi
     fi
     echo
     echo "Build script: scripts/build-ffmpeg.sh in the Scroder source repository."
+    echo
+    echo "All of these sources are also attached to every Scroder release as"
+    echo "Scroder-<version>-ffmpeg-sources.tar.gz:"
+    echo "  https://github.com/YasinCoder0x0/scroder/releases"
     echo
     echo "Configuration:"
     ./ffmpeg -hide_banner -buildconf 2>/dev/null | sed -n 's/^ *--/  --/p' || true

@@ -27,6 +27,12 @@ mkdir "dist\Scroder"
 
 copy /y "target\release\scroder.exe" "dist\Scroder\Scroder.exe" >nul
 copy /y "resources\Scroder.ico" "dist\Scroder\Scroder.ico" >nul
+copy /y "LICENSE" "dist\Scroder\LICENSE.txt" >nul
+if exist "THIRD-PARTY-LICENSES.txt" (
+    copy /y "THIRD-PARTY-LICENSES.txt" "dist\Scroder\THIRD-PARTY-LICENSES.txt" >nul
+) else (
+    echo [Scroder] THIRD-PARTY-LICENSES.txt is missing: run scripts/third-party-licenses.sh for release builds.
+)
 
 echo [Scroder] Bundling FFmpeg for the editor ...
 powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\fetch-ffmpeg.ps1" -Destination "dist\Scroder\ffmpeg"

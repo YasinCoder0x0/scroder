@@ -6,7 +6,7 @@
 #ifndef MyAppVersion
   #define MyAppVersion "0.1.0"
 #endif
-#define MyAppPublisher "Scroder"
+#define MyAppPublisher "Yasin Abdulwahab Musa"
 #define MyAppExeName "Scroder.exe"
 #define MyAppId "{{bdf74f61-8b1b-456c-a862-5932c89714e0}"
 
@@ -38,7 +38,7 @@ VersionInfoCompany={#MyAppPublisher}
 VersionInfoDescription={#MyAppName} Setup
 VersionInfoProductName={#MyAppName}
 VersionInfoProductVersion={#MyAppVersion}
-VersionInfoCopyright=Copyright (c) 2026 Scroder
+VersionInfoCopyright=Copyright (c) 2026 Yasin Abdulwahab Musa (Yasin Coder)
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -49,6 +49,8 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 [Files]
 Source: "..\dist\Scroder\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\Scroder\Scroder.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\Scroder\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\Scroder\THIRD-PARTY-LICENSES.txt"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "..\dist\Scroder\ffmpeg\*"; DestDir: "{app}\ffmpeg"; Flags: ignoreversion recursesubdirs
 
 [Icons]
