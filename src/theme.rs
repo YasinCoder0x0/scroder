@@ -109,6 +109,34 @@ pub fn pal() -> &'static Palette {
     &DARK
 }
 
+/// A busy indicator. Unlike `egui::Spinner`, which asks for a new frame at
+/// once every frame, it animates at 30 frames a second: on Windows a window
+/// that never stops repainting keeps Scroder's other windows from painting.
+pub fn spinner(size: f32, color: Color32) -> impl egui::Widget {
+    move |ui: &mut egui::Ui| {
+        let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(size), egui::Sense::hover());
+        if ui.is_rect_visible(rect) {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(33));
+            let radius = rect.height() / 2.0 - 2.0;
+            let points = (radius.round() as u32).clamp(8, 128);
+            let time = ui.input(|i| i.time);
+            let start = time * std::f64::consts::TAU;
+            let end = start + 240f64.to_radians() * time.sin();
+            let line: Vec<egui::Pos2> = (0..points)
+                .map(|i| {
+                    let angle = egui::lerp(start..=end, i as f64 / points as f64);
+                    let (sin, cos) = angle.sin_cos();
+                    rect.center() + radius * egui::vec2(cos as f32, sin as f32)
+                })
+                .collect();
+            ui.painter()
+                .add(egui::Shape::line(line, Stroke::new(3.0, color)));
+        }
+        response
+    }
+}
+
 /// The SemiBold Inter face, for headings and emphasis.
 pub fn bold() -> FontFamily {
     FontFamily::Name("semibold".into())
@@ -144,6 +172,26 @@ pub(crate) fn fonts() -> FontDefinitions {
     let mut semibold = vec!["inter-semibold".to_string()];
     semibold.extend(fallbacks);
     fonts.families.insert(bold(), semibold);
+
+    // Icons (see `icons.rs`).
+    fonts.font_data.insert(
+        "phosphor-bold".into(),
+        Arc::new(FontData::from_static(include_bytes!(
+            "../resources/fonts/Phosphor-Bold.ttf"
+        ))),
+    );
+    fonts.font_data.insert(
+        "phosphor-fill".into(),
+        Arc::new(FontData::from_static(include_bytes!(
+            "../resources/fonts/Phosphor-Fill.ttf"
+        ))),
+    );
+    fonts
+        .families
+        .insert(crate::icons::bold(), vec!["phosphor-bold".to_string()]);
+    fonts
+        .families
+        .insert(crate::icons::filled(), vec!["phosphor-fill".to_string()]);
     fonts
 }
 

@@ -63,7 +63,7 @@ impl App {
                     CaptureMode::Region => {
                         if button_sized(
                             ui,
-                            Some(Icon::Crop),
+                            Some(Icon::Region),
                             "Adjust Area",
                             ButtonKind::Secondary,
                             118.0,

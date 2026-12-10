@@ -334,7 +334,7 @@ pub(super) fn chip(ui: &mut egui::Ui, text: &str, active: bool) -> egui::Respons
     };
     ui.painter().rect(
         rect,
-        CornerRadius::same(11),
+        CornerRadius::same(crate::theme::RADIUS),
         fill,
         Stroke::new(
             1.0,

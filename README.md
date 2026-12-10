@@ -176,6 +176,8 @@ It includes open source components that keep their own licenses:
   `Scroder-<version>-ffmpeg-sources.tar.gz`.
 - The **Inter** font is licensed under the SIL Open Font License 1.1
   (`resources/fonts/Inter-LICENSE.txt`).
+- The **Phosphor** icons are licensed under the MIT License
+  (`resources/fonts/Phosphor-LICENSE.txt`).
 - The **Rust libraries** compiled into Scroder are licensed under MIT, Apache
   2.0 and similar licenses. Their notices ship with every package as
   `THIRD-PARTY-LICENSES.txt`, written by `scripts/third-party-licenses.sh`.

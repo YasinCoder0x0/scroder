@@ -53,7 +53,7 @@ impl CaptureMode {
         match self {
             CaptureMode::Screen => Icon::Monitor,
             CaptureMode::Window => Icon::Window,
-            CaptureMode::Region => Icon::Crop,
+            CaptureMode::Region => Icon::Region,
         }
     }
 }
@@ -77,6 +77,9 @@ pub(super) struct CardInfo {
     pub system_audio: Option<bool>,
     pub microphone: bool,
     pub camera: Option<bool>,
+    /// Whether recording or taking a screenshot first opens the area or
+    /// window selector.
+    pub picks: bool,
 }
 
 impl Default for CardInfo {
@@ -87,6 +90,7 @@ impl Default for CardInfo {
             system_audio: None,
             microphone: false,
             camera: None,
+            picks: false,
         }
     }
 }
@@ -159,6 +163,7 @@ impl App {
             system_audio: self.caps.system_audio.then_some(self.system_audio),
             microphone: self.microphone,
             camera: (!self.webcam_devices.is_empty()).then_some(self.webcam_enabled),
+            picks: self.capture_needs_picker(),
         };
 
         // Keep the waiting card's recording options in step with the setup.
@@ -185,8 +190,8 @@ impl App {
 // ---------------------------------------------------------------------------
 
 /// The card's size in each state.
-pub(super) const CARD_SIZE: Vec2 = vec2(664.0, 136.0);
-const HEADER_H: f32 = 32.0;
+pub(super) const CARD_SIZE: Vec2 = vec2(800.0, 158.0);
+const HEADER_H: f32 = 36.0;
 const RECORD_RED: Color32 = Color32::from_rgb(229, 72, 77);
 const RECORD_RED_HI: Color32 = Color32::from_rgb(242, 94, 99);
 
@@ -269,7 +274,7 @@ fn card_tile(
         p.muted
     };
     let icon_rect =
-        Rect::from_center_size(pos2(rect.center().x, rect.top() + 22.0), Vec2::splat(20.0));
+        Rect::from_center_size(pos2(rect.center().x, rect.top() + 27.0), Vec2::splat(26.0));
     icons::paint(ui.painter(), icon_rect, icon, fg);
     if crossed {
         ui.painter().line_segment(
@@ -281,10 +286,10 @@ fn card_tile(
         );
     }
     ui.painter().text(
-        pos2(rect.center().x, rect.bottom() - 13.0),
+        pos2(rect.center().x, rect.bottom() - 14.0),
         Align2::CENTER_CENTER,
         label,
-        FontId::new(11.0, theme::bold()),
+        FontId::new(12.5, theme::bold()),
         if active && enabled { p.text } else { fg },
     );
     if hovered {
@@ -313,16 +318,17 @@ fn round_button(
         Sense::click(),
     );
     let hovered = resp.hovered();
-    ui.painter().circle(
-        center,
-        radius,
+    ui.painter().rect(
+        hit,
+        CornerRadius::same(crate::theme::RADIUS),
         if hovered { fill_hover } else { fill },
         Stroke::new(
             1.0,
             Color32::from_white_alpha(if hovered { 40 } else { 22 }),
         ),
+        StrokeKind::Inside,
     );
-    let s = (radius * 0.75).max(14.0);
+    let s = (radius * 0.8).max(16.0);
     icons::paint(
         ui.painter(),
         Rect::from_center_size(center, Vec2::splat(s)),
@@ -330,10 +336,10 @@ fn round_button(
         icon_color,
     );
     ui.painter().text(
-        pos2(center.x, center.y + radius + 11.0),
+        pos2(center.x, center.y + radius + 13.0),
         Align2::CENTER_CENTER,
         caption,
-        FontId::new(10.5, theme::bold()),
+        FontId::new(12.0, theme::bold()),
         if hovered { p.text } else { p.muted },
     );
     if hovered {
@@ -349,22 +355,26 @@ fn record_button(ui: &mut egui::Ui, center: Pos2, radius: f32) -> bool {
     let resp = ui.interact(hit, ui.scope_id().with("card-record"), Sense::click());
     let hovered = resp.hovered();
     if hovered {
-        ui.painter()
-            .circle_filled(center, radius + 4.0, RECORD_RED.gamma_multiply(0.22));
+        ui.painter().rect_filled(
+            hit.expand(4.0),
+            CornerRadius::same(crate::theme::RADIUS + 2),
+            RECORD_RED.gamma_multiply(0.22),
+        );
     }
-    ui.painter().circle(
-        center,
-        radius,
+    ui.painter().rect(
+        hit,
+        CornerRadius::same(crate::theme::RADIUS),
         if hovered { RECORD_RED_HI } else { RECORD_RED },
         Stroke::new(2.0, Color32::from_white_alpha(60)),
+        StrokeKind::Inside,
     );
     ui.painter()
         .circle_filled(center, radius * 0.34, Color32::WHITE);
     ui.painter().text(
-        pos2(center.x, center.y + radius + 11.0),
+        pos2(center.x, center.y + radius + 13.0),
         Align2::CENTER_CENTER,
         "Record · F9",
-        FontId::new(10.5, theme::bold()),
+        FontId::new(12.0, theme::bold()),
         if hovered { p.text } else { p.muted },
     );
     if hovered {
@@ -378,7 +388,7 @@ fn group_label(ui: &egui::Ui, pos: Pos2, text: &str) {
         pos,
         Align2::LEFT_BOTTOM,
         text,
-        FontId::new(9.5, theme::bold()),
+        FontId::new(10.5, theme::bold()),
         pal().muted_dim,
     );
 }
@@ -453,8 +463,8 @@ pub(super) fn card(
         ui.ctx().set_cursor_icon(CursorIcon::Grab);
     }
     let logo_rect = Rect::from_center_size(
-        pos2(header.left() + 20.0, header.center().y),
-        Vec2::splat(18.0),
+        pos2(header.left() + 22.0, header.center().y),
+        Vec2::splat(20.0),
     );
     ui.painter().image(
         logo.id(),
@@ -466,7 +476,7 @@ pub(super) fn card(
         pos2(logo_rect.right() + 8.0, header.center().y),
         Align2::LEFT_CENTER,
         "Scroder Capture",
-        FontId::new(12.0, theme::bold()),
+        FontId::new(13.5, theme::bold()),
         p.text,
     );
     let (state_text, state_color) = match view {
@@ -481,7 +491,7 @@ pub(super) fn card(
         .painter()
         .layout_no_wrap(
             "Scroder Capture".into(),
-            FontId::new(12.0, theme::bold()),
+            FontId::new(13.5, theme::bold()),
             p.text,
         )
         .size()
@@ -498,7 +508,7 @@ pub(super) fn card(
     );
     ui.painter().rect_filled(
         pill,
-        CornerRadius::same(9),
+CornerRadius::same(crate::theme::RADIUS),
         state_color.gamma_multiply(0.16),
     );
     ui.painter().galley(
@@ -509,7 +519,7 @@ pub(super) fn card(
     if let CardView::Ready { summary, fps } = view {
         let text = format!("{summary} · {fps} fps");
         let mut job =
-            egui::text::LayoutJob::simple_singleline(text, FontId::proportional(11.0), p.muted);
+            egui::text::LayoutJob::simple_singleline(text, FontId::proportional(12.5), p.muted);
         job.wrap = egui::text::TextWrapping::truncate_at_width(
             (header.right() - buttons_w - pill.right() - 20.0).max(40.0),
         );
@@ -567,8 +577,8 @@ pub(super) fn card(
     match view {
         CardView::Ready { .. } => {
             // Capture mode
-            let tile = vec2(66.0, 62.0);
-            let top = body.center().y - tile.y / 2.0 + 6.0;
+            let tile = vec2(80.0, 74.0);
+            let top = body.center().y - tile.y / 2.0 + 8.0;
             group_label(ui, pos2(body.left(), top - 5.0), "CAPTURE");
             for (i, mode) in CaptureMode::ALL.iter().enumerate() {
                 let r =
@@ -634,15 +644,15 @@ pub(super) fn card(
             }
 
             // Actions
-            let rec = pos2(body.right() - 36.0, body.center().y - 6.0);
-            if record_button(ui, rec, 28.0) {
+            let rec = pos2(body.right() - 40.0, body.center().y - 8.0);
+            if record_button(ui, rec, 32.0) {
                 acts.start = true;
             }
-            let shot = pos2(rec.x - 74.0, rec.y);
+            let shot = pos2(rec.x - 88.0, rec.y);
             if round_button(
                 ui,
                 shot,
-                22.0,
+                26.0,
                 p.surface_elevated,
                 p.surface_hover,
                 Icon::Screenshot,
@@ -652,7 +662,7 @@ pub(super) fn card(
             ) {
                 acts.shot = true;
             }
-            divider(ui, shot.x - 40.0, body);
+            divider(ui, shot.x - 46.0, body);
         }
         CardView::Recording {
             elapsed,
@@ -823,7 +833,7 @@ pub(super) fn card(
                 pos2(body.left() + 16.0, body.center().y),
                 Vec2::splat(28.0),
             );
-            ui.put(spin, egui::Spinner::new().size(26.0).color(p.accent_hi));
+            ui.put(spin, theme::spinner(26.0, p.accent_hi));
             ui.painter().text(
                 pos2(spin.right() + 16.0, body.center().y - 9.0),
                 Align2::LEFT_CENTER,

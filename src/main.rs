@@ -21,6 +21,14 @@ pub const APP_NAME: &str = "Scroder";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const COPYRIGHT_HOLDER: &str = "Yasin Abdulwahab Musa (Yasin Coder)";
 
+/// Titles of Scroder's own helper windows, which are never offered as
+/// windows to capture.
+pub const RECORDING_BAR_TITLE: &str = "Scroder recording controls";
+pub const REGION_PICKER_TITLE: &str = "Select an area";
+pub const WINDOW_PICKER_TITLE: &str = "Choose a window";
+pub const OWN_HELPER_WINDOWS: [&str; 3] =
+    [RECORDING_BAR_TITLE, REGION_PICKER_TITLE, WINDOW_PICKER_TITLE];
+
 #[derive(Default)]
 struct Args {
     headless: bool,

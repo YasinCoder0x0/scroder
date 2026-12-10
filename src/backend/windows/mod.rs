@@ -9,7 +9,7 @@ mod webcam;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context as _, Result};
 use parking_lot::Mutex;
@@ -23,6 +23,14 @@ use windows_capture::settings::{
     GraphicsCaptureItemType, MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
 };
 use windows_capture::window::Window;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowPlacement, IsIconic, IsWindow, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
+};
 
 use self::audio::AudioHandles;
 use self::capture::{
@@ -41,6 +49,9 @@ pub type SharedError = Arc<Mutex<Option<String>>>;
 type Control = CaptureControl<CaptureHandler, BoxError>;
 type ScreenshotControl = CaptureControl<ScreenshotHandler, BoxError>;
 type GrabControl = CaptureControl<GrabHandler, BoxError>;
+
+/// How long a one-frame capture may wait for the picture.
+const FRAME_TIMEOUT: Duration = Duration::from_secs(4);
 
 #[derive(Clone, Copy)]
 enum NativeTarget {
@@ -129,7 +140,11 @@ pub fn list_displays() -> Vec<DisplaySource> {
         .collect()
 }
 
+/// Every window a person would call open, front to back: minimized ones
+/// included (they are restored when a capture starts), Scroder's own main
+/// window included, its capture card and selectors left out.
 pub fn list_windows() -> Vec<WindowSource> {
+    let own_pid = std::process::id();
     Window::enumerate()
         .unwrap_or_default()
         .into_iter()
@@ -137,18 +152,34 @@ pub fn list_windows() -> Vec<WindowSource> {
             if !handle.is_valid() {
                 return None;
             }
-            let width = handle.width().unwrap_or(0);
-            let height = handle.height().unwrap_or(0);
-            // Minimized windows report a tiny caption-sized rect and capture as black.
+            let hwnd = HWND(handle.as_raw_hwnd());
+            if window_cloaked(hwnd) {
+                return None;
+            }
+            let minimized = unsafe { IsIconic(hwnd).as_bool() };
+            let (width, height) = if minimized {
+                restored_size(hwnd)?
+            } else {
+                (handle.width().unwrap_or(0), handle.height().unwrap_or(0))
+            };
             if width < 120 || height < 60 {
                 return None;
             }
             let title = handle.title().ok()?;
             let title = title.trim().to_string();
             if title.is_empty()
-                || title == crate::APP_NAME
                 || title == "Program Manager"
                 || title == "Windows Input Experience"
+            {
+                return None;
+            }
+            // The capture card and selectors of Scroder (this copy or
+            // another one that is running).
+            if crate::OWN_HELPER_WINDOWS.contains(&title.as_str())
+                && (handle.process_id().ok() == Some(own_pid)
+                    || handle
+                        .process_name()
+                        .is_ok_and(|name| name.to_ascii_lowercase().starts_with("scroder")))
             {
                 return None;
             }
@@ -164,9 +195,233 @@ pub fn list_windows() -> Vec<WindowSource> {
                 app,
                 width: width as u32,
                 height: height as u32,
+                minimized,
             })
         })
         .collect()
+}
+
+/// Windows that exist but are not shown: suspended Store apps and windows on
+/// other virtual desktops.
+fn window_cloaked(hwnd: HWND) -> bool {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    let mut cloaked: u32 = 0;
+    let ok = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut std::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    ok.is_ok() && cloaked != 0
+}
+
+/// The size a minimized window gets back when it is restored.
+fn restored_size(hwnd: HWND) -> Option<(i32, i32)> {
+    let mut placement = WINDOWPLACEMENT {
+        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetWindowPlacement(hwnd, &mut placement) }.ok()?;
+    // A window minimized from maximized comes back maximized.
+    if placement.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0 {
+        let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+            let r = info.rcWork;
+            return Some((r.right - r.left, r.bottom - r.top));
+        }
+    }
+    let r = placement.rcNormalPosition;
+    Some((r.right - r.left, r.bottom - r.top))
+}
+
+/// Whether the window belongs to Scroder itself.
+pub fn is_own_window(id: u64) -> bool {
+    Window::from_raw_hwnd(id as usize as *mut std::ffi::c_void)
+        .process_id()
+        .is_ok_and(|pid| pid == std::process::id())
+}
+
+/// The window's own icon, as its title bar and the taskbar show it.
+pub fn window_icon(id: u64) -> Option<PreviewFrame> {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClassLongPtrW, SendMessageTimeoutW, GCLP_HICON, GCLP_HICONSM, HICON, ICON_BIG,
+        ICON_SMALL, ICON_SMALL2, SMTO_ABORTIFHUNG, WM_GETICON,
+    };
+    let hwnd = HWND(id as usize as *mut std::ffi::c_void);
+    unsafe {
+        let mut icon = 0usize;
+        for kind in [ICON_BIG, ICON_SMALL2, ICON_SMALL] {
+            let mut out = 0usize;
+            let sent = SendMessageTimeoutW(
+                hwnd,
+                WM_GETICON,
+                WPARAM(kind as usize),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                100,
+                Some(&mut out),
+            );
+            if sent.0 != 0 && out != 0 {
+                icon = out;
+                break;
+            }
+        }
+        if icon == 0 {
+            icon = GetClassLongPtrW(hwnd, GCLP_HICON);
+        }
+        if icon == 0 {
+            icon = GetClassLongPtrW(hwnd, GCLP_HICONSM);
+        }
+        if icon == 0 {
+            return None;
+        }
+        icon_pixels(HICON(icon as *mut std::ffi::c_void))
+    }
+}
+
+/// The pixels of an icon handle the window owns (it is not destroyed here).
+unsafe fn icon_pixels(
+    icon: windows::Win32::UI::WindowsAndMessaging::HICON,
+) -> Option<PreviewFrame> {
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetIconInfo, ICONINFO};
+
+    let mut info = ICONINFO::default();
+    GetIconInfo(icon, &mut info).ok()?;
+    let read = |bitmap: HBITMAP| -> Option<(u32, u32, Vec<u8>)> {
+        if bitmap.is_invalid() {
+            return None;
+        }
+        let mut header = BITMAP::default();
+        let got = GetObjectW(
+            bitmap.into(),
+            std::mem::size_of::<BITMAP>() as i32,
+            Some(&mut header as *mut BITMAP as *mut std::ffi::c_void),
+        );
+        if got == 0 || header.bmWidth <= 0 || header.bmHeight <= 0 {
+            return None;
+        }
+        let (w, h) = (header.bmWidth as u32, header.bmHeight as u32);
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        let dc = CreateCompatibleDC(None);
+        let lines = GetDIBits(
+            dc,
+            bitmap,
+            0,
+            h,
+            Some(pixels.as_mut_ptr() as *mut std::ffi::c_void),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        );
+        let _ = DeleteDC(dc);
+        (lines > 0).then_some((w, h, pixels))
+    };
+    let color = read(info.hbmColor);
+    let mask = read(info.hbmMask);
+    if !info.hbmColor.is_invalid() {
+        let _ = DeleteObject(info.hbmColor.into());
+    }
+    if !info.hbmMask.is_invalid() {
+        let _ = DeleteObject(info.hbmMask.into());
+    }
+    let (w, h, bgra) = color?;
+    let has_alpha = bgra.chunks_exact(4).any(|px| px[3] != 0);
+    let mut rgba = Vec::with_capacity(bgra.len());
+    for (i, px) in bgra.chunks_exact(4).enumerate() {
+        let alpha = if has_alpha {
+            px[3]
+        } else {
+            // Old icons: the mask says which pixels are see-through.
+            match &mask {
+                Some((mw, _, m)) if *mw == w => {
+                    if m.get(i * 4).copied().unwrap_or(0) != 0 {
+                        0
+                    } else {
+                        255
+                    }
+                }
+                _ => 255,
+            }
+        };
+        rgba.extend_from_slice(&[px[2], px[1], px[0], alpha]);
+    }
+    Some(PreviewFrame {
+        width: w,
+        height: h,
+        rgba,
+    })
+}
+
+/// Whether the window is minimized right now.
+pub fn is_window_minimized(id: u64) -> bool {
+    let hwnd = HWND(id as usize as *mut std::ffi::c_void);
+    unsafe { IsWindow(Some(hwnd)).as_bool() && IsIconic(hwnd).as_bool() }
+}
+
+/// Restores a minimized window and waits until it is back on screen, so it
+/// can be captured. Does nothing for other targets.
+fn restore_if_minimized(target: &CaptureTarget) {
+    let CaptureTarget::Window(window) = target else {
+        return;
+    };
+    let hwnd = HWND(window.id as usize as *mut std::ffi::c_void);
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() || !IsIconic(hwnd).as_bool() {
+            return;
+        }
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+        let _ = SetForegroundWindow(hwnd);
+    }
+    // Wait for the restore animation, then for the window to repaint.
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    while unsafe { IsIconic(hwnd).as_bool() } && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(350));
+}
+
+/// Waits for a one-frame capture to finish. A window that never draws (still
+/// minimized, or hung) would otherwise keep it waiting forever.
+fn wait_for_frame<H, E>(control: CaptureControl<H, E>, timeout: Duration) -> Result<()>
+where
+    H: GraphicsCaptureApiHandler + Send + 'static,
+    E: Send + Sync + 'static,
+{
+    let deadline = Instant::now() + timeout;
+    while !control.is_finished() {
+        if Instant::now() >= deadline {
+            let _ = control.stop();
+            bail!(
+                "the window did not show any picture. Make sure it is not minimized or \
+                 frozen, then try again"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = control.wait();
+    Ok(())
 }
 
 pub fn list_cameras() -> Vec<String> {
@@ -249,6 +504,15 @@ impl ActiveRecording {
     }
 
     pub fn stop(mut self) -> Result<PathBuf> {
+        if self.frames() == 0 {
+            // The encoder cannot write a video without a single frame.
+            let _ = self.finalize();
+            let _ = std::fs::remove_file(&self.output_path);
+            bail!(
+                "Nothing was recorded: the window didn't show any picture. Make sure it \
+                 isn't minimized, then record again."
+            );
+        }
         self.finalize()?;
         Ok(self.output_path.clone())
     }
@@ -299,6 +563,7 @@ fn finish_encoder(encoder: VideoEncoder) -> Result<()> {
 }
 
 pub fn start(options: RecordingOptions) -> Result<ActiveRecording> {
+    restore_if_minimized(&options.target);
     let target = NativeTarget::from_target(&options.target)?;
     let target_width = target.width();
     let target_height = target.height();
@@ -449,6 +714,7 @@ pub fn screenshot(
     region: Option<Region>,
     output: PathBuf,
 ) -> Result<PathBuf> {
+    restore_if_minimized(target);
     let target = NativeTarget::from_target(target)?;
     if let Some(parent) = output.parent() {
         std::fs::create_dir_all(parent)
@@ -470,7 +736,7 @@ pub fn screenshot(
         NativeTarget::Monitor(monitor) => screenshot_with_fallback(monitor, flags),
         NativeTarget::Window(window) => screenshot_with_fallback(window, flags),
     }?;
-    let _ = control.wait();
+    wait_for_frame(control, FRAME_TIMEOUT)?;
 
     let outcome = result.lock().take();
     match outcome {
@@ -525,7 +791,7 @@ pub fn grab(target: &CaptureTarget) -> Result<PreviewFrame> {
         NativeTarget::Monitor(monitor) => grab_with_fallback(monitor, flags),
         NativeTarget::Window(window) => grab_with_fallback(window, flags),
     }?;
-    let _ = control.wait();
+    wait_for_frame(control, FRAME_TIMEOUT)?;
 
     let outcome = result.lock().take();
     match outcome {

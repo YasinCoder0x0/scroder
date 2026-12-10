@@ -275,6 +275,9 @@ pub struct WindowSource {
     pub app: String,
     pub width: u32,
     pub height: u32,
+    /// Minimized windows are restored when a capture starts. `width` and
+    /// `height` are then the size the window will have.
+    pub minimized: bool,
 }
 
 impl WindowSource {

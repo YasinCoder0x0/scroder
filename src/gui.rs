@@ -29,12 +29,14 @@ mod capture_ui;
 mod recorder_page;
 mod settings;
 mod region_picker;
+mod window_picker;
 
-use capture_ui::{CaptureMode, CardActions, CardInfo, CardRequest, CardView};
+use capture_ui::{CardActions, CardInfo, CardRequest, CardView};
 use region_picker::{PickAction, PickOutcome, RegionPicker};
+use window_picker::WindowPicker;
 use settings::SettingsSection;
 
-const RECORDING_BAR_TITLE: &str = "Scroder recording controls";
+use crate::RECORDING_BAR_TITLE;
 const PANEL_GAP: f32 = 4.0;
 const PANEL_TAB_H: f32 = 28.0;
 /// Height of the title bar.
@@ -421,7 +423,12 @@ fn live_tick(live: &Arc<Mutex<LiveCapture>>, ctx: &egui::Context) {
                     l.fps_frames = 0;
                     l.display_fps = 0.0;
                     l.bar_saved = None;
-                    if l.minimize_on_record && !l.portal_mode {
+                    // Scroder stays open when it records its own window.
+                    let records_self = l.active_ready.as_ref().is_some_and(|r| {
+                        matches!(&r.options.target, CaptureTarget::Window(w)
+                            if backend::is_own_window(w.id))
+                    });
+                    if l.minimize_on_record && !l.portal_mode && !records_self {
                         l.minimize_pending = Some(Instant::now());
                     }
                 }
@@ -719,11 +726,13 @@ pub struct App {
     region_picker: Arc<Mutex<Option<RegionPicker>>>,
     /// What the area selector's capture button does; remembered between uses.
     region_action: PickAction,
-    /// The capture asked for in the area selector, and when to take it: once
-    /// the selector has left the screen.
+    /// The capture asked for in the area or window selector, and when to
+    /// take it: once the selector has left the screen.
     pending_region_capture: Option<(Instant, PickAction)>,
-    /// A capture waiting for the area selector to confirm the area.
+    /// A capture waiting for the area or window selector to confirm what to
+    /// capture.
     pending_pick: Option<PickAction>,
+    window_picker: Arc<Mutex<Option<WindowPicker>>>,
 
     max_duration_secs: u64,
 
@@ -756,6 +765,8 @@ pub struct App {
     preview_rx: Option<Receiver<Result<PreviewFrame, String>>>,
     preview_due: Instant,
     preview_key: String,
+    /// The chosen window is minimized, so it has no picture to show.
+    preview_minimized: bool,
     titlebar_themed: bool,
     hotkeys: Option<HotkeyListener>,
     hotkey_error: Option<String>,
@@ -823,6 +834,7 @@ impl App {
             region_action: PickAction::Record,
             pending_region_capture: None,
             pending_pick: None,
+            window_picker: Arc::new(Mutex::new(None)),
             max_duration_secs: prefs.max_duration_secs,
             webcam_enabled: prefs.webcam_enabled,
             webcam_devices: Vec::new(),
@@ -848,6 +860,7 @@ impl App {
             preview_rx: None,
             preview_due: Instant::now(),
             preview_key: String::new(),
+            preview_minimized: false,
             titlebar_themed: false,
             hotkeys: None,
             hotkey_error: None,
@@ -928,6 +941,24 @@ impl App {
         }
     }
 
+    /// Lists the displays and windows again when nothing is selected, so a
+    /// window opened (or restored) after Scroder started can be recorded.
+    fn ensure_target(&mut self) {
+        if !self.caps.portal_source && self.current_target().is_none() {
+            self.refresh_sources();
+        }
+    }
+
+    /// Why there is nothing to record or capture.
+    fn no_target_message(&self) -> String {
+        if self.mode == TargetMode::Window {
+            "No window to record. Open the window you want, or switch to Screen."
+                .into()
+        } else {
+            "No display found. Click the refresh button next to the display list.".into()
+        }
+    }
+
     fn current_target(&self) -> Option<CaptureTarget> {
         if self.caps.portal_source {
             return Some(CaptureTarget::Portal {
@@ -950,6 +981,38 @@ impl App {
 
     fn region_active(&self) -> bool {
         self.caps.region_capture && self.mode == TargetMode::Monitor && self.region_enabled
+    }
+
+    /// Whether a capture first opens a selector: the area selector in Region
+    /// mode, the window chooser in Window mode (where the system does not
+    /// offer its own).
+    fn capture_needs_picker(&self) -> bool {
+        self.region_active() || (self.mode == TargetMode::Window && !self.caps.portal_source)
+    }
+
+    fn picker_open(&self) -> bool {
+        self.region_picker.lock().is_some() || self.window_picker.lock().is_some()
+    }
+
+    /// Keeps the main window updating while something runs (a countdown, a
+    /// recording, a task or a selector), so timers and progress stay live
+    /// without input.
+    fn keep_ticking(&self, ctx: &egui::Context) {
+        let (live_busy, card_shown) = {
+            let l = self.live.lock();
+            (l.is_active_session() || l.is_busy(), l.bar_should_show())
+        };
+        if card_shown && !live_busy {
+            // The card finishes captures in its own window: look in on it.
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+        if live_busy
+            || !matches!(self.task, Task::Idle)
+            || self.picker_open()
+            || self.pending_region_capture.is_some()
+        {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
     }
 
     fn current_region(&self) -> Region {
@@ -1026,9 +1089,17 @@ impl App {
     }
 
     fn build_options(&self) -> Result<RecordingOptions, String> {
+        // In Window mode the window chooser names the window when the
+        // capture starts; until then the card is prepared for the display.
         let target = self
             .current_target()
-            .ok_or_else(|| "Select a display or window to record.".to_string())?;
+            .or_else(|| {
+                (self.capture_needs_picker() && self.mode == TargetMode::Window)
+                    .then(|| self.monitors.get(self.selected_monitor).cloned())
+                    .flatten()
+                    .map(CaptureTarget::Display)
+            })
+            .ok_or_else(|| self.no_target_message())?;
 
         let region = if self.region_active() {
             let (bw, bh) = self.target_bounds(&target).unwrap_or((1920, 1080));
@@ -1115,6 +1186,7 @@ impl App {
             self.error = Some("Resolve the missing dependency before recording.".into());
             return;
         }
+        self.ensure_target();
         let options = match self.build_options() {
             Ok(options) => options,
             Err(err) => {
@@ -1133,10 +1205,11 @@ impl App {
         );
     }
 
-    /// Starts a recording. In Region mode the area selector opens first, and
-    /// the recording starts from its Start Recording button.
+    /// Starts a recording. In Region and Window mode the area or window
+    /// selector opens first, and the recording starts from its Start
+    /// Recording button.
     fn request_start(&mut self) {
-        if self.region_active() {
+        if self.capture_needs_picker() {
             self.pending_pick = Some(PickAction::Record);
             return;
         }
@@ -1152,6 +1225,7 @@ impl App {
             self.error = Some("Resolve the missing dependency before recording.".into());
             return;
         }
+        self.ensure_target();
         let options = match self.build_options() {
             Ok(options) => options,
             Err(err) => {
@@ -1184,10 +1258,11 @@ impl App {
         live_toggle_pause(&self.live);
     }
 
-    /// Takes a screenshot. In Region mode the area selector opens first,
-    /// unless a recording is running (the selector would show in it).
+    /// Takes a screenshot. In Region and Window mode the area or window
+    /// selector opens first, unless a recording is running (the selector
+    /// would show in it).
     fn take_screenshot(&mut self) {
-        if self.region_active() && self.live.lock().recording.is_none() {
+        if self.capture_needs_picker() && self.live.lock().recording.is_none() {
             self.pending_pick = Some(PickAction::Screenshot);
             return;
         }
@@ -1205,8 +1280,9 @@ impl App {
             self.error = Some("Resolve the missing dependency before taking screenshots.".into());
             return;
         }
+        self.ensure_target();
         if self.current_target().is_none() {
-            self.error = Some("Select a display or window first.".to_string());
+            self.error = Some(self.no_target_message());
             return;
         }
         self.sync_shot_spec();
@@ -1313,7 +1389,7 @@ impl App {
     }
 
     fn start_region_picker(&mut self, ctx: &egui::Context, action: Option<PickAction>) {
-        if self.region_picker.lock().is_some() || self.pending_region_capture.is_some() {
+        if self.picker_open() || self.pending_region_capture.is_some() {
             return;
         }
         let (monitor, fullscreen) = if self.caps.portal_source {
@@ -1364,6 +1440,71 @@ impl App {
         ctx.request_repaint();
     }
 
+    /// Opens the window chooser on the display Scroder's window is on.
+    fn start_window_picker(&mut self, ctx: &egui::Context, action: PickAction) {
+        if self.picker_open() || self.pending_region_capture.is_some() {
+            return;
+        }
+        self.refresh_sources();
+        let center = ctx.input(|i| i.viewport().outer_rect).map(|r| r.center());
+        let monitor = self
+            .monitors
+            .iter()
+            .find(|m| {
+                let (x, y) = m.logical_position();
+                let (w, h) = m.logical_size();
+                center.is_some_and(|c| Rect::from_min_size(pos2(x, y), vec2(w, h)).contains(c))
+            })
+            .or_else(|| self.monitors.iter().find(|m| m.primary))
+            .or_else(|| self.monitors.first())
+            .cloned();
+        let Some(monitor) = monitor else {
+            self.error = Some("No display found to show the windows on.".into());
+            return;
+        };
+        let preferred = self.windows.get(self.selected_window).map(|w| w.id);
+        self.error = None;
+        *self.window_picker.lock() = Some(WindowPicker::new(
+            monitor,
+            self.windows.clone(),
+            preferred,
+            action,
+        ));
+        ctx.request_repaint();
+    }
+
+    fn drive_window_picker(&mut self, ctx: &egui::Context) {
+        let finished = {
+            let mut guard = self.window_picker.lock();
+            match guard.as_ref() {
+                Some(picker) if picker.done => guard.take(),
+                _ => None,
+            }
+        };
+        let Some(picker) = finished else {
+            window_picker::show(ctx, &self.window_picker);
+            return;
+        };
+        let Some(chosen) = picker.chosen else {
+            ctx.request_repaint();
+            return;
+        };
+        self.refresh_windows();
+        self.selected_window = match self.windows.iter().position(|w| w.id == chosen.id) {
+            Some(index) => index,
+            None => {
+                self.windows.insert(0, chosen);
+                0
+            }
+        };
+        self.mode = TargetMode::Window;
+        self.region_enabled = false;
+        // Give the chooser's window time to leave the screen first.
+        let delay = Duration::from_millis(300);
+        self.pending_region_capture = Some((Instant::now() + delay, picker.action));
+        ctx.request_repaint_after(delay);
+    }
+
     /// On XWayland, the display under Scroder's main window (or the primary
     /// one), as the X server reports it.
     fn monitor_under_window(&self, ctx: &egui::Context) -> Option<DisplaySource> {
@@ -1396,9 +1537,14 @@ impl App {
     fn drive_region_picker(&mut self, ctx: &egui::Context) {
         if let Some(action) = self.pending_pick.take() {
             if !self.is_busy() && matches!(self.task, Task::Idle) {
-                self.start_region_picker(ctx, Some(action));
+                if self.mode == TargetMode::Window && !self.caps.portal_source {
+                    self.start_window_picker(ctx, action);
+                } else {
+                    self.start_region_picker(ctx, Some(action));
+                }
             }
         }
+        self.drive_window_picker(ctx);
         if let Some((at, action)) = self.pending_region_capture {
             let now = Instant::now();
             if now >= at {
@@ -1475,7 +1621,7 @@ impl App {
                     self.begin_stop();
                 } else if has_cd {
                     self.live.lock().countdown = None;
-                } else if has_ready && self.region_active() {
+                } else if has_ready && self.capture_needs_picker() {
                     self.pending_pick = Some(PickAction::Record);
                 } else if has_ready {
                     live_begin_from_ready(&self.live);
@@ -1497,7 +1643,7 @@ impl App {
             .map(HotkeyListener::poll)
             .unwrap_or_default();
 
-        if !self.hotkeys_active() && self.region_picker.lock().is_none() && !self.confirm_quit {
+        if !self.hotkeys_active() && !self.picker_open() && !self.confirm_quit {
             ctx.input(|i| {
                 for (key, action) in [
                     (egui::Key::F9, HotkeyAction::ToggleRecord),
@@ -1546,6 +1692,10 @@ impl App {
         live_tick(&self.live, ctx);
 
         let outcomes = std::mem::take(&mut self.live.lock().outcomes);
+        if !outcomes.is_empty() {
+            // Show the result now, not at the next input.
+            ctx.request_repaint();
+        }
         for outcome in outcomes {
             match outcome {
                 LiveOutcome::VideoSaved {
@@ -1733,6 +1883,9 @@ impl App {
     }
 
     fn source_summary(&self) -> String {
+        if self.mode == TargetMode::Window && self.capture_needs_picker() {
+            return "Window · chosen when you start".into();
+        }
         match self.current_target() {
             Some(target) => target.label(),
             None => match self.mode {
@@ -1941,6 +2094,15 @@ impl App {
             }
             return;
         }
+        // Drop the "minimized" placeholder as soon as the window is back,
+        // even while the preview isn't refreshed.
+        if self.preview_minimized
+            && !matches!(self.current_target(),
+                Some(CaptureTarget::Window(w)) if backend::is_window_minimized(w.id))
+        {
+            self.preview_minimized = false;
+            self.preview_key.clear();
+        }
         if self.live.lock().is_busy()
             || !matches!(self.task, Task::Idle)
             || self.caps.portal_source
@@ -1950,12 +2112,34 @@ impl App {
         {
             return;
         }
+        let now = Instant::now();
         let Some(target) = self.current_target() else {
+            // Nothing to show yet (every window minimized, or no display
+            // found): look again every couple of seconds.
             self.preview_tex = None;
+            if now >= self.preview_due {
+                self.refresh_sources();
+                self.preview_key.clear();
+                self.preview_due = now + Duration::from_secs(2);
+            }
+            ctx.request_repaint_after(self.preview_due.saturating_duration_since(now));
             return;
         };
+        // A minimized window only hands over a sliver of its title bar: show
+        // a placeholder instead, and look again shortly.
+        let minimized = matches!(&target, CaptureTarget::Window(w) if backend::is_window_minimized(w.id));
+        if minimized != self.preview_minimized {
+            self.preview_minimized = minimized;
+            self.preview_tex = None;
+            self.preview_key.clear();
+            self.preview_due = now;
+        }
+        if minimized {
+            self.preview_due = now + Duration::from_secs(1);
+            ctx.request_repaint_after(Duration::from_secs(1));
+            return;
+        }
         let key = target.label();
-        let now = Instant::now();
         if key == self.preview_key && now < self.preview_due {
             ctx.request_repaint_after(self.preview_due - now);
             return;
@@ -2214,9 +2398,13 @@ impl App {
                             );
                         }
                         _ => {
+                            let lift = if self.preview_minimized { 22.0 } else { 0.0 };
                             icons::paint(
                                 &painter,
-                                Rect::from_center_size(area.center(), Vec2::splat(36.0)),
+                                Rect::from_center_size(
+                                    area.center() - vec2(0.0, lift),
+                                    Vec2::splat(40.0),
+                                ),
                                 if self.mode == TargetMode::Window {
                                     Icon::Window
                                 } else {
@@ -2224,6 +2412,22 @@ impl App {
                                 },
                                 p.muted_dim,
                             );
+                            if self.preview_minimized {
+                                painter.text(
+                                    area.center() + vec2(0.0, 14.0),
+                                    egui::Align2::CENTER_TOP,
+                                    "This window is minimized",
+                                    FontId::new(14.0, theme::bold()),
+                                    p.text_soft,
+                                );
+                                painter.text(
+                                    area.center() + vec2(0.0, 36.0),
+                                    egui::Align2::CENTER_TOP,
+                                    "Scroder restores it when you start",
+                                    FontId::proportional(12.5),
+                                    p.muted,
+                                );
+                            }
                         }
                     }
 
@@ -2355,7 +2559,7 @@ impl App {
                             ("Working", "Please wait")
                         };
                         ui.horizontal(|ui| {
-                            ui.add(egui::Spinner::new().size(20.0).color(p.accent_hi));
+                            ui.add(theme::spinner(20.0, p.accent_hi));
                             ui.add_space(6.0);
                             ui.vertical(|ui| {
                                 ui.label(
@@ -2387,7 +2591,7 @@ impl App {
         let card_ready = self.live.lock().ready.is_some();
         ui.add_enabled_ui(!blocked, |ui| {
             let rec_label = if card_ready {
-                "Show Capture Card"
+                "Show Card"
             } else {
                 "New Recording"
             };
@@ -3120,22 +3324,27 @@ impl App {
         };
         let p = pal();
 
+        // A notice, not an alarm: neutral with an amber sign.
         egui::Frame::new()
-            .fill(p.danger_soft)
-            .corner_radius(CornerRadius::same(theme::RADIUS))
-            .stroke(Stroke::new(1.0, p.danger_border))
-            .inner_margin(Margin::same(10))
+            .fill(p.surface_elevated)
+            .corner_radius(CornerRadius::same(theme::RADIUS_PANEL))
+            .stroke(Stroke::new(1.0, p.caution.gamma_multiply(0.45)))
+            .inner_margin(Margin::symmetric(12, 10))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    let text_w = (ui.available_width() - 28.0).max(80.0);
+                ui.horizontal_top(|ui| {
+                    let (icon_rect, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+                    icons::paint(ui.painter(), icon_rect, Icon::Alert, p.caution);
+                    ui.add_space(4.0);
+                    let text_w = (ui.available_width() - 30.0).max(80.0);
                     ui.allocate_ui_with_layout(
                         vec2(text_w, 0.0),
                         egui::Layout::top_down(Align::Min),
                         |ui| {
+                            ui.add_space(1.0);
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(&message).size(11.5).color(p.danger_text),
+                                    RichText::new(&message).size(13.0).color(p.text_soft),
                                 )
                                 .selectable(true)
                                 .wrap(),
@@ -3204,7 +3413,7 @@ impl App {
                 ui.add_space(14.0);
                 if stopping {
                     ui.vertical_centered(|ui| {
-                        ui.add(egui::Spinner::new().size(20.0).color(p.accent_hi));
+                        ui.add(theme::spinner(20.0, p.accent_hi));
                     });
                     return;
                 }
@@ -3362,9 +3571,10 @@ impl App {
                     key_esc = true;
                 }
             });
-            // In Region mode the area selector confirms the area before a
-            // recording or screenshot starts; the main window opens it.
-            let region_mode = live.lock().card.mode == CaptureMode::Region;
+            // In Region and Window mode the area or window selector confirms
+            // what to capture before a recording or screenshot starts; the
+            // main window opens it.
+            let region_mode = live.lock().card.picks;
             let card_ctx = bctx.clone();
             let pick = |action: PickAction| {
                 live.lock().card_requests.push(CardRequest::Capture(action));
@@ -3744,15 +3954,19 @@ impl eframe::App for App {
         self.update_window_title(ctx);
         self.autosave_prefs();
 
-        if self.live.lock().is_active_session()
-            || !matches!(self.task, Task::Idle)
-            || self.region_picker.lock().is_some()
-        {
-            ctx.request_repaint_after(Duration::from_millis(100));
-        }
+        self.keep_ticking(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.page_ui(ui);
+        // A countdown or capture started by this pass needs the next frames
+        // too, even if the mouse stays still (`logic` ran before it began).
+        self.keep_ticking(ui.ctx());
+    }
+}
+
+impl App {
+    fn page_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.drive_region_picker(&ctx);
         self.sync_capture_card(&ctx);
@@ -3760,6 +3974,7 @@ impl eframe::App for App {
         let card_info = self.live.lock().card.clone();
         capture_ui::snapshot_preview(ui, &card_info);
         region_picker::snapshot_preview(&ctx);
+        window_picker::snapshot_preview(&ctx);
         if cfg!(not(target_os = "macos")) {
             handle_window_resize(&ctx);
         }
@@ -3961,18 +4176,38 @@ fn studio_record_action(ui: &mut egui::Ui, label: &str, height: f32) -> egui::Re
     ui.painter()
         .rect_filled(rect, CornerRadius::same(theme::RADIUS_PANEL), fill);
     let fg = if enabled { Color32::WHITE } else { p.muted_dim };
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), FontId::new(14.0, theme::bold()), fg);
+    // Fit the label into narrow columns: a smaller size first, then
+    // without the record ring.
     let ring = 9.0;
-    let total_w = ring * 2.0 + 10.0 + galley.size().x;
+    let room = rect.width() - 24.0;
+    let mut size = 14.0;
+    let mut galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), FontId::new(size, theme::bold()), fg);
+    while size > 12.0 && ring * 2.0 + 10.0 + galley.size().x > room {
+        size -= 0.5;
+        galley = ui
+            .painter()
+            .layout_no_wrap(label.to_string(), FontId::new(size, theme::bold()), fg);
+    }
+    let show_ring = ring * 2.0 + 10.0 + galley.size().x <= room;
+    let total_w = if show_ring {
+        ring * 2.0 + 10.0 + galley.size().x
+    } else {
+        galley.size().x
+    };
     let start_x = rect.center().x - total_w / 2.0;
-    let dot = pos2(start_x + ring, rect.center().y);
-    ui.painter()
-        .circle_stroke(dot, ring, Stroke::new(1.5, fg.gamma_multiply(0.85)));
-    ui.painter().circle_filled(dot, ring * 0.5, fg);
+    let text_x = if show_ring {
+        let dot = pos2(start_x + ring, rect.center().y);
+        ui.painter()
+            .circle_stroke(dot, ring, Stroke::new(1.5, fg.gamma_multiply(0.85)));
+        ui.painter().circle_filled(dot, ring * 0.5, fg);
+        start_x + ring * 2.0 + 10.0
+    } else {
+        start_x
+    };
     ui.painter().galley(
-        pos2(start_x + ring * 2.0 + 10.0, rect.center().y - galley.size().y / 2.0),
+        pos2(text_x, rect.center().y - galley.size().y / 2.0),
         galley,
         fg,
     );
@@ -4056,13 +4291,13 @@ pub(crate) fn icon_button_sized(
     let color = if !ui.is_enabled() {
         p.muted_dim
     } else if hovered {
-        p.text
+        Color32::WHITE
     } else {
-        p.text_soft
+        p.text
     };
     icons::paint(
         ui.painter(),
-        Rect::from_center_size(rect.center(), Vec2::splat(size * 0.58)),
+        Rect::from_center_size(rect.center(), Vec2::splat(size * 0.68)),
         icon,
         color,
     );
@@ -4256,7 +4491,7 @@ fn rec_badge(ui: &mut egui::Ui, elapsed: Duration, paused: bool) {
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     ui.painter().rect(
         rect,
-        CornerRadius::same(10),
+CornerRadius::same(crate::theme::RADIUS),
         color.gamma_multiply(0.14),
         Stroke::new(1.0, color.gamma_multiply(0.45)),
         StrokeKind::Inside,

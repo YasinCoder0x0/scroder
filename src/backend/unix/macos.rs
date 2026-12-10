@@ -312,6 +312,7 @@ pub fn list_windows() -> Vec<WindowSource> {
                 app: w.app,
                 width: (w.bounds.size.width * scale).round() as u32,
                 height: (w.bounds.size.height * scale).round() as u32,
+                minimized: false,
             }
         })
         .collect()

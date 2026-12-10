@@ -439,6 +439,7 @@ pub fn list_windows() -> Vec<WindowSource> {
                 app,
                 width,
                 height,
+                minimized: false,
             })
         })
         .collect()

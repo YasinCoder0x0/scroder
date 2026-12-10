@@ -581,8 +581,8 @@ impl App {
             RichText::new(
                 "Scroder is free software released under the MIT license. It includes \
                  open source components under their own licenses: FFmpeg (LGPL/GPL), the \
-                 Inter font (SIL Open Font License) and Rust libraries (MIT, Apache 2.0 and \
-                 similar). Their notices are in LICENSE.txt and THIRD-PARTY-LICENSES.txt next \
+                 Inter font (SIL Open Font License), the Phosphor icons (MIT) and Rust \
+                 libraries (MIT, Apache 2.0 and similar). Their notices are in LICENSE.txt and THIRD-PARTY-LICENSES.txt next \
                  to the app.",
             )
             .size(11.5)

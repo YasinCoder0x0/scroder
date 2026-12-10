@@ -251,6 +251,16 @@ impl GraphicsCaptureApiHandler for ScreenshotHandler {
         frame: &mut Frame,
         capture_control: InternalCaptureControl,
     ) -> Result<(), Self::Error> {
+        // A minimized window can hand over a sliver instead of its picture.
+        if frame.width() < 32 || frame.height() < 32 {
+            *self.flags.result.lock() = Some(Err(
+                "the window has no picture to capture. Restore it if it is minimized, then \
+                 try again"
+                    .to_string(),
+            ));
+            capture_control.stop();
+            return Ok(());
+        }
         let outcome = if let Some(region) = self.flags.region {
             let x0 = region.x.min(frame.width().saturating_sub(1));
             let y0 = region.y.min(frame.height().saturating_sub(1));

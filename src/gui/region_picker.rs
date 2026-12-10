@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use egui::{
-    pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Sense, Stroke,
+    pos2, vec2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Sense, Stroke,
     StrokeKind, Vec2,
 };
 use parking_lot::Mutex;
@@ -62,7 +62,7 @@ enum Hit {
     Handle(i8, i8),
 }
 
-enum Tool {
+pub(super) enum Tool {
     Set(PickAction),
     Capture,
     Cancel,
@@ -343,14 +343,14 @@ impl RegionPicker {
             pos2(screen.center().x, screen.min.y + 36.0),
             galley.size() + vec2(28.0, 14.0),
         );
-        faded.rect_filled(pill, CornerRadius::same(16), Color32::from_black_alpha(200));
+        faded.rect_filled(pill, CornerRadius::same(crate::theme::RADIUS_PANEL), Color32::from_black_alpha(200));
         faded.galley(pill.center() - galley.size() / 2.0, galley, Color32::WHITE);
 
         let size_text = sel.map(|s| {
             let px = self.to_pixels(s, screen);
             format!("{} × {}", px.width, px.height)
         });
-        let tool = self.toolbar(ui, panel, size_text, opacity, !dragging);
+        let tool = capture_toolbar(ui, panel, self.action, "area", size_text, opacity, !dragging);
 
         let cursor = match self.drag {
             Some(Drag::New { .. }) => CursorIcon::Crosshair,
@@ -417,173 +417,184 @@ impl RegionPicker {
         painter.galley(tag.min + vec2(7.0, 4.0), galley, Color32::WHITE);
     }
 
-    /// The floating toolbar: screenshot or record, the area's size, cancel,
-    /// and the button that captures or starts recording.
-    fn toolbar(
-        &self,
-        ui: &mut egui::Ui,
-        rect: Rect,
-        size_text: Option<String>,
-        opacity: f32,
-        interactive: bool,
-    ) -> Option<Tool> {
-        let p = pal();
-        let mut painter = ui.painter().clone();
-        painter.set_opacity(opacity);
-        let mut out = None;
+}
 
-        painter.rect_filled(
-            rect.translate(vec2(0.0, 3.0)).expand(2.0),
-            CornerRadius::same(18),
-            Color32::from_black_alpha(80),
-        );
-        painter.rect(
-            rect,
-            CornerRadius::same(16),
-            Color32::from_rgb(30, 30, 34),
-            Stroke::new(1.0, Color32::from_white_alpha(28)),
-            StrokeKind::Inside,
-        );
-        let cy = rect.center().y;
+/// The floating toolbar of the area and window selectors: screenshot or
+/// record, a short description of what is selected (`None` while nothing
+/// is), cancel, and the button that captures or starts recording. `noun`
+/// names what is captured: "area" or "window".
+pub(super) fn capture_toolbar(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    action_now: PickAction,
+    noun: &str,
+    size_text: Option<String>,
+    opacity: f32,
+    interactive: bool,
+) -> Option<Tool> {
+    let p = pal();
+    let mut painter = ui.painter().clone();
+    painter.set_opacity(opacity);
+    let mut out = None;
 
-        // Screenshot | Record
-        let seg = Rect::from_min_size(pos2(rect.left() + 13.0, cy - 21.0), vec2(224.0, 42.0));
-        painter.rect_filled(seg, CornerRadius::same(11), Color32::from_white_alpha(14));
-        let options = [
-            (
-                PickAction::Screenshot,
-                Icon::Screenshot,
-                "Screenshot",
-                "Take a screenshot of the area",
-            ),
-            (
-                PickAction::Record,
-                Icon::Record,
-                "Record",
-                "Record a video of the area",
-            ),
-        ];
-        for (i, (action, icon, label, tip)) in options.into_iter().enumerate() {
-            let r = Rect::from_min_size(
-                seg.min + vec2(i as f32 * seg.width() / 2.0, 0.0),
-                vec2(seg.width() / 2.0, seg.height()),
-            )
-            .shrink(3.0);
-            let on = self.action == action;
-            let resp = interactive
-                .then(|| ui.interact(r, ui.scope_id().with(("pick-mode", i)), Sense::click()));
-            let hovered = resp.as_ref().is_some_and(|r| r.hovered());
-            if on {
-                painter.rect_filled(r, CornerRadius::same(8), Color32::from_white_alpha(44));
-            } else if hovered {
-                painter.rect_filled(r, CornerRadius::same(8), Color32::from_white_alpha(20));
-            }
-            let fg = if on {
-                Color32::WHITE
-            } else {
-                Color32::from_white_alpha(170)
-            };
-            let icon_color = if on && action == PickAction::Record {
-                RECORD_RED
-            } else {
-                fg
-            };
-            icon_label(&painter, r, icon, icon_color, label, fg);
-            if let Some(resp) = resp {
-                if hovered {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                }
-                if resp.on_hover_text(tip).clicked() {
-                    out = Some(Tool::Set(action));
-                }
-            }
-        }
+    painter.rect_filled(
+        rect.translate(vec2(0.0, 3.0)).expand(2.0),
+        CornerRadius::same(crate::theme::RADIUS_PANEL + 2),
+        Color32::from_black_alpha(80),
+    );
+    painter.rect(
+        rect,
+        CornerRadius::same(crate::theme::RADIUS_PANEL),
+        Color32::from_rgb(30, 30, 34),
+        Stroke::new(1.0, Color32::from_white_alpha(28)),
+        StrokeKind::Inside,
+    );
+    let cy = rect.center().y;
 
-        // Capture / Start Recording
-        let enabled = size_text.is_some();
-        let main = Rect::from_min_size(
-            pos2(rect.right() - 13.0 - 176.0, cy - 21.0),
-            vec2(176.0, 42.0),
-        );
+    // Screenshot | Record
+    let seg = Rect::from_min_size(pos2(rect.left() + 13.0, cy - 21.0), vec2(224.0, 42.0));
+    painter.rect_filled(seg, CornerRadius::same(crate::theme::RADIUS), Color32::from_white_alpha(14));
+    let options = [
+        (
+            PickAction::Screenshot,
+            Icon::Screenshot,
+            "Screenshot",
+            &format!("Take a screenshot of the {noun}"),
+        ),
+        (
+            PickAction::Record,
+            Icon::Record,
+            "Record",
+            &format!("Record a video of the {noun}"),
+        ),
+    ];
+    for (i, (action, icon, label, tip)) in options.into_iter().enumerate() {
+        let r = Rect::from_min_size(
+            seg.min + vec2(i as f32 * seg.width() / 2.0, 0.0),
+            vec2(seg.width() / 2.0, seg.height()),
+        )
+        .shrink(3.0);
+        let on = action_now == action;
         let resp = interactive
-            .then(|| ui.interact(main, ui.scope_id().with("pick-capture"), Sense::click()));
-        let hovered = enabled && resp.as_ref().is_some_and(|r| r.hovered());
-        let (fill, fill_hi, icon, label, tip) = match self.action {
-            PickAction::Screenshot => (
-                p.accent,
-                p.accent_hi,
-                Icon::Screenshot,
-                "Capture",
-                "Save a screenshot of the area (Enter)",
-            ),
-            PickAction::Record => (
-                RECORD_RED,
-                RECORD_RED_HI,
-                Icon::Record,
-                "Start Recording",
-                "Start recording the area (Enter)",
-            ),
-        };
-        let fill = if !enabled {
-            fill.gamma_multiply(0.35)
-        } else if hovered {
-            fill_hi
-        } else {
-            fill
-        };
-        painter.rect_filled(main, CornerRadius::same(11), fill);
-        let fg = Color32::from_white_alpha(if enabled { 255 } else { 120 });
-        icon_label(&painter, main, icon, fg, label, fg);
-        if let Some(resp) = resp {
-            if hovered {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            }
-            let resp = if enabled {
-                resp.on_hover_text(tip)
-            } else {
-                resp.on_hover_text("Drag on the screen to select an area first")
-            };
-            if resp.clicked() && enabled {
-                out = Some(Tool::Capture);
-            }
-        }
-
-        // Cancel
-        let cancel =
-            Rect::from_min_size(pos2(main.left() - 10.0 - 42.0, cy - 21.0), vec2(42.0, 42.0));
-        let resp = interactive
-            .then(|| ui.interact(cancel, ui.scope_id().with("pick-cancel"), Sense::click()));
+            .then(|| ui.interact(r, ui.scope_id().with(("pick-mode", i)), Sense::click()));
         let hovered = resp.as_ref().is_some_and(|r| r.hovered());
-        painter.rect_filled(
-            cancel,
-            CornerRadius::same(11),
-            Color32::from_white_alpha(if hovered { 40 } else { 16 }),
-        );
-        icons::paint(
-            &painter,
-            Rect::from_center_size(cancel.center(), Vec2::splat(14.0)),
-            Icon::Close,
-            Color32::WHITE,
-        );
+        if on {
+            painter.rect_filled(r, CornerRadius::same(crate::theme::RADIUS), Color32::from_white_alpha(44));
+        } else if hovered {
+            painter.rect_filled(r, CornerRadius::same(crate::theme::RADIUS), Color32::from_white_alpha(20));
+        }
+        let fg = if on {
+            Color32::WHITE
+        } else {
+            Color32::from_white_alpha(170)
+        };
+        let icon_color = if on && action == PickAction::Record {
+            RECORD_RED
+        } else {
+            fg
+        };
+        icon_label(&painter, r, icon, icon_color, label, fg);
         if let Some(resp) = resp {
             if hovered {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
-            if resp.on_hover_text("Cancel (Esc)").clicked() {
-                out = Some(Tool::Cancel);
+            if resp.on_hover_text(tip).clicked() {
+                out = Some(Tool::Set(action));
             }
         }
-
-        // Size of the area, between the mode switch and the buttons.
-        painter.text(
-            pos2((seg.right() + cancel.left()) / 2.0, cy),
-            Align2::CENTER_CENTER,
-            size_text.as_deref().unwrap_or("No area"),
-            FontId::monospace(13.0),
-            Color32::from_white_alpha(200),
-        );
-        out
     }
+
+    // Capture / Start Recording
+    let enabled = size_text.is_some();
+    let main = Rect::from_min_size(
+        pos2(rect.right() - 13.0 - 176.0, cy - 21.0),
+        vec2(176.0, 42.0),
+    );
+    let resp = interactive
+        .then(|| ui.interact(main, ui.scope_id().with("pick-capture"), Sense::click()));
+    let hovered = enabled && resp.as_ref().is_some_and(|r| r.hovered());
+    let (fill, fill_hi, icon, label, tip) = match action_now {
+        PickAction::Screenshot => (
+            p.accent,
+            p.accent_hi,
+            Icon::Screenshot,
+            "Capture",
+            &format!("Save a screenshot of the {noun} (Enter)"),
+        ),
+        PickAction::Record => (
+            RECORD_RED,
+            RECORD_RED_HI,
+            Icon::Record,
+            "Start Recording",
+            &format!("Start recording the {noun} (Enter)"),
+        ),
+    };
+    let fill = if !enabled {
+        fill.gamma_multiply(0.35)
+    } else if hovered {
+        fill_hi
+    } else {
+        fill
+    };
+    painter.rect_filled(main, CornerRadius::same(crate::theme::RADIUS), fill);
+    let fg = Color32::from_white_alpha(if enabled { 255 } else { 120 });
+    icon_label(&painter, main, icon, fg, label, fg);
+    if let Some(resp) = resp {
+        if hovered {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        let resp = if enabled {
+            resp.on_hover_text(tip)
+        } else {
+            resp.on_hover_text(format!("Select an {noun} first"))
+        };
+        if resp.clicked() && enabled {
+            out = Some(Tool::Capture);
+        }
+    }
+
+    // Cancel
+    let cancel =
+        Rect::from_min_size(pos2(main.left() - 10.0 - 42.0, cy - 21.0), vec2(42.0, 42.0));
+    let resp = interactive
+        .then(|| ui.interact(cancel, ui.scope_id().with("pick-cancel"), Sense::click()));
+    let hovered = resp.as_ref().is_some_and(|r| r.hovered());
+    painter.rect_filled(
+        cancel,
+        CornerRadius::same(crate::theme::RADIUS),
+        Color32::from_white_alpha(if hovered { 40 } else { 16 }),
+    );
+    icons::paint(
+        &painter,
+        Rect::from_center_size(cancel.center(), Vec2::splat(14.0)),
+        Icon::Close,
+        Color32::WHITE,
+    );
+    if let Some(resp) = resp {
+        if hovered {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if resp.on_hover_text("Cancel (Esc)").clicked() {
+            out = Some(Tool::Cancel);
+        }
+    }
+
+    // Size of the area, between the mode switch and the buttons.
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        size_text.unwrap_or_else(|| "Nothing selected".into()),
+        FontId::monospace(13.0),
+        Color32::from_white_alpha(200),
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(
+        (cancel.left() - seg.right() - 20.0).max(20.0),
+    );
+    let galley = painter.layout_job(job);
+    painter.galley(
+        pos2((seg.right() + cancel.left()) / 2.0, cy) - galley.size() / 2.0,
+        galley,
+        Color32::from_white_alpha(200),
+    );
+    out
 }
 
 /// An icon followed by a label, centred in `rect`.
@@ -691,7 +702,7 @@ pub(super) fn show(ctx: &egui::Context, shared: &Arc<Mutex<Option<RegionPicker>>
     // Not marked unresizable: window managers refuse to make fixed-size
     // windows fullscreen.
     let builder = egui::ViewportBuilder::default()
-        .with_title("Select an area")
+        .with_title(crate::REGION_PICKER_TITLE)
         .with_decorations(false)
         .with_transparent(true)
         .with_always_on_top()

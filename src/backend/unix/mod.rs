@@ -59,6 +59,19 @@ pub fn exclude_from_capture(_title: &str) -> bool {
     true
 }
 
+/// Whether the window belongs to Scroder itself.
+pub fn is_own_window(_id: u64) -> bool {
+    false
+}
+
+pub fn is_window_minimized(_id: u64) -> bool {
+    false
+}
+
+pub fn window_icon(_id: u64) -> Option<crate::media::PreviewFrame> {
+    None
+}
+
 pub fn has_saved_portal_source(window: bool) -> bool {
     #[cfg(target_os = "linux")]
     {
