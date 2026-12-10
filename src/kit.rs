@@ -59,7 +59,7 @@ pub fn icon_button_sized(
         painter.rect_filled(
             rect,
             CornerRadius::same(RADIUS),
-            if hovered { p.accent_hi } else { p.accent },
+            if hovered { p.accent_hover } else { p.accent },
         );
     } else if hovered {
         painter.rect_filled(rect, CornerRadius::same(RADIUS), p.surface_hover);
@@ -151,6 +151,7 @@ pub fn divider(ui: &mut Ui) {
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 /// A compact number that can be dragged or typed: an optional dim prefix
 /// such as "X", the value and its unit, on a raised field.
 pub fn value_field<N: egui::emath::Numeric>(
@@ -218,6 +219,38 @@ pub fn dropdown_button(ui: &mut Ui, text: &str, tooltip: &str) -> Response {
         if enabled { p.muted } else { p.muted_dim },
         Stroke::NONE,
     ));
+    if hovered {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    focus_ring(ui, &response, rect);
+    response.on_hover_text(tooltip)
+}
+
+/// An on/off switch; returns its response (`changed()` when flipped).
+pub fn switch(ui: &mut Ui, on: &mut bool, tooltip: &str) -> Response {
+    let p = pal();
+    let (rect, mut response) = ui.allocate_exact_size(vec2(32.0, 18.0), Sense::click());
+    let enabled = ui.is_enabled();
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, *on, tooltip));
+    if response.clicked() && enabled {
+        *on = !*on;
+        response.mark_changed();
+    }
+    let t = ui.ctx().animate_bool_with_time(response.id, *on, theme::MOTION_SECS);
+    let hovered = response.hovered() && enabled;
+    let track = if !enabled {
+        p.surface_elevated
+    } else if *on {
+        if hovered { p.accent_hover } else { p.accent }
+    } else if hovered {
+        p.surface_active
+    } else {
+        p.toggle_off
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(9), track);
+    let x = egui::lerp(rect.left() + 9.0..=rect.right() - 9.0, t);
+    let knob = if *on { p.on_accent } else { p.text };
+    ui.painter().circle_filled(pos2(x, rect.center().y), 6.0, if enabled { knob } else { p.muted_dim });
     if hovered {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }

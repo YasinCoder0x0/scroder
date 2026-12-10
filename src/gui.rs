@@ -4730,7 +4730,7 @@ fn paint_button(
     let (fill, stroke_color, fg) = match (kind, enabled, hovered) {
         (_, false, _) => (p.surface_elevated, p.surface_elevated, p.muted_dim),
         (ButtonKind::Primary, true, false) => (p.accent, p.accent, p.on_accent),
-        (ButtonKind::Primary, true, true) => (p.accent_hi, p.accent_hi, p.on_accent),
+        (ButtonKind::Primary, true, true) => (p.accent_hover, p.accent_hover, p.on_accent),
         (ButtonKind::Danger, true, false) => (p.surface_elevated, p.surface_elevated, p.danger_text),
         (ButtonKind::Danger, true, true) => (p.danger_soft, p.danger_soft, p.danger_text),
         (ButtonKind::Success, true, false) => (p.success, p.success, p.on_success),

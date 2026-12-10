@@ -827,7 +827,7 @@ fn paint_switch(ui: &egui::Ui, rect: Rect, on: bool, enabled: bool, hovered: boo
         p.surface_elevated
     } else if on {
         if hovered {
-            p.accent_hi
+            p.accent_hover
         } else {
             p.accent
         }

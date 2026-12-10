@@ -516,7 +516,7 @@ pub(super) fn capture_toolbar(
     let (fill, fill_hi, icon, label, tip) = match action_now {
         PickAction::Screenshot => (
             p.accent,
-            p.accent_hi,
+            p.accent_hover,
             Icon::Screenshot,
             "Capture",
             &format!("Save a screenshot of the {noun} (Enter)"),
@@ -537,10 +537,7 @@ pub(super) fn capture_toolbar(
         fill
     };
     painter.rect_filled(main, CornerRadius::same(crate::theme::RADIUS), fill);
-    let fg = match action_now {
-        PickAction::Screenshot if enabled => p.on_accent,
-        _ => Color32::from_white_alpha(if enabled { 255 } else { 120 }),
-    };
+    let fg = Color32::from_white_alpha(if enabled { 255 } else { 120 });
     icon_label(&painter, main, icon, fg, label, fg);
     if let Some(resp) = resp {
         if hovered {

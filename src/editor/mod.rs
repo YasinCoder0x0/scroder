@@ -6098,7 +6098,7 @@ fn play_button(ui: &mut egui::Ui, playing: bool) -> egui::Response {
     let fill = if !enabled {
         p.surface_elevated
     } else if hovered {
-        p.accent_hi
+        p.accent_hover
     } else {
         p.accent
     };

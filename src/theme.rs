@@ -2,8 +2,8 @@
 //! than lines, one green accent kept for the main action, the active tool or
 //! toggle and keyboard focus, and Inter typography.
 //!
-//! Spacing follows a 4 px grid: controls are 28 px tall with 6 px corners,
-//! panels have 10 px corners and sit 4 px apart.
+//! Spacing follows a 4 px grid: controls are 28 px tall with 4 px corners,
+//! panels have 6 px corners and sit 4 px apart.
 
 use std::sync::Arc;
 
@@ -28,6 +28,8 @@ pub struct Palette {
     pub muted_dim: Color32,
     pub accent: Color32,
     pub accent_hi: Color32,
+    /// A hovered accent fill.
+    pub accent_hover: Color32,
     pub accent_soft: Color32,
     pub accent_tint: Color32,
     /// Text and icons drawn on the accent.
@@ -82,11 +84,15 @@ pub const DARK: Palette = Palette {
     text_soft: Color32::from_rgb(0xCC, 0xD0, 0xD5),
     muted: Color32::from_rgb(0xA0, 0xA6, 0xAE),
     muted_dim: Color32::from_rgb(0x5C, 0x62, 0x6B),
-    accent: Color32::from_rgb(0x3D, 0xDC, 0x6E),
-    accent_hi: Color32::from_rgb(0x62, 0xE6, 0x8A),
+    // Fills carry white text and icons, so the green is deep enough for
+    // 4.5:1 contrast; the brighter shade is for green text and icons on the
+    // dark surfaces.
+    accent: Color32::from_rgb(0x17, 0x86, 0x3F),
+    accent_hi: Color32::from_rgb(0x3D, 0xDC, 0x6E),
+    accent_hover: Color32::from_rgb(0x1C, 0x96, 0x48),
     accent_soft: Color32::from_rgb(0x1B, 0x3D, 0x27),
     accent_tint: Color32::from_rgb(0x15, 0x2A, 0x1D),
-    on_accent: Color32::from_rgb(0x07, 0x13, 0x0B),
+    on_accent: Color32::WHITE,
     timecode: Color32::from_rgb(0xF2, 0xF3, 0xF5),
     playhead: Color32::WHITE,
     clip_video: Color32::from_rgb(0x3E, 0x5C, 0x9A),
@@ -101,11 +107,11 @@ pub const DARK: Palette = Palette {
     danger_soft: Color32::from_rgb(0x3A, 0x1A, 0x19),
     danger_border: Color32::from_rgb(0x6E, 0x2C, 0x29),
     danger_text: Color32::from_rgb(0xFF, 0x9C, 0x96),
-    success: Color32::from_rgb(0x3D, 0xDC, 0x6E),
-    success_hi: Color32::from_rgb(0x62, 0xE6, 0x8A),
+    success: Color32::from_rgb(0x17, 0x86, 0x3F),
+    success_hi: Color32::from_rgb(0x1C, 0x96, 0x48),
     success_soft: Color32::from_rgb(0x1B, 0x3D, 0x27),
     success_text: Color32::from_rgb(0x7D, 0xEA, 0x9E),
-    on_success: Color32::from_rgb(0x07, 0x13, 0x0B),
+    on_success: Color32::WHITE,
     caution: Color32::from_rgb(0xEC, 0xB4, 0x44),
     caution_soft: Color32::from_rgb(0x34, 0x2B, 0x16),
     toggle_off: Color32::from_rgb(0x30, 0x35, 0x3B),
@@ -113,8 +119,8 @@ pub const DARK: Palette = Palette {
 };
 
 /// Corner radii: controls, and the panels and cards that hold them.
-pub const RADIUS: u8 = 6;
-pub const RADIUS_PANEL: u8 = 10;
+pub const RADIUS: u8 = 4;
+pub const RADIUS_PANEL: u8 = 6;
 
 /// Height of buttons, fields and other controls.
 pub const CONTROL_H: f32 = 28.0;
