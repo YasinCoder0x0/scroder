@@ -4,7 +4,8 @@
 //! `resources/fonts`): solid shapes from its filled weight, and line symbols
 //! (arrows, plus, close, check and the like) from its bold weight, so they
 //! stay crisp and readable on the dark surfaces. The window controls of the
-//! title bar are thin lines drawn here instead, to match the system's own.
+//! title bar are thin lines drawn here instead, to match the system's own,
+//! and so are the Mark In and Mark Out brackets, which Phosphor lacks.
 
 use egui::{pos2, vec2, Color32, FontFamily, FontId, Painter, Rect, Stroke, Vec2};
 
@@ -65,6 +66,9 @@ pub enum Icon {
     WinMinimize,
     WinMaximize,
     WinRestore,
+    /// Mark In and Mark Out: a bracket with a dot, drawn here.
+    MarkIn,
+    MarkOut,
     TrackSelect,
     Eye,
     EyeOff,
@@ -144,7 +148,11 @@ fn glyph(icon: Icon) -> Option<(char, bool)> {
         Icon::Link => (0xE2E2, false),
         Icon::Marker => (0xE0EA, true),
         Icon::Stopwatch => (0xE19A, false),
-        Icon::WinMinimize | Icon::WinMaximize | Icon::WinRestore => return None,
+        Icon::WinMinimize
+        | Icon::WinMaximize
+        | Icon::WinRestore
+        | Icon::MarkIn
+        | Icon::MarkOut => return None,
     };
     char::from_u32(code).map(|c| (c, fill))
 }
@@ -200,6 +208,15 @@ fn paint_window_control(painter: &Painter, rect: Rect, icon: Icon, color: Color3
                 vec![p(8.0, 8.0), p(8.0, 5.0), p(19.0, 5.0), p(19.0, 16.0), p(15.5, 16.0)],
                 stroke,
             );
+        }
+        Icon::MarkIn | Icon::MarkOut => {
+            let bold = Stroke::new((2.2 * s).max(1.5), color);
+            let flip = |x: f32| if icon == Icon::MarkIn { x } else { 24.0 - x };
+            painter.line(
+                vec![p(flip(13.0), 4.0), p(flip(7.0), 4.0), p(flip(7.0), 20.0), p(flip(13.0), 20.0)],
+                bold,
+            );
+            painter.circle_filled(p(flip(15.5), 12.0), 2.2 * s, color);
         }
         _ => {}
     }

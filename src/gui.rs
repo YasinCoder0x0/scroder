@@ -1944,12 +1944,23 @@ impl App {
                 .fit_to_exact_size(Vec2::splat(18.0))
                 .corner_radius(CornerRadius::same(4)),
         );
-        left.label(
-            RichText::new(crate::APP_NAME)
-                .size(13.0)
-                .family(theme::bold())
-                .color(p.text),
-        );
+        if self.page == Page::Edit {
+            // The editor's File and View menus and the project name, kept
+            // clear of the centred workspace switch.
+            let room = (bar.center().x - 106.0 - 12.0 - left.cursor().left()).max(0.0);
+            left.scope(|ui| {
+                ui.set_max_width(room);
+                ui.add_space(2.0);
+                self.editor.title_bar_left(ui);
+            });
+        } else {
+            left.label(
+                RichText::new(crate::APP_NAME)
+                    .size(13.0)
+                    .family(theme::bold())
+                    .color(p.text),
+            );
+        }
         if let Some((elapsed, paused)) = recording {
             left.add_space(4.0);
             rec_badge(&mut left, elapsed, paused);
@@ -2008,8 +2019,22 @@ impl App {
         } else {
             right.add_space(10.0);
         }
-        if icon_button_sized(&mut right, Icon::Sliders, "Settings (Ctrl+,)", 30.0).clicked() {
+        right.spacing_mut().item_spacing.x = theme::GAP;
+        if self.page == Page::Edit {
+            self.editor.title_bar_export(&mut right);
+        }
+        let settings_tip = crate::kit::tip("Settings", Some(&crate::editor::cmd(",")));
+        let settings = if self.page == Page::Edit {
+            crate::kit::icon_button(&mut right, Icon::Sliders, &settings_tip, false)
+        } else {
+            icon_button_sized(&mut right, Icon::Sliders, &settings_tip, 30.0)
+        };
+        if settings.clicked() {
             self.open_settings();
+        }
+        if self.page == Page::Edit {
+            right.add_space(6.0);
+            self.editor.title_bar_edit(&mut right);
         }
     }
 
@@ -3992,13 +4017,17 @@ impl App {
                 self.header(ui);
             });
 
-        egui::Panel::bottom("app_status")
-            .exact_size(24.0)
-            .frame(egui::Frame::NONE)
-            .show_separator_line(false)
-            .show(ui, |ui| {
-                self.status_bar(ui);
-            });
+        // The editor reports its state in place (the title bar and short
+        // notices), so the status bar is only shown on the Recorder page.
+        if self.page != Page::Edit {
+            egui::Panel::bottom("app_status")
+                .exact_size(24.0)
+                .frame(egui::Frame::NONE)
+                .show_separator_line(false)
+                .show(ui, |ui| {
+                    self.status_bar(ui);
+                });
+        }
 
         self.handle_dropped_files(&ctx);
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
@@ -4587,15 +4616,10 @@ pub(crate) fn segmented_sized<T: PartialEq + Copy>(
     if options.is_empty() {
         return outer;
     }
-    ui.painter().rect(
-        rect,
-        CornerRadius::same(theme::RADIUS + 2),
-        p.input_bg,
-        Stroke::new(1.0, p.border_soft),
-        StrokeKind::Inside,
-    );
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(theme::RADIUS + 2), p.bg);
 
-    let inner = rect.shrink(3.0);
+    let inner = rect.shrink(2.0);
     let seg_w = inner.width() / options.len() as f32;
     let enabled = ui.is_enabled();
     let font = FontId::proportional(if size.y < 28.0 { 11.5 } else { 12.0 });
@@ -4619,18 +4643,8 @@ pub(crate) fn segmented_sized<T: PartialEq + Copy>(
         let selected = *value == *option;
         let hovered = response.hovered() && enabled;
         if selected {
-            ui.painter().rect_filled(
-                seg.translate(vec2(0.0, 1.0)),
-                CornerRadius::same(theme::RADIUS),
-                Color32::from_black_alpha(70),
-            );
-            ui.painter().rect(
-                seg,
-                CornerRadius::same(theme::RADIUS),
-                p.surface_active,
-                Stroke::new(1.0, p.border_hi.gamma_multiply(0.7)),
-                StrokeKind::Inside,
-            );
+            ui.painter()
+                .rect_filled(seg, CornerRadius::same(theme::RADIUS), p.surface_hover);
         } else if hovered {
             ui.painter()
                 .rect_filled(seg, CornerRadius::same(theme::RADIUS), p.surface_elevated);

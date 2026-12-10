@@ -4,6 +4,7 @@ mod gui;
 mod history;
 mod hotkey;
 mod icons;
+mod kit;
 mod media;
 mod shell;
 mod snapshot;

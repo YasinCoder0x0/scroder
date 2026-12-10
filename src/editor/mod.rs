@@ -16,6 +16,9 @@ mod player;
 pub mod render;
 mod scopes;
 mod title;
+mod workspace;
+
+pub use self::workspace::cmd;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -39,21 +42,12 @@ use crate::gui::{
 use crate::icons::{self, Icon};
 use crate::media::AspectRatio;
 use crate::theme::{self, pal};
+use crate::kit;
 use crate::util;
 
 const MIN_CLIP: f64 = 0.1;
 const PANEL_GAP: f32 = 4.0;
-const SPLITTER_GAP: f32 = 6.0;
 const PANEL_TAB_H: f32 = 28.0;
-const DEFAULT_BOTTOM_FRAC: f32 = 0.42;
-const DEFAULT_INSPECTOR_FRAC: f32 = 0.28;
-const DEFAULT_PROJECT_FRAC: f32 = 0.24;
-const MIN_TOP_H: f32 = 180.0;
-const MIN_BOTTOM_H: f32 = 160.0;
-const MIN_INSPECTOR_W: f32 = 200.0;
-const MIN_PROGRAM_W: f32 = 240.0;
-const MIN_PROJECT_W: f32 = 190.0;
-const MIN_TIMELINE_W: f32 = 280.0;
 const TOOL_DOCK_W: f32 = 30.0;
 /// Diameter of the round play button under the Program monitor.
 const PLAY_BUTTON: f32 = 34.0;
@@ -407,9 +401,9 @@ impl PlaybackQuality {
 
     fn label(self) -> &'static str {
         match self {
-            PlaybackQuality::Full => "Full",
-            PlaybackQuality::Half => "1/2",
-            PlaybackQuality::Quarter => "1/4",
+            PlaybackQuality::Full => "Full quality",
+            PlaybackQuality::Half => "Half quality",
+            PlaybackQuality::Quarter => "Quarter quality",
         }
     }
 }
@@ -419,14 +413,6 @@ enum TimelineTool {
     Select,
     TrackSelect,
     Razor,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ActivePanel {
-    SourceEffects,
-    Program,
-    Project,
-    Timeline,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -523,7 +509,6 @@ pub struct Editor {
     audio_tracks: Vec<TrackState>,
     target_v: usize,
     target_a: usize,
-    active_panel: ActivePanel,
     project_tab: ProjectTab,
     inspector_tab: InspectorTab,
     preview_source: Option<usize>,
@@ -565,9 +550,8 @@ pub struct Editor {
     notice: Option<String>,
 
     // User-adjustable 4-quadrant split ratios (persisted cleanly without SidePanel feedback)
-    split_bottom_frac: f32,
-    split_inspector_frac: f32,
-    split_project_frac: f32,
+    layout: workspace::Layout,
+    notice_since: Option<f64>,
     snapshot_setup_done: bool,
     last_autosave: Instant,
     captions: captions::CaptionTrack,
@@ -603,7 +587,6 @@ impl Editor {
             audio_tracks: vec![TrackState::new(), TrackState::new()],
             target_v: 0,
             target_a: 0,
-            active_panel: ActivePanel::Timeline,
             project_tab: ProjectTab::Project,
             inspector_tab: InspectorTab::EffectControls,
             preview_source: None,
@@ -637,9 +620,8 @@ impl Editor {
             preview_muted: false,
             tools_ok: crate::tools::ffmpeg().is_some() && crate::tools::ffprobe().is_some(),
             notice: None,
-            split_bottom_frac: DEFAULT_BOTTOM_FRAC,
-            split_inspector_frac: DEFAULT_INSPECTOR_FRAC,
-            split_project_frac: DEFAULT_PROJECT_FRAC,
+            layout: workspace::Layout::load(),
+            notice_since: None,
             snapshot_setup_done: false,
             last_autosave: Instant::now(),
             captions: captions::CaptionTrack::default(),
@@ -2449,93 +2431,14 @@ impl Editor {
                     .inner_margin(Margin::same(PANEL_GAP as i8)),
             )
             .show(root, |ui| {
-                let workspace = ui.max_rect();
-                let layout = compute_workspace_rects(
-                    workspace,
-                    self.split_bottom_frac,
-                    self.split_inspector_frac,
-                    self.split_project_frac,
-                );
-
-                // Render all 4 Premiere-style quadrants strictly within their assigned rects
-                // so inner ScrollArea / control widgets never push dividers back.
-                self.render_quadrant(
-                    ui,
-                    layout.inspector,
-                    ActivePanel::SourceEffects,
-                    |ed, ui| {
-                        ed.inspector_panel(ui);
-                    },
-                );
-                self.render_quadrant(ui, layout.program, ActivePanel::Program, |ed, ui| {
-                    ed.program_panel(ui);
-                });
-                self.render_quadrant(ui, layout.project, ActivePanel::Project, |ed, ui| {
-                    ed.project_panel(ui);
-                });
-                self.render_quadrant(ui, layout.timeline, ActivePanel::Timeline, |ed, ui| {
-                    ed.timeline_panel(ui);
-                });
-
-                // Interactive splitters updating persistent user split ratios
-                let top_v_resp = drag_splitter(ui, "editor_top_v_split", layout.top_v_split, true);
-                if top_v_resp.dragged() {
-                    if let Some(pos) = top_v_resp.interact_pointer_pos() {
-                        let avail_w = (workspace.width() - SPLITTER_GAP).max(160.0);
-                        let (min_w, max_w) = split_bounds(avail_w, MIN_INSPECTOR_W, MIN_PROGRAM_W);
-                        let target_w =
-                            (pos.x - workspace.left() - SPLITTER_GAP * 0.5).clamp(min_w, max_w);
-                        self.split_inspector_frac = (target_w / avail_w).clamp(0.10, 0.85);
-                    }
-                }
-
-                let bot_v_resp =
-                    drag_splitter(ui, "editor_bot_v_split", layout.bottom_v_split, true);
-                if bot_v_resp.dragged() {
-                    if let Some(pos) = bot_v_resp.interact_pointer_pos() {
-                        let avail_w = (workspace.width() - SPLITTER_GAP).max(160.0);
-                        let (min_w, max_w) = split_bounds(avail_w, MIN_PROJECT_W, MIN_TIMELINE_W);
-                        let target_w =
-                            (pos.x - workspace.left() - SPLITTER_GAP * 0.5).clamp(min_w, max_w);
-                        self.split_project_frac = (target_w / avail_w).clamp(0.10, 0.75);
-                    }
-                }
-
-                let h_resp = drag_splitter(ui, "editor_h_split", layout.h_split, false);
-                if h_resp.dragged() {
-                    if let Some(pos) = h_resp.interact_pointer_pos() {
-                        let avail_h = (workspace.height() - SPLITTER_GAP).max(120.0);
-                        let (min_h, max_h) = split_bounds(avail_h, MIN_BOTTOM_H, MIN_TOP_H);
-                        let target_bottom_h =
-                            (workspace.bottom() - pos.y - SPLITTER_GAP * 0.5).clamp(min_h, max_h);
-                        self.split_bottom_frac = (target_bottom_h / avail_h).clamp(0.15, 0.78);
-                    }
-                }
+                let area = ui.max_rect();
+                self.workspace(ui, area);
             });
 
         self.export_dialog(&ctx);
         self.recovery_dialog(&ctx);
         self.autosave();
         events
-    }
-
-    fn render_quadrant(
-        &mut self,
-        parent: &mut egui::Ui,
-        rect: Rect,
-        panel: ActivePanel,
-        draw: impl FnOnce(&mut Self, &mut egui::Ui),
-    ) {
-        let mut child = parent.new_child(
-            egui::UiBuilder::new()
-                .max_rect(rect)
-                .layout(egui::Layout::top_down(Align::Min)),
-        );
-        child.shrink_clip_rect(rect);
-        let focused = self.active_panel == panel;
-        if dock_panel(&mut child, focused, |ui| draw(self, ui)) {
-            self.active_panel = panel;
-        }
     }
 
     fn setup_view(&mut self, ui: &mut egui::Ui) {
@@ -2607,39 +2510,37 @@ impl Editor {
         let ctx = ui.ctx().clone();
         let mut do_import = false;
         let mut new_item: Option<Generated> = None;
-        panel_tab_bar(ui, |ui| {
-            for (tab, title) in [
-                (ProjectTab::Project, "Project"),
-                (ProjectTab::Effects, "Effects"),
-                (ProjectTab::Markers, "Markers"),
-                (ProjectTab::Captions, "Captions"),
-            ] {
-                if panel_tab(ui, title, self.project_tab == tab).clicked() {
-                    self.project_tab = tab;
+        const TABS: [(ProjectTab, &str); 4] = [
+            (ProjectTab::Project, "Media"),
+            (ProjectTab::Effects, "Effects"),
+            (ProjectTab::Captions, "Captions"),
+            (ProjectTab::Markers, "Markers"),
+        ];
+        egui::Frame::new()
+            .inner_margin(Margin { left: 8, right: 8, top: 8, bottom: 4 })
+            .show(ui, |ui| {
+                let mut current = TABS
+                    .iter()
+                    .position(|(tab, _)| *tab == self.project_tab)
+                    .unwrap_or(usize::MAX);
+                let labels = TABS.map(|(_, label)| label);
+                if kit::tab_strip(ui, "media-tabs", &mut current, &labels) {
+                    self.project_tab = TABS[current].0;
                 }
-            }
-            if ui.available_width() > 26.0
-                && toggle_icon_button(
-                    ui,
-                    Icon::Keyboard,
-                    "Keyboard shortcuts",
-                    self.project_tab == ProjectTab::Shortcuts,
-                    26.0,
-                )
-                .clicked()
-            {
-                self.project_tab = if self.project_tab == ProjectTab::Shortcuts {
-                    ProjectTab::Project
-                } else {
-                    ProjectTab::Shortcuts
-                };
-            }
-            if self.project_tab == ProjectTab::Project && ui.available_width() > 52.0 {
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if icon_button_sized(ui, Icon::Import, "Import media files", 26.0).clicked() {
+            });
+        if self.project_tab == ProjectTab::Project {
+            egui::Frame::new()
+                .inner_margin(Margin::symmetric(8, 0))
+                .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = theme::GAP;
+                    if button_sized(ui, Some(Icon::Import), "Import", ButtonKind::Secondary, 96.0, theme::CONTROL_H)
+                        .on_hover_text("Add videos, sounds or pictures")
+                        .clicked()
+                    {
                         do_import = true;
                     }
-                    let new = icon_button_sized(ui, Icon::Plus, "New title or color matte", 26.0);
+                    let new = kit::icon_button(ui, Icon::Plus, "New title or color matte", false);
                     egui::Popup::menu(&new).show(|ui| {
                         ui.label(RichText::new("Titles").size(10.5).color(p.muted_dim));
                         for template in title::Template::ALL {
@@ -2653,8 +2554,8 @@ impl Editor {
                         }
                     });
                 });
-            }
-        });
+                });
+        }
         if do_import {
             self.import_dialog(&ctx);
         }
@@ -2918,145 +2819,13 @@ impl Editor {
     fn program_panel(&mut self, ui: &mut egui::Ui) {
         let p = pal();
         let total = self.total();
-        let ctx = ui.ctx().clone();
-
-        let title = if self.dirty && !self.clips.is_empty() {
-            "Program*"
-        } else {
-            "Program"
-        };
-
-        let mut open_proj = false;
-        let mut save_proj = false;
-        let mut open_export = false;
-        panel_tab_bar(ui, |ui| {
-            panel_tab(ui, title, true);
-            let show_dims = ui.available_width() > 360.0;
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                let enabled = !self.clips.is_empty() && !self.is_exporting();
-                ui.add_enabled_ui(enabled, |ui| {
-                    if button_sized(
-                        ui,
-                        Some(Icon::Export),
-                        "Export",
-                        ButtonKind::Primary,
-                        84.0,
-                        22.0,
-                    )
-                    .on_hover_text("Render sequence to MP4")
-                    .clicked()
-                    {
-                        open_export = true;
-                    }
-                });
-                let save_tip = if cfg!(target_os = "macos") {
-                    "Save project (⌘S)"
-                } else {
-                    "Save project (Ctrl+S)"
-                };
-                ui.add_enabled_ui(!self.clips.is_empty(), |ui| {
-                    if icon_button_sized(ui, Icon::Save, save_tip, 26.0).clicked() {
-                        save_proj = true;
-                    }
-                });
-                let open_tip = if cfg!(target_os = "macos") {
-                    "Open project (⌘O)"
-                } else {
-                    "Open project (Ctrl+O)"
-                };
-                if icon_button_sized(ui, Icon::Folder, open_tip, 26.0).clicked() {
-                    open_proj = true;
-                }
-                if show_dims {
-                    let (pw, ph) = self.project_size();
-                    ui.label(
-                        RichText::new(format!("{pw}×{ph} · {}fps", self.export_fps))
-                            .font(FontId::monospace(11.0))
-                            .color(p.muted_dim),
-                    );
-                }
-                let mut quality = self.playback_quality;
-                egui::ComboBox::from_id_salt("program_quality")
-                    .width(52.0)
-                    .selected_text(RichText::new(quality.label()).size(11.0).color(p.text_soft))
-                    .show_ui(ui, |ui| {
-                        for q in PlaybackQuality::ALL {
-                            ui.selectable_value(&mut quality, q, q.label());
-                        }
-                    })
-                    .response
-                    .on_hover_text("Playback resolution: lower is smoother on slow computers");
-                if quality != self.playback_quality {
-                    self.playback_quality = quality;
-                    self.frame_key = None;
-                    if self.playing.is_some() {
-                        let t = self.playhead;
-                        self.seek(t);
-                    }
-                }
-                let scale_label = if self.scale_mode == ScaleMode::Fit {
-                    "Fit"
-                } else {
-                    "Fill"
-                };
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new(scale_label).size(11.0).color(p.text_soft))
-                            .fill(p.surface_elevated)
-                            .stroke(Stroke::new(1.0, p.border))
-                            .corner_radius(CornerRadius::same(2))
-                            .min_size(vec2(38.0, 22.0)),
-                    )
-                    .on_hover_text("Toggle Fit (Letterbox) / Fill (Crop) within selected ratio")
-                    .clicked()
-                {
-                    self.scale_mode = if self.scale_mode == ScaleMode::Fit {
-                        ScaleMode::Fill
-                    } else {
-                        ScaleMode::Fit
-                    };
-                }
-                let ratio_opts: Vec<(AspectRatio, &str)> =
-                    AspectRatio::ALL.iter().map(|r| (*r, r.short())).collect();
-                egui::ComboBox::from_id_salt("program_ratio")
-                    .width(68.0)
-                    .selected_text(
-                        RichText::new(self.aspect_ratio.short())
-                            .size(11.0)
-                            .family(theme::bold())
-                            .color(if self.aspect_ratio == AspectRatio::Auto {
-                                p.text_soft
-                            } else {
-                                p.timecode
-                            }),
-                    )
-                    .show_ui(ui, |ui| {
-                        for (val, label) in ratio_opts {
-                            ui.selectable_value(&mut self.aspect_ratio, val, label);
-                        }
-                    })
-                    .response
-                    .on_hover_text("Change sequence aspect ratio");
-            });
-        });
-
-        if open_proj {
-            self.open_project_dialog(&ctx);
-        }
-        if save_proj {
-            self.save_project(false);
-        }
-        if open_export {
-            self.stop();
-            self.export = ExportState::Settings;
-        }
 
         // Program Monitor stage + bottom-pinned transport bar
         egui::Frame::new()
             .inner_margin(Margin::same(8))
             .show(ui, |ui| {
                 let transport_h = 36.0;
-                let gap = 6.0;
+                let gap = 8.0;
                 let avail = ui.available_size();
                 let (body_rect, _) = ui.allocate_exact_size(avail, Sense::hover());
                 let stage_rect = Rect::from_min_max(
@@ -3076,29 +2845,19 @@ impl Editor {
                     ui.scope_id().with("program-stage"),
                     Sense::click(),
                 );
-                ui.painter().rect(
-                    stage_rect,
-                    CornerRadius::same(2),
-                    p.stage_bg,
-                    Stroke::new(1.0, p.border_soft),
-                    StrokeKind::Inside,
-                );
+                ui.painter()
+                    .rect_filled(stage_rect, CornerRadius::same(theme::RADIUS), p.stage_bg);
 
                 // Ratio-locked sequence canvas centered inside the stage well so expanding
                 // surrounding panels smoothly scales the viewport while preserving exact ratio.
                 let (pw, ph) = self.project_size();
                 let canvas_size = fit_size(
                     vec2(pw as f32, ph as f32),
-                    stage_rect.shrink(10.0).size().max(vec2(32.0, 32.0)),
+                    stage_rect.size().max(vec2(32.0, 32.0)),
                 );
                 let canvas_rect = Rect::from_center_size(stage_rect.center(), canvas_size);
-                ui.painter().rect(
-                    canvas_rect,
-                    CornerRadius::ZERO,
-                    Color32::BLACK,
-                    Stroke::new(1.0, p.border),
-                    StrokeKind::Outside,
-                );
+                ui.painter()
+                    .rect_filled(canvas_rect, CornerRadius::ZERO, Color32::BLACK);
 
                 if self.clips.is_empty() {
                     let mut import = false;
@@ -3171,148 +2930,161 @@ impl Editor {
                     self.toggle_play();
                 }
 
-                // Bottom-pinned Transport Bar
-                ui.painter().rect(
-                    transport_rect,
-                    CornerRadius::same(2),
-                    p.panel_header,
-                    Stroke::new(1.0, p.border_soft),
-                    StrokeKind::Inside,
-                );
-                let row = transport_rect.shrink2(vec2(8.0, 2.0));
+                let row = transport_rect;
                 let enabled = !self.clips.is_empty();
-
-                // Premiere signature blue monospace timecode
-                let cur_tc = fmt_timecode(self.playhead);
-                let tot_tc = fmt_timecode(total);
-                let tc_font = FontId::new(13.0, egui::FontFamily::Monospace);
-                let cur_galley = ui.painter().layout_no_wrap(
-                    cur_tc,
-                    tc_font,
-                    if enabled { p.timecode } else { p.muted_dim },
-                );
-                let tot_galley = ui.painter().layout_no_wrap(
-                    format!(" / {tot_tc}"),
-                    FontId::monospace(11.5),
-                    p.muted_dim,
-                );
-                let tc_x = row.left() + 2.0;
-                let show_tot = row.width() >= 420.0;
-                ui.painter().galley(
-                    pos2(tc_x, row.center().y - cur_galley.size().y / 2.0),
-                    cur_galley.clone(),
-                    p.timecode,
-                );
-                if show_tot {
-                    ui.painter().galley(
-                        pos2(
-                            tc_x + cur_galley.size().x,
-                            row.center().y - tot_galley.size().y / 2.0 + 0.5,
-                        ),
-                        tot_galley.clone(),
-                        p.muted_dim,
-                    );
-                }
-                let time_w =
-                    cur_galley.size().x + if show_tot { tot_galley.size().x } else { 0.0 } + 8.0;
-
-                // Centered transport buttons (adaptive width so controls never clip on narrow Program Monitor)
-                let btn_gap = 2.0f32;
-                let show_edits = row.width() >= 560.0;
-                let btn_count: f32 = if show_edits { 10.0 } else { 5.0 };
-                let controls_w: f32 = (btn_count * 28.0
-                    + (PLAY_BUTTON - 28.0)
-                    + (btn_count - 1.0) * btn_gap
-                    + if show_edits { 10.0 } else { 0.0 })
-                .min((row.width() - time_w - 38.0).max(120.0));
-                let centered = row.center().x - controls_w / 2.0;
-                let left = centered
-                    .max(row.left() + time_w + 6.0)
-                    .min((row.right() - 36.0 - controls_w).max(row.left() + time_w + 4.0));
-                let controls =
-                    Rect::from_min_size(pos2(left, row.top()), vec2(controls_w, row.height()));
-                let mut transport = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(controls)
-                        .layout(egui::Layout::left_to_right(Align::Center)),
-                );
-                transport.spacing_mut().item_spacing.x = btn_gap;
-                transport.add_enabled_ui(enabled, |ui| {
-                    if icon_button_sized(ui, Icon::SkipStart, "Go to start (Home)", 28.0).clicked()
-                    {
-                        self.seek(0.0);
-                    }
-                    if icon_button_sized(ui, Icon::StepBack, "Step back 1 frame (←)", 28.0)
-                        .clicked()
-                    {
-                        self.seek(self.playhead - 1.0 / PREVIEW_FPS);
-                    }
-                    let playing = self.playing.is_some();
-                    if play_button(ui, playing).clicked() {
-                        self.toggle_play();
-                    }
-                    if icon_button_sized(ui, Icon::StepForward, "Step forward 1 frame (→)", 28.0)
-                        .clicked()
-                    {
-                        self.seek(self.playhead + 1.0 / PREVIEW_FPS);
-                    }
-                    if icon_button_sized(ui, Icon::SkipEnd, "Go to end (End)", 28.0).clicked() {
-                        self.seek(total);
-                    }
-                    if show_edits {
-                        separator(ui);
-                        if text_button(ui, "{", "Mark In (I)").clicked() {
-                            self.set_in_point();
-                        }
-                        if text_button(ui, "}", "Mark Out (O)").clicked() {
-                            self.set_out_point();
-                        }
-                        if icon_button_sized(ui, Icon::Marker, "Add marker (M)", 28.0).clicked() {
-                            self.add_marker();
-                        }
-                        if icon_button_sized(ui, Icon::Scissors, "Split at playhead (S)", 28.0)
-                            .clicked()
-                        {
-                            self.split();
-                        }
-                        if icon_button_sized(ui, Icon::Image, "Export frame as PNG", 28.0).clicked()
-                        {
-                            self.export_frame();
-                        }
-                    }
-                });
-
-                // Audio preview mute on right
-                let mute_rect = Rect::from_min_max(pos2(row.right() - 30.0, row.top()), row.max);
-                let mut right = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(mute_rect)
-                        .layout(egui::Layout::right_to_left(Align::Center)),
-                );
-                right.add_enabled_ui(enabled, |ui| {
-                    let (icon, tip) = if self.preview_muted {
-                        (Icon::Mute, "Unmute audio preview")
-                    } else {
-                        (Icon::Speaker, "Mute audio preview")
-                    };
-                    if self.audio_preview {
-                        if icon_button_sized(ui, icon, tip, 28.0).clicked() {
-                            self.preview_muted = !self.preview_muted;
-                            if self.playing.is_some() {
-                                let t = self.playhead;
-                                self.seek(t);
-                            }
-                        }
-                    } else {
-                        let (rect, resp) =
-                            ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
-                        icons::paint(ui.painter(), rect.shrink(7.0), Icon::Mute, p.muted_dim);
-                        resp.on_hover_text(
-                            "Audio preview requires ffplay. Exports still include audio.",
-                        );
-                    }
-                });
+                self.transport(ui, row, enabled, total);
             });
+    }
+
+    fn quality_menu(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Playback quality").size(theme::TEXT_SMALL).color(pal().muted));
+        for q in PlaybackQuality::ALL {
+            if ui.radio(self.playback_quality == q, q.label()).clicked() && q != self.playback_quality {
+                self.playback_quality = q;
+                self.frame_key = None;
+                if self.playing.is_some() {
+                    let t = self.playhead;
+                    self.seek(t);
+                }
+            }
+        }
+    }
+
+    fn frame_menu(&mut self, ui: &mut egui::Ui) {
+        let p = pal();
+        ui.label(RichText::new("Frame shape").size(theme::TEXT_SMALL).color(p.muted));
+        for ratio in AspectRatio::ALL {
+            if ui.radio(self.aspect_ratio == ratio, ratio.label()).clicked() {
+                self.aspect_ratio = ratio;
+            }
+        }
+        ui.separator();
+        ui.label(RichText::new("Clips").size(theme::TEXT_SMALL).color(p.muted));
+        for mode in ScaleMode::ALL {
+            if ui.radio(self.scale_mode == mode, mode.label()).clicked() {
+                self.scale_mode = mode;
+            }
+        }
+    }
+
+    /// The bar under the preview: the time on the left, playback in the
+    /// middle, and In, Out, framing, quality and sound on the right.
+    fn transport(&mut self, ui: &mut egui::Ui, row: Rect, enabled: bool, total: f64) {
+        let p = pal();
+        // Right group first, so the play controls can centre in what is left.
+        let compact = row.width() < 640.0;
+        let mut right = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(row)
+                .layout(egui::Layout::right_to_left(Align::Center)),
+        );
+        right.spacing_mut().item_spacing.x = theme::GAP;
+        right.add_enabled_ui(enabled, |ui| {
+            ui.spacing_mut().item_spacing.x = theme::GAP;
+            let (icon, tip) = if self.preview_muted {
+                (Icon::Mute, "Unmute preview sound")
+            } else {
+                (Icon::Speaker, "Mute preview sound")
+            };
+            if self.audio_preview {
+                if kit::icon_button(ui, icon, tip, false).clicked() {
+                    self.preview_muted = !self.preview_muted;
+                    if self.playing.is_some() {
+                        let t = self.playhead;
+                        self.seek(t);
+                    }
+                }
+            } else {
+                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(theme::CONTROL_H), Sense::hover());
+                icons::paint(ui.painter(), rect.shrink(6.0), Icon::Mute, p.muted_dim);
+                resp.on_hover_text("Previewing sound needs ffplay. Exports still include sound.");
+            }
+            if compact {
+                // Too narrow for both dropdowns: one button holds them.
+                let more = kit::icon_button(ui, Icon::Sliders, "Preview options: frame shape and quality", false);
+                egui::Popup::menu(&more).show(|ui| {
+                    self.frame_menu(ui);
+                    ui.separator();
+                    self.quality_menu(ui);
+                });
+            } else {
+                let quality = kit::dropdown_button(
+                    ui,
+                    self.playback_quality.label(),
+                    "Playback quality: lower is smoother on slow computers",
+                );
+                egui::Popup::menu(&quality).show(|ui| self.quality_menu(ui));
+                let fit = if self.scale_mode == ScaleMode::Fit { "Fit" } else { "Fill" };
+                let frame = kit::dropdown_button(
+                    ui,
+                    &format!("{} · {fit}", self.aspect_ratio.short()),
+                    "Frame shape, and whether clips fit inside it or fill it",
+                );
+                egui::Popup::menu(&frame).show(|ui| self.frame_menu(ui));
+            }
+            kit::divider(ui);
+            if kit::icon_button(ui, Icon::MarkOut, "Mark Out (O)", false).clicked() {
+                self.set_out_point();
+            }
+            if kit::icon_button(ui, Icon::MarkIn, "Mark In (I)", false).clicked() {
+                self.set_in_point();
+            }
+        });
+        let right_w = row.right() - right.min_rect().left();
+
+        // The time, in a monospace face so the digits don't jiggle.
+        let cur_galley = ui.painter().layout_no_wrap(
+            fmt_timecode(self.playhead),
+            FontId::new(theme::TEXT_BODY, egui::FontFamily::Monospace),
+            if enabled { p.timecode } else { p.muted_dim },
+        );
+        let tot_galley = ui.painter().layout_no_wrap(
+            format!(" / {}", fmt_timecode(total)),
+            FontId::new(theme::TEXT_SMALL, egui::FontFamily::Monospace),
+            p.muted,
+        );
+        let controls_w = 4.0 * theme::CONTROL_H + PLAY_BUTTON + 4.0 * theme::GAP;
+        let show_tot = row.width() - right_w - controls_w - cur_galley.size().x > tot_galley.size().x + 24.0;
+        let tc_x = row.left() + 4.0;
+        let tc_y = row.center().y - cur_galley.size().y / 2.0;
+        let time_w = cur_galley.size().x + if show_tot { tot_galley.size().x } else { 0.0 } + 12.0;
+        ui.painter().galley(pos2(tc_x, tc_y), cur_galley.clone(), p.timecode);
+        if show_tot {
+            ui.painter().galley(
+                pos2(tc_x + cur_galley.size().x, row.center().y - tot_galley.size().y / 2.0 + 0.5),
+                tot_galley,
+                p.muted,
+            );
+        }
+
+        let left = (row.center().x - controls_w / 2.0)
+            .max(row.left() + time_w)
+            .min(row.right() - right_w - controls_w - 8.0);
+        let controls = Rect::from_min_size(pos2(left, row.top()), vec2(controls_w, row.height()));
+        let mut transport = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(controls)
+                .layout(egui::Layout::left_to_right(Align::Center)),
+        );
+        transport.spacing_mut().item_spacing.x = theme::GAP;
+        transport.add_enabled_ui(enabled, |ui| {
+            if kit::icon_button(ui, Icon::SkipStart, "Go to start (Home)", false).clicked() {
+                self.seek(0.0);
+            }
+            if kit::icon_button(ui, Icon::StepBack, "Step back 1 frame (←)", false).clicked() {
+                self.seek(self.playhead - 1.0 / PREVIEW_FPS);
+            }
+            let playing = self.playing.is_some();
+            if play_button(ui, playing).clicked() {
+                self.toggle_play();
+            }
+            if kit::icon_button(ui, Icon::StepForward, "Step forward 1 frame (→)", false).clicked() {
+                self.seek(self.playhead + 1.0 / PREVIEW_FPS);
+            }
+            if kit::icon_button(ui, Icon::SkipEnd, "Go to end (End)", false).clicked() {
+                self.seek(total);
+            }
+        });
     }
 
     // -----------------------------------------------------------------
@@ -3321,28 +3093,36 @@ impl Editor {
 
     fn inspector_panel(&mut self, ui: &mut egui::Ui) {
         let p = pal();
-        panel_tab_bar(ui, |ui| {
-            if panel_tab(
-                ui,
-                "Effect Controls",
-                self.inspector_tab == InspectorTab::EffectControls,
-            )
-            .clicked()
-            {
-                self.inspector_tab = InspectorTab::EffectControls;
-            }
-            if panel_tab(ui, "Scopes", self.inspector_tab == InspectorTab::Scopes).clicked() {
-                self.inspector_tab = InspectorTab::Scopes;
-                // Show the frame on screen right away.
-                self.frame_key = None;
-            }
-            if panel_tab(ui, "Source", self.inspector_tab == InspectorTab::Source).clicked() {
-                self.inspector_tab = InspectorTab::Source;
-            }
-            if panel_tab(ui, "Sequence", self.inspector_tab == InspectorTab::Sequence).clicked() {
-                self.inspector_tab = InspectorTab::Sequence;
-            }
-        });
+        // Scopes, the source monitor and the full sequence settings open
+        // from the View menu (and the sequence summary); each has a way back.
+        let other = match self.inspector_tab {
+            InspectorTab::EffectControls => None,
+            InspectorTab::Scopes => Some("Scopes"),
+            InspectorTab::Source => Some("Source Monitor"),
+            InspectorTab::Sequence => Some("Sequence Settings"),
+        };
+        if let Some(title) = other {
+            egui::Frame::new()
+                .inner_margin(Margin { left: 12, right: 6, top: 6, bottom: 0 })
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.set_height(theme::CONTROL_H);
+                        ui.label(
+                            RichText::new(title)
+                                .size(theme::TEXT_BODY)
+                                .family(theme::bold())
+                                .color(p.text),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            if kit::icon_button(ui, Icon::Close, "Back to the clip's properties", false)
+                                .clicked()
+                            {
+                                self.inspector_tab = InspectorTab::EffectControls;
+                            }
+                        });
+                    });
+                });
+        }
 
         let mut open_export = false;
         let avail_w = ui.available_width().max(120.0);
@@ -3805,14 +3585,8 @@ impl Editor {
 
     fn timeline_panel(&mut self, ui: &mut egui::Ui) {
         let p = pal();
-        let (undo_tip, redo_tip, dup_tip) = if cfg!(target_os = "macos") {
-            ("Undo (⌘Z)", "Redo (⌘⇧Z)", "Duplicate clip (⌘D)")
-        } else {
-            ("Undo (Ctrl+Z)", "Redo (Ctrl+Y)", "Duplicate clip (Ctrl+D)")
-        };
+        let dup_tip = kit::tip("Duplicate clip", Some(&cmd("D")));
 
-        let mut do_undo = false;
-        let mut do_redo = false;
         let mut do_marker = false;
         let mut do_split = false;
         let mut do_dup = false;
@@ -3820,19 +3594,6 @@ impl Editor {
         let mut do_fit = false;
 
         panel_tab_bar(ui, |ui| {
-            panel_tab(ui, &format!("Timeline: {}", self.project_name()), true);
-            ui.add_space(6.0);
-            ui.add_enabled_ui(!self.undo.is_empty(), |ui| {
-                if icon_button_sized(ui, Icon::Undo, undo_tip, 26.0).clicked() {
-                    do_undo = true;
-                }
-            });
-            ui.add_enabled_ui(!self.redo.is_empty(), |ui| {
-                if icon_button_sized(ui, Icon::Redo, redo_tip, 26.0).clicked() {
-                    do_redo = true;
-                }
-            });
-            separator(ui);
             if toggle_icon_button(
                 ui,
                 Icon::Snap,
@@ -3864,7 +3625,7 @@ impl Editor {
                 }
             });
             ui.add_enabled_ui(self.selected.is_some(), |ui| {
-                if icon_button_sized(ui, Icon::Duplicate, dup_tip, 26.0).clicked() {
+                if icon_button_sized(ui, Icon::Duplicate, &dup_tip, 26.0).clicked() {
                     do_dup = true;
                 }
                 if icon_button_sized(ui, Icon::Trash, "Delete clip (Del)", 26.0).clicked() {
@@ -3888,11 +3649,6 @@ impl Editor {
             {
                 self.remove_audio_track();
             }
-            if let Some(notice) = &self.notice {
-                ui.add_space(8.0);
-                ui.label(RichText::new(notice).size(11.5).color(p.caution));
-            }
-
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 if icon_button_sized(ui, Icon::Fit, "Fit sequence", 26.0).clicked() {
                     do_fit = true;
@@ -3915,12 +3671,6 @@ impl Editor {
             });
         });
 
-        if do_undo {
-            self.undo();
-        }
-        if do_redo {
-            self.redo();
-        }
         if do_marker {
             self.add_marker();
         }
@@ -6170,148 +5920,6 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     })
 }
 
-#[derive(Clone, Copy, Debug)]
-struct WorkspaceLayout {
-    inspector: Rect,
-    program: Rect,
-    project: Rect,
-    timeline: Rect,
-    h_split: Rect,
-    top_v_split: Rect,
-    bottom_v_split: Rect,
-}
-
-/// Clamps the primary pane extent so neither pane shrinks below its usable minimum.
-fn split_bounds(avail: f32, min_primary: f32, min_secondary: f32) -> (f32, f32) {
-    let min_p = min_primary.min(avail * 0.45);
-    let max_p = (avail - min_secondary.min(avail * 0.45)).max(min_p);
-    (min_p, max_p)
-}
-
-/// Computes the 4-quadrant rects and splitter handles deterministically from user fractions.
-fn compute_workspace_rects(
-    workspace: Rect,
-    bottom_frac: f32,
-    inspector_frac: f32,
-    project_frac: f32,
-) -> WorkspaceLayout {
-    let avail_h = (workspace.height() - SPLITTER_GAP).max(120.0);
-    let (min_bh, max_bh) = split_bounds(avail_h, MIN_BOTTOM_H, MIN_TOP_H);
-    let bottom_h = (avail_h * bottom_frac).clamp(min_bh, max_bh);
-    let top_h = (avail_h - bottom_h).max(60.0);
-
-    let split_y = workspace.top() + top_h;
-    let top_row = Rect::from_min_max(workspace.min, pos2(workspace.right(), split_y));
-    let h_split = Rect::from_min_max(
-        pos2(workspace.left(), split_y),
-        pos2(workspace.right(), split_y + SPLITTER_GAP),
-    );
-    let bottom_row = Rect::from_min_max(
-        pos2(workspace.left(), split_y + SPLITTER_GAP),
-        workspace.max,
-    );
-
-    let top_avail_w = (top_row.width() - SPLITTER_GAP).max(160.0);
-    let (min_iw, max_iw) = split_bounds(top_avail_w, MIN_INSPECTOR_W, MIN_PROGRAM_W);
-    let insp_w = (top_avail_w * inspector_frac).clamp(min_iw, max_iw);
-    let top_split_x = top_row.left() + insp_w;
-    let inspector = Rect::from_min_max(top_row.min, pos2(top_split_x, top_row.bottom()));
-    let top_v_split = Rect::from_min_max(
-        pos2(top_split_x, top_row.top()),
-        pos2(top_split_x + SPLITTER_GAP, top_row.bottom()),
-    );
-    let program = Rect::from_min_max(pos2(top_split_x + SPLITTER_GAP, top_row.top()), top_row.max);
-
-    let bot_avail_w = (bottom_row.width() - SPLITTER_GAP).max(160.0);
-    let (min_pw, max_pw) = split_bounds(bot_avail_w, MIN_PROJECT_W, MIN_TIMELINE_W);
-    let proj_w = (bot_avail_w * project_frac).clamp(min_pw, max_pw);
-    let bot_split_x = bottom_row.left() + proj_w;
-    let project = Rect::from_min_max(bottom_row.min, pos2(bot_split_x, bottom_row.bottom()));
-    let bottom_v_split = Rect::from_min_max(
-        pos2(bot_split_x, bottom_row.top()),
-        pos2(bot_split_x + SPLITTER_GAP, bottom_row.bottom()),
-    );
-    let timeline = Rect::from_min_max(
-        pos2(bot_split_x + SPLITTER_GAP, bottom_row.top()),
-        bottom_row.max,
-    );
-
-    WorkspaceLayout {
-        inspector,
-        program,
-        project,
-        timeline,
-        h_split,
-        top_v_split,
-        bottom_v_split,
-    }
-}
-
-/// Interactive resize divider with cursor feedback and subtle highlight on hover/drag.
-fn drag_splitter(ui: &mut egui::Ui, id: &str, rect: Rect, vertical_bar: bool) -> egui::Response {
-    let p = pal();
-    let resp = ui.interact(rect, ui.scope_id().with(id), Sense::drag());
-    if resp.hovered() || resp.dragged() {
-        ui.ctx().set_cursor_icon(if vertical_bar {
-            CursorIcon::ResizeHorizontal
-        } else {
-            CursorIcon::ResizeVertical
-        });
-    }
-    let (color, width) = if resp.dragged() {
-        (p.accent, 2.0)
-    } else if resp.hovered() {
-        (p.border_hi, 2.0)
-    } else {
-        (p.border_soft.gamma_multiply(0.45), 1.0)
-    };
-    let line = if vertical_bar {
-        let x = rect.center().x;
-        [pos2(x, rect.top() + 4.0), pos2(x, rect.bottom() - 4.0)]
-    } else {
-        let y = rect.center().y;
-        [pos2(rect.left() + 4.0, y), pos2(rect.right() - 4.0, y)]
-    };
-    ui.painter().line_segment(line, Stroke::new(width, color));
-    resp
-}
-
-fn dock_panel<R>(ui: &mut egui::Ui, focused: bool, add: impl FnOnce(&mut egui::Ui) -> R) -> bool {
-    let p = pal();
-    // The slot this panel owns; the border is painted inside it so the clip
-    // rect never cuts off the right or bottom edge.
-    let outer = ui.max_rect();
-    let max_w = ui.available_width();
-    let min_h = ui.available_height();
-    egui::Frame::new()
-        .fill(p.surface)
-        .corner_radius(CornerRadius::same(theme::RADIUS_PANEL))
-        .show(ui, |ui| {
-            // Lock panel frame strictly to its allocated split rect so child widgets never resize it
-            ui.set_min_size(vec2(max_w, min_h));
-            ui.set_max_width(max_w);
-            add(ui)
-        });
-    let border = if focused {
-        Stroke::new(1.0, p.accent.gamma_multiply(0.5))
-    } else {
-        Stroke::new(1.0, p.border)
-    };
-    ui.painter().rect_stroke(
-        outer,
-        CornerRadius::same(theme::RADIUS_PANEL),
-        border,
-        StrokeKind::Inside,
-    );
-    let panel_rect = outer;
-    ui.ctx().input(|i| {
-        i.pointer.any_pressed()
-            && i.pointer
-                .interact_pos()
-                .is_some_and(|pt| panel_rect.contains(pt))
-    })
-}
-
 fn panel_tab_bar<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let p = pal();
     let frame = egui::Frame::new()
@@ -6327,37 +5935,6 @@ fn panel_tab_bar<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> 
         Stroke::new(1.0, p.border_soft),
     );
     frame.inner
-}
-
-fn panel_tab(ui: &mut egui::Ui, title: &str, active: bool) -> egui::Response {
-    let p = pal();
-    let font = FontId::new(12.0, theme::bold());
-    let fg = if active { p.text } else { p.muted };
-    let galley = ui.painter().layout_no_wrap(title.to_string(), font, fg);
-    let w = (galley.size().x + 14.0).min(240.0);
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, PANEL_TAB_H - 6.0), Sense::click());
-    if resp.hovered() && !active {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(2), p.surface_hover);
-    }
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    ui.painter().galley(
-        pos2(rect.left() + 7.0, rect.center().y - galley.size().y / 2.0),
-        galley,
-        fg,
-    );
-    if active {
-        ui.painter().line_segment(
-            [
-                pos2(rect.left() + 2.0, rect.bottom() + 2.0),
-                pos2(rect.right() - 2.0, rect.bottom() + 2.0),
-            ],
-            Stroke::new(2.0, p.accent),
-        );
-    }
-    resp
 }
 
 fn nle_section(ui: &mut egui::Ui, title: &str) {
@@ -6511,28 +6088,6 @@ fn separator(ui: &mut egui::Ui) {
         [rect.center_top(), rect.center_bottom()],
         Stroke::new(1.0, pal().border),
     );
-}
-
-/// A transport button showing a short text glyph.
-fn text_button(ui: &mut egui::Ui, text: &str, tooltip: &str) -> egui::Response {
-    let p = pal();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
-    if resp.hovered() && ui.is_enabled() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(3), p.surface_hover);
-    }
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        text,
-        FontId::new(14.0, theme::bold()),
-        if ui.is_enabled() {
-            p.text_soft
-        } else {
-            p.muted_dim
-        },
-    );
-    resp.on_hover_text(tooltip)
 }
 
 fn play_button(ui: &mut egui::Ui, playing: bool) -> egui::Response {
@@ -6846,24 +6401,4 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn workspace_layout_preserves_user_split_ratios() {
-        let workspace = Rect::from_min_size(
-            pos2(0.0, 0.0),
-            vec2(1280.0 + SPLITTER_GAP, 720.0 + SPLITTER_GAP),
-        );
-        let layout = compute_workspace_rects(workspace, 0.40, 0.25, 0.20);
-        assert!((layout.inspector.width() - 320.0).abs() < 1e-3);
-        assert!((layout.program.width() - 960.0).abs() < 1e-3);
-        assert!((layout.project.width() - 256.0).abs() < 1e-3);
-        assert!((layout.timeline.width() - 1024.0).abs() < 1e-3);
-        assert!((layout.timeline.height() - 288.0).abs() < 1e-3);
-        assert!((layout.program.height() - 432.0).abs() < 1e-3);
-
-        // User drags Effect Controls wider and Timeline shorter; exact ratios hold
-        let custom = compute_workspace_rects(workspace, 0.30, 0.45, 0.30);
-        assert!((custom.inspector.width() - 576.0).abs() < 1e-3);
-        assert!((custom.program.width() - 704.0).abs() < 1e-3);
-        assert!((custom.timeline.height() - 216.0).abs() < 1e-3);
-    }
 }
