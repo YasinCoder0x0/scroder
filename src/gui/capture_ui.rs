@@ -910,7 +910,7 @@ CornerRadius::same(crate::theme::RADIUS),
                 p.accent,
                 p.accent_hi,
                 Icon::Edit,
-                Color32::WHITE,
+                p.on_accent,
                 "Edit",
                 "Open the recording in the editor",
             ) {

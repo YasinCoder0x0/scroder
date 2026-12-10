@@ -464,7 +464,7 @@ impl WindowPicker {
                 painter,
                 Rect::from_center_size(badge, Vec2::splat(14.0)),
                 Icon::Check,
-                Color32::WHITE,
+                p.on_accent,
             );
         }
 

@@ -4162,7 +4162,7 @@ impl Editor {
                 let base_color = if is_audio {
                     p.clip_audio_head
                 } else {
-                    p.accent
+                    p.clip_video_head
                 };
                 let icon = if is_audio { Icon::Speaker } else { Icon::Film };
 
@@ -5408,7 +5408,7 @@ impl Editor {
                 painter.rect_filled(
                     Rect::from_min_max(pos2(xa, ruler.bottom() - 5.0), pos2(xb, ruler.bottom())),
                     CornerRadius::ZERO,
-                    p.accent.gamma_multiply(0.5),
+                    p.muted.gamma_multiply(0.6),
                 );
                 lane_painter.rect_filled(
                     Rect::from_min_max(
@@ -5416,12 +5416,12 @@ impl Editor {
                         pos2(xb, lanes_viewport.bottom()),
                     ),
                     CornerRadius::ZERO,
-                    p.accent.gamma_multiply(0.05),
+                    Color32::from_white_alpha(8),
                 );
             }
         }
 
-        // Premiere Blue Playhead across ruler and all tracks
+        // The playhead, across the ruler and every track.
         let x = to_x(self.playhead);
         if x >= x0 - 1.0 && x <= rect.right() {
             lane_painter.line_segment(
@@ -5429,11 +5429,11 @@ impl Editor {
                     pos2(x, lanes_viewport.top()),
                     pos2(x, lanes_viewport.bottom()),
                 ],
-                Stroke::new(1.5, p.accent_hi),
+                Stroke::new(1.5, p.playhead),
             );
             painter.line_segment(
                 [pos2(x, ruler.top() + 5.0), pos2(x, ruler.bottom())],
-                Stroke::new(1.5, p.accent_hi),
+                Stroke::new(1.5, p.playhead),
             );
             painter.add(egui::Shape::convex_polygon(
                 vec![
@@ -5443,7 +5443,7 @@ impl Editor {
                     pos2(x, ruler.top() + 13.0),
                     pos2(x - 5.5, ruler.top() + 7.0),
                 ],
-                p.accent,
+                p.playhead,
                 Stroke::NONE,
             ));
         }
@@ -6552,7 +6552,7 @@ fn play_button(ui: &mut egui::Ui, playing: bool) -> egui::Response {
         ui.painter(),
         Rect::from_center_size(rect.center(), Vec2::splat(18.0)),
         if playing { Icon::Pause } else { Icon::Play },
-        if enabled { Color32::WHITE } else { p.muted_dim },
+        if enabled { p.on_accent } else { p.muted_dim },
     );
     if hovered {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);

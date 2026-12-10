@@ -1,5 +1,9 @@
-//! Scroder dark theme: layered graphite surfaces, crisp 1px panel dividers,
-//! the brand green for selection and accents, and Inter typography.
+//! Scroder dark theme: layered graphite surfaces separated by space rather
+//! than lines, one green accent kept for the main action, the active tool or
+//! toggle and keyboard focus, and Inter typography.
+//!
+//! Spacing follows a 4 px grid: controls are 28 px tall with 6 px corners,
+//! panels have 10 px corners and sit 4 px apart.
 
 use std::sync::Arc;
 
@@ -26,12 +30,16 @@ pub struct Palette {
     pub accent_hi: Color32,
     pub accent_soft: Color32,
     pub accent_tint: Color32,
+    /// Text and icons drawn on the accent.
+    pub on_accent: Color32,
     pub timecode: Color32,
+    pub playhead: Color32,
     pub clip_video: Color32,
     pub clip_video_head: Color32,
     pub clip_image_head: Color32,
     pub clip_audio: Color32,
     pub clip_audio_head: Color32,
+    pub clip_caption: Color32,
     pub wave: Color32,
     pub danger: Color32,
     pub danger_hi: Color32,
@@ -49,61 +57,81 @@ pub struct Palette {
     pub focus: Color32,
 }
 
-/// The brand green shared by buttons, selection, active indicators and the
-/// application icon (`scripts/make_icons.py` draws the icon in this color).
+/// The green of the application icon and the logo in the title bar
+/// (`scripts/make_icons.py` draws the icon in this color).
+#[cfg_attr(not(test), allow(dead_code))]
 pub const BRAND_PRIMARY: Color32 = Color32::from_rgb(66, 160, 70);
 
-/// Graphite chrome: near-neutral greys with a faint cool cast, stepped so
-/// the background, panels, raised controls and hover states read as distinct
-/// layers. The tint stays small enough to keep footage, color tools and meters
-/// perceptually accurate.
+/// Graphite chrome in four steps (app, panel, raised control, hover), so
+/// layers read apart without outlines. The tint stays small enough to keep
+/// footage, color tools and meters perceptually accurate.
 pub const DARK: Palette = Palette {
-    bg: Color32::from_rgb(13, 14, 16),
-    panel_top: Color32::from_rgb(25, 26, 29),
-    panel_header: Color32::from_rgb(21, 22, 25),
-    surface: Color32::from_rgb(24, 25, 28),
-    surface_elevated: Color32::from_rgb(34, 35, 39),
-    surface_hover: Color32::from_rgb(44, 46, 51),
-    surface_active: Color32::from_rgb(55, 57, 63),
-    input_bg: Color32::from_rgb(17, 18, 21),
-    stage_bg: Color32::from_rgb(9, 9, 11),
-    border: Color32::from_rgb(41, 43, 48),
-    border_soft: Color32::from_rgb(32, 33, 37),
-    border_hi: Color32::from_rgb(66, 69, 76),
-    text: Color32::from_rgb(237, 238, 241),
-    text_soft: Color32::from_rgb(201, 204, 210),
-    muted: Color32::from_rgb(145, 149, 157),
-    muted_dim: Color32::from_rgb(104, 108, 117),
-    accent: BRAND_PRIMARY,
-    accent_hi: Color32::from_rgb(104, 196, 100),
-    accent_soft: Color32::from_rgb(30, 58, 35),
-    accent_tint: Color32::from_rgb(23, 37, 27),
-    timecode: Color32::from_rgb(104, 196, 100),
-    clip_video: Color32::from_rgb(52, 80, 124),
-    clip_video_head: Color32::from_rgb(112, 152, 206),
-    clip_image_head: Color32::from_rgb(164, 142, 222),
-    clip_audio: Color32::from_rgb(26, 74, 88),
-    clip_audio_head: Color32::from_rgb(42, 120, 138),
-    wave: Color32::from_rgb(120, 214, 232),
-    danger: Color32::from_rgb(222, 58, 68),
-    danger_hi: Color32::from_rgb(238, 76, 86),
-    danger_soft: Color32::from_rgb(54, 25, 29),
-    danger_border: Color32::from_rgb(108, 43, 50),
-    danger_text: Color32::from_rgb(252, 148, 154),
-    success: Color32::from_rgb(44, 186, 108),
-    success_hi: Color32::from_rgb(64, 206, 126),
-    success_soft: Color32::from_rgb(23, 50, 37),
-    success_text: Color32::from_rgb(104, 222, 152),
-    on_success: Color32::from_rgb(8, 20, 12),
-    caution: Color32::from_rgb(236, 180, 68),
-    caution_soft: Color32::from_rgb(52, 43, 22),
-    toggle_off: Color32::from_rgb(52, 55, 61),
-    focus: Color32::from_rgb(104, 196, 100),
+    bg: Color32::from_rgb(0x0E, 0x0F, 0x11),
+    panel_top: Color32::from_rgb(0x16, 0x18, 0x1B),
+    panel_header: Color32::from_rgb(0x16, 0x18, 0x1B),
+    surface: Color32::from_rgb(0x16, 0x18, 0x1B),
+    surface_elevated: Color32::from_rgb(0x1E, 0x21, 0x25),
+    surface_hover: Color32::from_rgb(0x26, 0x2A, 0x2F),
+    surface_active: Color32::from_rgb(0x30, 0x35, 0x3B),
+    input_bg: Color32::from_rgb(0x1E, 0x21, 0x25),
+    stage_bg: Color32::from_rgb(0x08, 0x09, 0x0A),
+    border: Color32::from_rgb(0x26, 0x2A, 0x2F),
+    border_soft: Color32::from_rgb(0x1E, 0x21, 0x25),
+    border_hi: Color32::from_rgb(0x3A, 0x3F, 0x46),
+    text: Color32::from_rgb(0xF2, 0xF3, 0xF5),
+    text_soft: Color32::from_rgb(0xCC, 0xD0, 0xD5),
+    muted: Color32::from_rgb(0xA0, 0xA6, 0xAE),
+    muted_dim: Color32::from_rgb(0x5C, 0x62, 0x6B),
+    accent: Color32::from_rgb(0x3D, 0xDC, 0x6E),
+    accent_hi: Color32::from_rgb(0x62, 0xE6, 0x8A),
+    accent_soft: Color32::from_rgb(0x1B, 0x3D, 0x27),
+    accent_tint: Color32::from_rgb(0x15, 0x2A, 0x1D),
+    on_accent: Color32::from_rgb(0x07, 0x13, 0x0B),
+    timecode: Color32::from_rgb(0xF2, 0xF3, 0xF5),
+    playhead: Color32::WHITE,
+    clip_video: Color32::from_rgb(0x3E, 0x5C, 0x9A),
+    clip_video_head: Color32::from_rgb(0x7F, 0x9C, 0xD6),
+    clip_image_head: Color32::from_rgb(0xA4, 0x8E, 0xDE),
+    clip_audio: Color32::from_rgb(0x2B, 0x7A, 0x78),
+    clip_audio_head: Color32::from_rgb(0x4F, 0xA8, 0xA5),
+    clip_caption: Color32::from_rgb(0x8A, 0x6B, 0xC1),
+    wave: Color32::from_rgb(0xBD, 0xF2, 0xEC),
+    danger: Color32::from_rgb(0xFF, 0x5A, 0x52),
+    danger_hi: Color32::from_rgb(0xFF, 0x76, 0x6F),
+    danger_soft: Color32::from_rgb(0x3A, 0x1A, 0x19),
+    danger_border: Color32::from_rgb(0x6E, 0x2C, 0x29),
+    danger_text: Color32::from_rgb(0xFF, 0x9C, 0x96),
+    success: Color32::from_rgb(0x3D, 0xDC, 0x6E),
+    success_hi: Color32::from_rgb(0x62, 0xE6, 0x8A),
+    success_soft: Color32::from_rgb(0x1B, 0x3D, 0x27),
+    success_text: Color32::from_rgb(0x7D, 0xEA, 0x9E),
+    on_success: Color32::from_rgb(0x07, 0x13, 0x0B),
+    caution: Color32::from_rgb(0xEC, 0xB4, 0x44),
+    caution_soft: Color32::from_rgb(0x34, 0x2B, 0x16),
+    toggle_off: Color32::from_rgb(0x30, 0x35, 0x3B),
+    focus: Color32::from_rgb(0x3D, 0xDC, 0x6E),
 };
 
 /// Corner radii: controls, and the panels and cards that hold them.
-pub const RADIUS: u8 = 4;
-pub const RADIUS_PANEL: u8 = 6;
+pub const RADIUS: u8 = 6;
+pub const RADIUS_PANEL: u8 = 10;
+
+/// Height of buttons, fields and other controls.
+pub const CONTROL_H: f32 = 28.0;
+/// Space between panels and between controls in a row.
+pub const GAP: f32 = 4.0;
+
+/// Type sizes: small labels, body text, panel titles.
+pub const TEXT_SMALL: f32 = 12.0;
+pub const TEXT_BODY: f32 = 13.0;
+pub const TEXT_TITLE: f32 = 15.0;
+
+/// Interface icons.
+pub const ICON: f32 = 16.0;
+
+/// Length of hover and open/close transitions (never used for the playhead
+/// or for dragging clips).
+pub const MOTION_SECS: f32 = 0.14;
 
 pub fn pal() -> &'static Palette {
     &DARK
@@ -201,9 +229,10 @@ pub fn install(ctx: &egui::Context) {
     ctx.set_visuals_of(egui::Theme::Dark, visuals(&DARK));
     ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(egui::SystemTheme::Dark));
     ctx.all_styles_mut(|style| {
-        style.spacing.item_spacing = egui::Vec2::new(6.0, 6.0);
-        style.spacing.button_padding = egui::Vec2::new(9.0, 5.0);
-        style.spacing.interact_size = egui::Vec2::new(36.0, 26.0);
+        style.spacing.item_spacing = egui::Vec2::new(GAP, GAP);
+        style.spacing.button_padding = egui::Vec2::new(10.0, 6.0);
+        style.spacing.interact_size = egui::Vec2::new(36.0, CONTROL_H);
+        style.animation_time = MOTION_SECS;
         style.spacing.slider_width = 160.0;
         style.spacing.combo_width = 150.0;
         style.spacing.scroll.floating = true;
@@ -211,10 +240,10 @@ pub fn install(ctx: &egui::Context) {
         style.spacing.scroll.handle_min_length = 24.0;
         for (text_style, font) in style.text_styles.iter_mut() {
             font.size = match text_style {
-                egui::TextStyle::Small => 11.0,
-                egui::TextStyle::Body | egui::TextStyle::Button => 12.5,
-                egui::TextStyle::Monospace => 12.0,
-                egui::TextStyle::Heading => 16.0,
+                egui::TextStyle::Small => TEXT_SMALL,
+                egui::TextStyle::Body | egui::TextStyle::Button => TEXT_BODY,
+                egui::TextStyle::Monospace => TEXT_SMALL,
+                egui::TextStyle::Heading => TEXT_TITLE,
                 _ => font.size,
             };
         }
@@ -225,8 +254,8 @@ fn visuals(p: &Palette) -> egui::Visuals {
     let mut v = egui::Visuals::dark();
     let r = CornerRadius::same(RADIUS);
     v.panel_fill = p.bg;
-    v.window_fill = p.surface;
-    v.window_stroke = Stroke::new(1.0, p.border);
+    v.window_fill = p.surface_elevated;
+    v.window_stroke = Stroke::NONE;
     v.window_corner_radius = CornerRadius::same(RADIUS_PANEL);
     v.window_shadow = Shadow {
         offset: [0, 10],
@@ -243,7 +272,7 @@ fn visuals(p: &Palette) -> egui::Visuals {
     v.menu_corner_radius = CornerRadius::same(RADIUS_PANEL);
     v.override_text_color = Some(p.text);
     v.selection.bg_fill = p.accent_soft;
-    v.selection.stroke = Stroke::new(1.0, p.accent_hi);
+    v.selection.stroke = Stroke::new(1.0, p.accent);
     v.hyperlink_color = p.accent_hi;
     v.warn_fg_color = p.caution;
     v.error_fg_color = p.danger;
@@ -256,31 +285,31 @@ fn visuals(p: &Palette) -> egui::Visuals {
     let w = &mut v.widgets;
     w.noninteractive.bg_fill = p.surface;
     w.noninteractive.weak_bg_fill = p.surface;
-    w.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
+    w.noninteractive.bg_stroke = Stroke::new(1.0, p.border_soft);
     w.noninteractive.fg_stroke = Stroke::new(1.0, p.text);
     w.noninteractive.corner_radius = r;
 
     w.inactive.bg_fill = p.toggle_off;
     w.inactive.weak_bg_fill = p.surface_elevated;
-    w.inactive.bg_stroke = Stroke::new(1.0, p.border);
+    w.inactive.bg_stroke = Stroke::NONE;
     w.inactive.fg_stroke = Stroke::new(1.0, p.text);
     w.inactive.corner_radius = r;
 
-    w.hovered.bg_fill = p.accent_hi;
+    w.hovered.bg_fill = p.muted;
     w.hovered.weak_bg_fill = p.surface_hover;
-    w.hovered.bg_stroke = Stroke::new(1.0, p.border_hi);
+    w.hovered.bg_stroke = Stroke::NONE;
     w.hovered.fg_stroke = Stroke::new(1.0, p.text);
     w.hovered.corner_radius = r;
 
-    w.active.bg_fill = p.accent;
+    w.active.bg_fill = p.text;
     w.active.weak_bg_fill = p.surface_active;
-    w.active.bg_stroke = Stroke::new(1.0, p.accent);
+    w.active.bg_stroke = Stroke::new(1.0, p.focus);
     w.active.fg_stroke = Stroke::new(1.0, p.text);
     w.active.corner_radius = r;
 
     w.open.bg_fill = p.surface_elevated;
     w.open.weak_bg_fill = p.surface_elevated;
-    w.open.bg_stroke = Stroke::new(1.0, p.border_hi);
+    w.open.bg_stroke = Stroke::NONE;
     w.open.fg_stroke = Stroke::new(1.0, p.text);
     w.open.corner_radius = r;
     v

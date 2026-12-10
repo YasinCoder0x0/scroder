@@ -4714,15 +4714,15 @@ fn paint_button(
 ) {
     let p = pal();
     let (fill, stroke_color, fg) = match (kind, enabled, hovered) {
-        (_, false, _) => (p.surface_elevated, p.border_soft, p.muted_dim),
-        (ButtonKind::Primary, true, false) => (p.accent, p.accent, Color32::WHITE),
-        (ButtonKind::Primary, true, true) => (p.accent_hi, p.accent_hi, Color32::WHITE),
-        (ButtonKind::Danger, true, false) => (p.surface_elevated, p.border, p.danger_text),
-        (ButtonKind::Danger, true, true) => (p.danger_soft, p.danger_border, p.danger_text),
+        (_, false, _) => (p.surface_elevated, p.surface_elevated, p.muted_dim),
+        (ButtonKind::Primary, true, false) => (p.accent, p.accent, p.on_accent),
+        (ButtonKind::Primary, true, true) => (p.accent_hi, p.accent_hi, p.on_accent),
+        (ButtonKind::Danger, true, false) => (p.surface_elevated, p.surface_elevated, p.danger_text),
+        (ButtonKind::Danger, true, true) => (p.danger_soft, p.danger_soft, p.danger_text),
         (ButtonKind::Success, true, false) => (p.success, p.success, p.on_success),
         (ButtonKind::Success, true, true) => (p.success_hi, p.success_hi, p.on_success),
-        (ButtonKind::Secondary, true, false) => (p.surface_elevated, p.border, p.text),
-        (ButtonKind::Secondary, true, true) => (p.surface_hover, p.border_hi, p.text),
+        (ButtonKind::Secondary, true, false) => (p.surface_elevated, p.surface_elevated, p.text),
+        (ButtonKind::Secondary, true, true) => (p.surface_hover, p.surface_hover, p.text),
     };
 
     painter.rect(
