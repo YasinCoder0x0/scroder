@@ -204,8 +204,21 @@ pub(crate) fn fonts() -> FontDefinitions {
         .insert(FontFamily::Proportional, proportional);
 
     let mut semibold = vec!["inter-semibold".to_string()];
-    semibold.extend(fallbacks);
+    semibold.extend(fallbacks.iter().cloned());
     fonts.families.insert(bold(), semibold);
+
+    // Numbers (timecodes, sizes, values) use Inter with its same-width digits
+    // made the default, so counting values don't jitter and the zero is plain
+    // (egui's default monospace font, Hack, draws a dot inside it).
+    fonts.font_data.insert(
+        "inter-tabular".into(),
+        Arc::new(FontData::from_static(include_bytes!(
+            "../resources/fonts/Inter-Medium-Tabular.ttf"
+        ))),
+    );
+    let mut numbers = vec!["inter-tabular".to_string()];
+    numbers.extend(fallbacks);
+    fonts.families.insert(FontFamily::Monospace, numbers);
 
     // Icons (see `icons.rs`).
     fonts.font_data.insert(

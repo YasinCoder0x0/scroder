@@ -175,7 +175,9 @@ It includes open source components that keep their own licenses:
   [release](https://github.com/YasinCoder0x0/scroder/releases) as
   `Scroder-<version>-ffmpeg-sources.tar.gz`.
 - The **Inter** font is licensed under the SIL Open Font License 1.1
-  (`resources/fonts/Inter-LICENSE.txt`).
+  (`resources/fonts/Inter-LICENSE.txt`). `Inter-Medium-Tabular.ttf` is a
+  modified copy, renamed Inter Tabular, with Inter's same-width digits made
+  the default.
 - The **Phosphor** icons are licensed under the MIT License
   (`resources/fonts/Phosphor-LICENSE.txt`).
 - The **Rust libraries** compiled into Scroder are licensed under MIT, Apache
