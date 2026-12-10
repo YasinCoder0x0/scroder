@@ -4,7 +4,7 @@
 
 use egui::{
     pos2, vec2, Align, Align2, CornerRadius, FontId, Rect, RichText, Sense, Stroke,
-    StrokeKind, Vec2,
+    Vec2,
 };
 
 use super::fx::{Anim, Channels, Ease, Effect, EffectKind, Look, Transition, TransitionKind};
@@ -12,6 +12,7 @@ use super::title::{Generated, Placement, TitleAlign};
 use super::{fmt_time, Clip, Editor, MIN_CLIP};
 use crate::gui::{button_sized, select_enum, ButtonKind};
 use crate::icons::{self, Icon};
+use crate::kit;
 use crate::theme::{self, pal};
 
 /// What an Effect Controls row asks the editor to do besides editing.
@@ -25,6 +26,12 @@ struct Requests {
     ripple_delete: bool,
 }
 
+/// Width of a single value field, and of each field in a pair.
+const FIELD_W: f32 = 104.0;
+const PAIR_W: f32 = 76.0;
+/// The slot at the right of a row for its keyframe or reset button.
+const SLOT_W: f32 = 20.0;
+
 /// A section header that remembers whether it is open. Returns whether the
 /// body should be shown and whether its reset button was clicked.
 fn section(
@@ -37,72 +44,156 @@ fn section(
     let p = pal();
     let key = ui.scope_id().with(("fx-section", id));
     let mut open = ui.data(|d| d.get_temp::<bool>(key)).unwrap_or(default_open);
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
-    let hovered = resp.hovered();
-    ui.painter().rect_filled(
-        rect,
-        CornerRadius::same(3),
-        if hovered {
-            p.surface_hover
-        } else {
-            p.panel_header
-        },
-    );
-    let color = if highlight { p.accent_hi } else { p.text_soft };
+    ui.add_space(2.0);
+    let (rect, resp) =
+        ui.allocate_exact_size(vec2(ui.available_width(), theme::CONTROL_H), Sense::click());
+    let hovered = ui.rect_contains_pointer(rect);
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(theme::RADIUS), p.surface_elevated);
+    }
     super::disclosure(
         ui.painter(),
-        pos2(rect.left() + 12.0, rect.center().y),
+        pos2(rect.left() + 8.0, rect.center().y),
         open,
-        color,
+        p.muted,
     );
-    ui.painter().text(
-        pos2(rect.left() + 22.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        title,
-        FontId::new(11.5, theme::bold()),
-        color,
+    let galley = ui.painter().layout_no_wrap(
+        title.to_string(),
+        FontId::new(theme::TEXT_BODY, theme::bold()),
+        p.text,
     );
+    let text_pos = pos2(rect.left() + 20.0, rect.center().y - galley.size().y / 2.0);
+    let text_right = text_pos.x + galley.size().x;
+    ui.painter().galley(text_pos, galley, p.text);
     if highlight {
+        // Something in this section differs from its default.
         ui.painter()
-            .circle_filled(pos2(rect.right() - 34.0, rect.center().y), 3.0, p.accent_hi);
+            .circle_filled(pos2(text_right + 8.0, rect.center().y), 2.5, p.muted);
     }
     let reset_rect = Rect::from_center_size(
-        pos2(rect.right() - 14.0, rect.center().y),
-        Vec2::splat(18.0),
+        pos2(rect.right() - SLOT_W / 2.0, rect.center().y),
+        Vec2::splat(SLOT_W),
     );
-    let reset = ui.interact(reset_rect, key.with("reset"), Sense::click());
-    icons::paint(
-        ui.painter(),
-        reset_rect.shrink(3.5),
-        Icon::Refresh,
-        if reset.hovered() { p.text } else { p.muted_dim },
-    );
-    let reset_clicked = reset.on_hover_text(format!("Reset {title}")).clicked();
+    let mut reset_clicked = false;
+    if hovered && highlight {
+        let reset = ui.interact(reset_rect, key.with("reset"), Sense::click());
+        icons::paint(
+            ui.painter(),
+            reset_rect.shrink(3.0),
+            Icon::Refresh,
+            if reset.hovered() { p.text } else { p.muted },
+        );
+        reset_clicked = reset.on_hover_text(format!("Reset {title}")).clicked();
+    }
     if resp.clicked() && !reset_clicked {
         open = !open;
         ui.data_mut(|d| d.insert_temp(key, open));
     }
-    ui.add_space(3.0);
     (open, reset_clicked)
 }
 
+/// A small heading inside a section, such as "Basic Correction".
 fn label(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text).size(11.5).color(pal().muted));
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new(text)
+            .size(theme::TEXT_SMALL)
+            .family(theme::bold())
+            .color(pal().muted),
+    );
 }
 
 /// A left-aligned row label of the standard width.
 fn field_label(ui: &mut egui::Ui, text: &str) {
-    let (rect, _) = ui.allocate_exact_size(vec2(92.0, 22.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(92.0, theme::CONTROL_H - 4.0), Sense::hover());
     ui.painter().text(
         pos2(rect.left(), rect.center().y),
         Align2::LEFT_CENTER,
         text,
-        FontId::proportional(11.5),
+        FontId::proportional(theme::TEXT_BODY),
         pal().muted,
     );
 }
 
-/// A labelled slider; double-click the label to reset it.
+/// What a property row reports besides what its fields returned.
+struct Row {
+    /// The pointer is over the row.
+    hovered: bool,
+    /// Where the keyframe or reset button goes.
+    slot: Rect,
+    /// The row's name, which resets the value when double-clicked.
+    label: egui::Response,
+}
+
+/// One property row: its name on the left and `fields` on the right (laid
+/// out right to left), leaving a slot at the far right for a keyframe or
+/// reset button. `strong` brightens the name of a changed value.
+fn prop_row<R>(
+    ui: &mut egui::Ui,
+    text: &str,
+    strong: bool,
+    fields: impl FnOnce(&mut egui::Ui) -> R,
+) -> (R, Row) {
+    let p = pal();
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(ui.available_width(), theme::CONTROL_H), Sense::hover());
+    let slot = Rect::from_min_size(
+        pos2(rect.right() - SLOT_W, rect.top()),
+        vec2(SLOT_W, rect.height()),
+    );
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(Rect::from_min_max(
+                rect.min,
+                pos2(slot.left() - theme::GAP, rect.bottom()),
+            ))
+            .layout(egui::Layout::right_to_left(Align::Center)),
+    );
+    child.spacing_mut().item_spacing.x = theme::GAP;
+    let out = fields(&mut child);
+    let label_rect = Rect::from_min_max(
+        rect.min,
+        pos2((child.min_rect().left() - 8.0).max(rect.left()), rect.bottom()),
+    );
+    let id = ui.next_auto_id();
+    ui.skip_ahead_auto_ids(1);
+    let label = ui.interact(label_rect, id, Sense::click());
+    let galley = ui.painter().layout_no_wrap(
+        text.to_string(),
+        FontId::proportional(theme::TEXT_BODY),
+        p.text,
+    );
+    ui.painter().with_clip_rect(label_rect).galley(
+        pos2(label_rect.left(), rect.center().y - galley.size().y / 2.0),
+        galley,
+        if strong { p.text } else { p.muted },
+    );
+    let hovered = ui.rect_contains_pointer(rect);
+    (out, Row { hovered, slot, label })
+}
+
+/// A reset button in a row's slot, shown while the row is hovered and its
+/// value differs from the default.
+fn reset_slot(ui: &mut egui::Ui, row: &Row, modified: bool, what: &str) -> bool {
+    if !(row.hovered && modified) {
+        return false;
+    }
+    let p = pal();
+    let id = ui.next_auto_id();
+    ui.skip_ahead_auto_ids(1);
+    let resp = ui.interact(row.slot, id, Sense::click());
+    icons::paint(
+        ui.painter(),
+        Rect::from_center_size(row.slot.center(), Vec2::splat(13.0)),
+        Icon::Refresh,
+        if resp.hovered() { p.text } else { p.muted },
+    );
+    resp.on_hover_text(format!("Reset {what}")).clicked()
+}
+
+/// A number that can be dragged or typed, with a reset button on hover;
+/// double-click the name to reset it too.
 fn slider_row(
     ui: &mut egui::Ui,
     text: &str,
@@ -112,40 +203,49 @@ fn slider_row(
     suffix: &str,
     decimals: usize,
 ) -> bool {
-    let p = pal();
-    let mut changed = false;
-    ui.horizontal(|ui| {
-        let label_w = 92.0;
-        let (rect, resp) = ui.allocate_exact_size(vec2(label_w, 22.0), Sense::click());
-        ui.painter().text(
-            pos2(rect.left(), rect.center().y),
-            Align2::LEFT_CENTER,
-            text,
-            FontId::proportional(11.5),
-            if (*value - default).abs() > 1e-4 {
-                p.text_soft
-            } else {
-                p.muted
-            },
-        );
-        if resp.on_hover_text("Double-click to reset").double_clicked() {
-            *value = default;
-            changed = true;
-        }
-        ui.spacing_mut().slider_width = (ui.available_width() - 66.0).max(40.0);
-        changed |= ui
-            .add(
-                egui::Slider::new(value, range)
-                    .suffix(suffix)
-                    .fixed_decimals(decimals)
-                    .clamping(egui::SliderClamping::Always),
-            )
-            .changed();
+    let modified = (*value - default).abs() > 1e-4;
+    let speed = (((range.end() - range.start()) / 300.0) as f64).max(0.001);
+    let (mut changed, row) = prop_row(ui, text, modified, |ui| {
+        kit::value_field(ui, "", value, speed, range, suffix, decimals, FIELD_W).changed()
     });
+    let reset = reset_slot(ui, &row, modified, text);
+    if reset || row.label.on_hover_text("Double-click to reset").double_clicked() {
+        *value = default;
+        changed = true;
+    }
     changed
 }
 
-/// One animatable parameter: stopwatch, value and keyframe navigation.
+/// Two numbers on one row, such as Left and Right.
+#[allow(clippy::too_many_arguments)]
+fn pair_row(
+    ui: &mut egui::Ui,
+    text: &str,
+    a: (&str, &mut f32),
+    b: (&str, &mut f32),
+    range: std::ops::RangeInclusive<f32>,
+    default: f32,
+    suffix: &str,
+    decimals: usize,
+) -> bool {
+    let modified = (*a.1 - default).abs() > 1e-4 || (*b.1 - default).abs() > 1e-4;
+    let speed = (((range.end() - range.start()) / 300.0) as f64).max(0.001);
+    let (mut changed, row) = prop_row(ui, text, modified, |ui| {
+        let second = kit::value_field(ui, b.0, &mut *b.1, speed, range.clone(), suffix, decimals, PAIR_W);
+        let first = kit::value_field(ui, a.0, &mut *a.1, speed, range, suffix, decimals, PAIR_W);
+        first.changed() || second.changed()
+    });
+    if reset_slot(ui, &row, modified, text) {
+        *a.1 = default;
+        *b.1 = default;
+        changed = true;
+    }
+    changed
+}
+
+/// One animatable parameter: its value and, at the right, the keyframe
+/// button (a stopwatch on hover until the value is animated, then a
+/// diamond whose right-click menu moves between keyframes).
 #[allow(clippy::too_many_arguments)]
 fn anim_row(
     ui: &mut egui::Ui,
@@ -157,139 +257,195 @@ fn anim_row(
     suffix: &str,
     requests: &mut Requests,
 ) -> bool {
-    let p = pal();
-    let mut changed = false;
+    anim_fields(ui, text, &mut [("", anim)], local, range, speed, suffix, requests)
+}
+
+/// Two parameters animated together on one row, such as Position X and Y.
+#[allow(clippy::too_many_arguments)]
+fn anim_pair_row(
+    ui: &mut egui::Ui,
+    text: &str,
+    a: (&str, &mut Anim),
+    b: (&str, &mut Anim),
+    local: Option<f32>,
+    range: std::ops::RangeInclusive<f32>,
+    speed: f64,
+    suffix: &str,
+    requests: &mut Requests,
+) -> bool {
+    anim_fields(ui, text, &mut [a, b], local, range, speed, suffix, requests)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn anim_fields(
+    ui: &mut egui::Ui,
+    text: &str,
+    anims: &mut [(&str, &mut Anim)],
+    local: Option<f32>,
+    range: std::ops::RangeInclusive<f32>,
+    speed: f64,
+    suffix: &str,
+    requests: &mut Requests,
+) -> bool {
     let t = local.unwrap_or(0.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        let animated = anim.animated();
-        let (sw_rect, sw) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
-        if animated {
-            ui.painter()
-                .rect_filled(sw_rect, CornerRadius::same(3), p.accent_soft);
-        }
-        icons::paint(
-            ui.painter(),
-            sw_rect.shrink(4.0),
-            Icon::Stopwatch,
-            if animated {
-                p.accent_hi
-            } else if sw.hovered() {
-                p.text
-            } else {
-                p.muted_dim
-            },
-        );
-        let sw = sw.on_hover_text(if animated {
-            "Animation on: changes add keyframes. Click to remove all keyframes."
-        } else {
-            "Animate: adds a keyframe at the playhead"
-        });
-        if sw.clicked() {
-            if animated {
-                anim.value = anim.at(t as f64);
-                anim.keys.clear();
-            } else {
-                anim.set_key(t, anim.value);
+    let width = if anims.len() > 1 { PAIR_W } else { FIELD_W };
+    let animated = anims.iter().any(|(_, a)| a.animated());
+    let (mut changed, row) = prop_row(ui, text, animated, |ui| {
+        let mut changed = false;
+        // Right to left: the last field first.
+        for (prefix, anim) in anims.iter_mut().rev() {
+            let mut value = anim.at(t as f64);
+            let before = value;
+            kit::value_field(ui, prefix, &mut value, speed, range.clone(), suffix, 1, width);
+            if (value - before).abs() > 1e-6 {
+                anim.set_at(t, value);
+                changed = true;
             }
-            changed = true;
         }
-        ui.add_sized(
-            vec2(78.0, 22.0),
-            egui::Label::new(RichText::new(text).size(11.5).color(p.muted)).truncate(),
-        );
+        changed
+    });
+    changed |= key_slot(ui, &row, anims, local, requests);
+    changed
+}
 
-        let mut value = anim.at(t as f64);
-        let before = value;
-        let nav_w = if anim.animated() {
-            3.0 * 20.0 + 3.0 * 4.0 + 2.0
-        } else {
-            0.0
-        };
-        ui.add_sized(
-            vec2((ui.available_width() - nav_w).max(60.0), 22.0),
-            egui::DragValue::new(&mut value)
-                .range(range)
-                .speed(speed)
-                .fixed_decimals(1)
-                .suffix(suffix),
-        );
-        if (value - before).abs() > 1e-6 {
-            anim.set_at(t, value);
-            changed = true;
-        }
-
-        if anim.animated() {
-            let prev = anim.keys.iter().rev().find(|k| k.t < t - 1e-3).map(|k| k.t);
-            let next = anim.keys.iter().find(|k| k.t > t + 1e-3).map(|k| k.t);
-            let on_key = anim.key_near(t).is_some();
-            ui.add_enabled_ui(prev.is_some(), |ui| {
-                if small_button(ui, "◀", "Previous keyframe").clicked() {
-                    requests.seek = prev.map(f64::from);
-                }
-            });
-            let diamond = if on_key { "◆" } else { "◇" };
-            let key_button = small_button(
-                ui,
-                diamond,
-                if on_key {
-                    "Remove keyframe · right-click for interpolation"
-                } else {
-                    "Add keyframe"
-                },
+/// The keyframe button of an animatable row.
+fn key_slot(
+    ui: &mut egui::Ui,
+    row: &Row,
+    anims: &mut [(&str, &mut Anim)],
+    local: Option<f32>,
+    requests: &mut Requests,
+) -> bool {
+    let p = pal();
+    let t = local.unwrap_or(0.0);
+    let animated = anims.iter().any(|(_, a)| a.animated());
+    let id = ui.next_auto_id();
+    ui.skip_ahead_auto_ids(1);
+    let resp = ui.interact(row.slot, id, Sense::click());
+    let hovered = resp.hovered();
+    let mut changed = false;
+    if !animated {
+        if row.hovered {
+            icons::paint(
+                ui.painter(),
+                Rect::from_center_size(row.slot.center(), Vec2::splat(14.0)),
+                Icon::Stopwatch,
+                if hovered { p.text } else { p.muted },
             );
-            if key_button.clicked() {
-                if on_key {
-                    anim.remove_key_near(t);
-                } else {
+            let resp = resp.on_hover_text("Animate: add a keyframe at the playhead");
+            if resp.clicked() {
+                for (_, anim) in anims.iter_mut() {
+                    let value = anim.at(t as f64);
                     anim.set_key(t, value);
                 }
                 changed = true;
             }
-            if let Some(index) = anim.key_near(t) {
-                key_button.context_menu(|ui| {
-                    ui.label(
-                        RichText::new("Interpolation to next keyframe")
-                            .size(10.5)
-                            .color(p.muted_dim),
-                    );
-                    for ease in Ease::ALL {
-                        if ui
-                            .selectable_label(anim.keys[index].ease == ease, ease.label())
-                            .clicked()
-                        {
-                            anim.keys[index].ease = ease;
-                            changed = true;
-                            ui.close();
+        }
+        return changed;
+    }
+
+    let on_key = anims.iter().any(|(_, a)| a.key_near(t).is_some());
+    let c = row.slot.center();
+    let r = 5.0;
+    let points = vec![
+        c + vec2(0.0, -r),
+        c + vec2(r, 0.0),
+        c + vec2(0.0, r),
+        c + vec2(-r, 0.0),
+    ];
+    let color = if hovered { p.text } else { p.text_soft };
+    if on_key {
+        ui.painter()
+            .add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
+    } else {
+        ui.painter()
+            .add(egui::Shape::closed_line(points, Stroke::new(1.5, color)));
+    }
+    let tip = if local.is_none() {
+        "Move the playhead over the clip to set keyframes · right-click for more"
+    } else if on_key {
+        "Remove keyframe · right-click for more"
+    } else {
+        "Add keyframe · right-click for more"
+    };
+    let resp = resp.on_hover_text(tip);
+    if resp.clicked() && local.is_some() {
+        for (_, anim) in anims.iter_mut() {
+            if on_key {
+                anim.remove_key_near(t);
+            } else {
+                let value = anim.at(t as f64);
+                anim.set_key(t, value);
+            }
+        }
+        changed = true;
+    }
+    let prev = anims
+        .iter()
+        .filter_map(|(_, a)| a.keys.iter().rev().find(|k| k.t < t - 1e-3).map(|k| k.t))
+        .reduce(f32::max);
+    let next = anims
+        .iter()
+        .filter_map(|(_, a)| a.keys.iter().find(|k| k.t > t + 1e-3).map(|k| k.t))
+        .reduce(f32::min);
+    resp.context_menu(|ui| {
+        if ui
+            .add_enabled(prev.is_some(), egui::Button::new("Previous Keyframe"))
+            .clicked()
+        {
+            requests.seek = prev.map(f64::from);
+            ui.close();
+        }
+        if ui
+            .add_enabled(next.is_some(), egui::Button::new("Next Keyframe"))
+            .clicked()
+        {
+            requests.seek = next.map(f64::from);
+            ui.close();
+        }
+        let current = anims
+            .iter()
+            .find_map(|(_, a)| a.key_near(t).map(|i| a.keys[i].ease));
+        if let Some(current) = current {
+            ui.separator();
+            ui.label(
+                RichText::new("Interpolation to next keyframe")
+                    .size(theme::TEXT_SMALL)
+                    .color(p.muted),
+            );
+            for ease in Ease::ALL {
+                if ui.radio(current == ease, ease.label()).clicked() {
+                    for (_, anim) in anims.iter_mut() {
+                        if let Some(i) = anim.key_near(t) {
+                            anim.keys[i].ease = ease;
                         }
                     }
-                });
-            }
-            ui.add_enabled_ui(next.is_some(), |ui| {
-                if small_button(ui, "▶", "Next keyframe").clicked() {
-                    requests.seek = next.map(f64::from);
+                    changed = true;
+                    ui.close();
                 }
-            });
+            }
+        }
+        ui.separator();
+        if ui.button("Stop Animating").clicked() {
+            for (_, anim) in anims.iter_mut() {
+                anim.value = anim.at(t as f64);
+                anim.keys.clear();
+            }
+            changed = true;
+            ui.close();
         }
     });
-    if local.is_none() && anim.animated() {
-        ui.label(
-            RichText::new("Move the playhead over the clip to set keyframes.")
-                .size(10.5)
-                .color(p.muted_dim),
-        );
-    }
     changed
 }
 
 fn small_button(ui: &mut egui::Ui, text: &str, tip: &str) -> egui::Response {
     let p = pal();
     ui.add(
-        egui::Button::new(RichText::new(text).size(10.0).color(p.text_soft))
+        egui::Button::new(RichText::new(text).size(theme::TEXT_SMALL).color(p.text_soft))
             .fill(p.surface_elevated)
-            .stroke(Stroke::new(1.0, p.border))
-            .corner_radius(CornerRadius::same(2))
-            .min_size(vec2(20.0, 20.0)),
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(theme::RADIUS))
+            .min_size(vec2(22.0, 22.0)),
     )
     .on_hover_text(tip)
 }
@@ -317,61 +473,35 @@ fn color_button_rgb(ui: &mut egui::Ui, color: &mut [u8; 3]) -> bool {
     changed
 }
 
-/// A variable-width chip button.
+/// A variable-width chip button; `active` marks a toggle that is on.
 pub(super) fn chip(ui: &mut egui::Ui, text: &str, active: bool) -> egui::Response {
     let p = pal();
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_string(), FontId::proportional(11.0), p.text);
-    let size = vec2(galley.size().x + 16.0, 22.0);
+    let font = FontId::proportional(theme::TEXT_SMALL);
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font.clone(), p.text);
+    let size = vec2(galley.size().x + 18.0, 24.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let hovered = resp.hovered();
+    let hovered = resp.hovered() && ui.is_enabled();
     let fill = match (active, hovered) {
         (true, true) => p.accent_soft,
         (true, false) => p.accent_tint,
         (false, true) => p.surface_hover,
         (false, false) => p.surface_elevated,
     };
-    ui.painter().rect(
-        rect,
-        CornerRadius::same(crate::theme::RADIUS),
-        fill,
-        Stroke::new(
-            1.0,
-            if active {
-                p.accent.gamma_multiply(0.6)
-            } else {
-                p.border
-            },
-        ),
-        StrokeKind::Inside,
-    );
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(theme::RADIUS), fill);
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
         text,
-        FontId::proportional(11.0),
+        font,
         if active { p.accent_hi } else { p.text_soft },
     );
+    kit::focus_ring(ui, &resp, rect);
     resp
 }
 
 fn seconds_row(ui: &mut egui::Ui, text: &str, value: &mut f32, max: f32) -> bool {
-    let mut changed = false;
-    ui.horizontal(|ui| {
-        field_label(ui, text);
-        changed = ui
-            .add_sized(
-                vec2(ui.available_width(), 22.0),
-                egui::DragValue::new(value)
-                    .range(0.0..=max.max(0.0))
-                    .speed(0.02)
-                    .fixed_decimals(2)
-                    .suffix(" s"),
-            )
-            .changed();
-    });
-    changed
+    slider_row(ui, text, value, 0.0..=max.max(0.0), 0.0, " s", 2)
 }
 
 fn transition_row(
@@ -443,35 +573,43 @@ impl Editor {
         };
         let mut req = Requests::default();
 
-        // Header
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(match (has_video, has_audio) {
-                    (true, true) => format!("V{} · A{}", clip.v_track + 1, clip.a_track + 1),
-                    (true, false) => format!("V{}", clip.v_track + 1),
-                    _ => format!("A{}", clip.a_track + 1),
-                })
-                .size(10.5)
-                .family(theme::bold())
-                .color(p.accent_hi),
+        // Header: the clip's color, name, length and tracks.
+        let tracks = match (has_video, has_audio) {
+            (true, true) => format!("V{} · A{}", clip.v_track + 1, clip.a_track + 1),
+            (true, false) => format!("V{}", clip.v_track + 1),
+            _ => format!("A{}", clip.a_track + 1),
+        };
+        {
+            let (row, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), theme::CONTROL_H), Sense::hover());
+            let painter = ui.painter();
+            let swatch = Rect::from_center_size(pos2(row.left() + 5.0, row.center().y), Vec2::splat(10.0));
+            painter.rect_filled(
+                swatch,
+                CornerRadius::same(2),
+                if has_video { p.clip_video } else { p.clip_audio },
             );
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new(fmt_time(clip.len(), true))
-                        .font(FontId::monospace(11.0))
-                        .color(p.timecode),
-                );
-            });
-        });
-        ui.add(
-            egui::Label::new(
-                RichText::new(&name)
-                    .size(13.0)
-                    .family(theme::bold())
-                    .color(p.text),
-            )
-            .truncate(),
-        );
+            let length = painter.layout_no_wrap(
+                fmt_time(clip.len(), true),
+                FontId::monospace(theme::TEXT_SMALL),
+                p.muted,
+            );
+            let length_x = row.right() - length.size().x;
+            painter.galley(pos2(length_x, row.center().y - length.size().y / 2.0), length, p.muted);
+            let name_left = swatch.right() + 8.0;
+            let title = painter.layout(
+                name.clone(),
+                FontId::new(theme::TEXT_TITLE, theme::bold()),
+                p.text,
+                f32::INFINITY,
+            );
+            painter.with_clip_rect(Rect::from_min_max(
+                pos2(name_left, row.top()),
+                pos2(length_x - 10.0, row.bottom()),
+            ))
+            .galley(pos2(name_left, row.center().y - title.size().y / 2.0), title, p.text);
+        }
+        ui.label(RichText::new(tracks).size(theme::TEXT_SMALL).color(p.muted));
         if locked {
             ui.label(
                 RichText::new(format!(
@@ -490,39 +628,48 @@ impl Editor {
             ui.add_space(6.0);
         }
 
+        // Video and Audio tabs for a clip with both.
+        let tab_key = egui::Id::NULL.with("inspector-media-tab");
+        let mut tab: usize = ui.data(|d| d.get_temp(tab_key)).unwrap_or(0);
+        if has_video && has_audio {
+            ui.add_space(4.0);
+            if kit::tab_strip(ui, "inspector-media", &mut tab, &["Video", "Audio"]) {
+                ui.data_mut(|d| d.insert_temp(tab_key, tab));
+            }
+        }
+        let video_view = has_video && (tab == 0 || !has_audio);
+        let audio_view = has_audio && (tab == 1 || !has_video);
+        // Timing belongs to the whole clip: shown with the picture, or with
+        // the sound when there is no picture.
+        let timing_view = video_view || !has_video;
+        ui.add_space(4.0);
+
         ui.add_enabled_ui(!locked, |ui| {
-            if has_video {
-                ui.horizontal(|ui| {
-                    if chip(ui, "Picture", clip.video_on).on_hover_text("Show this clip's picture").clicked() {
-                        clip.video_on = !clip.video_on;
-                    }
-                    if has_audio
-                        && chip(ui, "Sound", clip.audio_on).on_hover_text("Play this clip's sound").clicked()
-                    {
-                        clip.audio_on = !clip.audio_on;
-                    }
+            if video_view {
+                let (_, _) = prop_row(ui, "Show picture", !clip.video_on, |ui| {
+                    kit::switch(ui, &mut clip.video_on, "Show this clip's picture")
                 });
-                ui.add_space(8.0);
+            }
+            if audio_view && has_video {
+                let (_, _) = prop_row(ui, "Play sound", !clip.audio_on, |ui| {
+                    kit::switch(ui, &mut clip.audio_on, "Play this clip's sound")
+                });
             }
 
             // Placement ------------------------------------------------------
-            let (open, _) = section(ui, "placement", "Placement", false, false);
+            let (open, _) = if timing_view {
+                section(ui, "placement", "Placement", false, false)
+            } else {
+                (false, false)
+            };
             if open {
-                ui.horizontal(|ui| {
-                    field_label(ui, "Start");
-                    let mut ts = clip.timeline_start;
-                    ui.add_sized(
-                        vec2(ui.available_width(), 22.0),
-                        egui::DragValue::new(&mut ts)
-                            .range(0.0..=86_400.0)
-                            .speed(0.05)
-                            .fixed_decimals(2)
-                            .suffix(" s"),
-                    );
-                    if (ts - clip.timeline_start).abs() > 1e-4 {
-                        clip.timeline_start = ts.max(0.0);
-                    }
+                let mut ts = clip.timeline_start;
+                prop_row(ui, "Start", false, |ui| {
+                    kit::value_field(ui, "", &mut ts, 0.05, 0.0..=86_400.0, " s", 2, FIELD_W)
                 });
+                if (ts - clip.timeline_start).abs() > 1e-4 {
+                    clip.timeline_start = ts.max(0.0);
+                }
                 if has_video {
                     ui.horizontal_wrapped(|ui| {
                         field_label(ui, "Video Track");
@@ -552,7 +699,7 @@ impl Editor {
             }
 
             // Motion ---------------------------------------------------------
-            if has_video {
+            if video_view {
             let moved = clip.vfx.has_motion();
             let (open, reset) = section(ui, "motion", "Motion", true, moved);
             if reset {
@@ -565,8 +712,18 @@ impl Editor {
             }
             if open {
                 let (w, h) = self.project_size();
-                anim_row(ui, "Position X", &mut clip.vfx.pos_x, local, -(w as f32 * 2.0)..=w as f32 * 2.0, 1.0, " px", &mut req);
-                anim_row(ui, "Position Y", &mut clip.vfx.pos_y, local, -(h as f32 * 2.0)..=h as f32 * 2.0, 1.0, " px", &mut req);
+                let reach = (w.max(h) as f32) * 2.0;
+                anim_pair_row(
+                    ui,
+                    "Position",
+                    ("X", &mut clip.vfx.pos_x),
+                    ("Y", &mut clip.vfx.pos_y),
+                    local,
+                    -reach..=reach,
+                    1.0,
+                    "",
+                    &mut req,
+                );
                 anim_row(ui, "Scale", &mut clip.vfx.scale, local, 1.0..=1000.0, 0.5, "%", &mut req);
                 anim_row(ui, "Rotation", &mut clip.vfx.rotation, local, -3600.0..=3600.0, 0.5, "°", &mut req);
                 ui.horizontal(|ui| {
@@ -607,8 +764,16 @@ impl Editor {
             if open {
                 anim_row(ui, "Opacity", &mut clip.vfx.opacity, local, 0.0..=100.0, 0.5, "%", &mut req);
                 let max = clip.len() as f32;
-                seconds_row(ui, "Fade In", &mut clip.vfx.fade_in, max);
-                seconds_row(ui, "Fade Out", &mut clip.vfx.fade_out, max);
+                pair_row(
+                    ui,
+                    "Fade in · out",
+                    ("In", &mut clip.vfx.fade_in),
+                    ("Out", &mut clip.vfx.fade_out),
+                    0.0..=max.max(0.0),
+                    0.0,
+                    " s",
+                    1,
+                );
                 ui.add_space(6.0);
             }
 
@@ -619,16 +784,17 @@ impl Editor {
                 clip.vfx.crop = [0.0; 4];
             }
             if open {
-                for (i, name) in ["Left", "Top", "Right", "Bottom"].iter().enumerate() {
-                    slider_row(ui, name, &mut clip.vfx.crop[i], 0.0..=90.0, 0.0, "%", 1);
-                }
+                let [left, top, right, bottom] = &mut clip.vfx.crop;
+                pair_row(ui, "Left · Right", ("L", left), ("R", right), 0.0..=90.0, 0.0, "%", 0);
+                pair_row(ui, "Top · Bottom", ("T", top), ("B", bottom), 0.0..=90.0, 0.0, "%", 0);
                 ui.add_space(6.0);
             }
 
             }
 
             // Speed --------------------------------------------------------------
-            if !is_image {
+            if !timing_view {
+            } else if !is_image {
                 let changed_speed = (clip.speed - 1.0).abs() > 1e-6;
                 let (open, reset) = section(ui, "speed", "Speed & Duration", false, changed_speed);
                 if reset {
@@ -636,17 +802,7 @@ impl Editor {
                 }
                 if open {
                     let mut percent = (clip.speed * 100.0) as f32;
-                    ui.horizontal(|ui| {
-                        field_label(ui, "Speed");
-                        ui.add_sized(
-                            vec2(ui.available_width(), 22.0),
-                            egui::DragValue::new(&mut percent)
-                                .range(5.0..=2000.0)
-                                .speed(1.0)
-                                .fixed_decimals(0)
-                                .suffix("%"),
-                        );
-                    });
+                    slider_row(ui, "Speed", &mut percent, 5.0..=2000.0, 100.0, "%", 0);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
                         for preset in [25.0f32, 50.0, 100.0, 150.0, 200.0, 400.0] {
@@ -669,16 +825,8 @@ impl Editor {
                 let (open, _) = section(ui, "duration", "Duration", true, false);
                 if open {
                     let mut dur = clip.len();
-                    ui.horizontal(|ui| {
-                        field_label(ui, "Duration");
-                        ui.add_sized(
-                            vec2(ui.available_width(), 22.0),
-                            egui::DragValue::new(&mut dur)
-                                .range(MIN_CLIP..=3600.0)
-                                .speed(0.1)
-                                .fixed_decimals(2)
-                                .suffix(" s"),
-                        );
+                    prop_row(ui, "Duration", false, |ui| {
+                        kit::value_field(ui, "", &mut dur, 0.1, MIN_CLIP..=3600.0, " s", 2, FIELD_W)
                     });
                     if (dur - clip.len()).abs() > 1e-4 {
                         clip.start = 0.0;
@@ -687,32 +835,20 @@ impl Editor {
                     ui.add_space(6.0);
                 }
             }
-            if !is_image {
+            if timing_view && !is_image {
                 let (open, _) = section(ui, "trim", "Source In / Out", false, false);
                 if open {
                     let (start_max, end_min) = (clip.end - MIN_CLIP, clip.start + MIN_CLIP);
-                    ui.columns(2, |columns| {
-                        for (column, (text, value, range)) in columns.iter_mut().zip([
-                            ("In Point", &mut clip.start, 0.0..=start_max),
-                            ("Out Point", &mut clip.end, end_min..=source_len),
-                        ]) {
-                            column.label(RichText::new(text).size(11.0).color(p.muted_dim));
-                            column.add_sized(
-                                vec2(column.available_width(), 24.0),
-                                egui::DragValue::new(value)
-                                    .range(range)
-                                    .speed(0.05)
-                                    .fixed_decimals(2)
-                                    .suffix(" s"),
-                            );
-                        }
+                    prop_row(ui, "In · Out", false, |ui| {
+                        kit::value_field(ui, "Out", &mut clip.end, 0.05, end_min..=source_len, " s", 2, PAIR_W);
+                        kit::value_field(ui, "In", &mut clip.start, 0.05, 0.0..=start_max, " s", 2, PAIR_W);
                     });
                     ui.add_space(6.0);
                 }
             }
 
             // Color ----------------------------------------------------------------
-            if has_video {
+            if video_view {
             let graded = !clip.vfx.color.is_neutral() || clip.vfx.color.lut.is_some();
             let (open, reset) = section(ui, "color", "Color", false, graded);
             if reset {
@@ -891,7 +1027,7 @@ impl Editor {
             }
 
             // Audio -------------------------------------------------------------
-            if has_audio {
+            if audio_view {
                 let audio_locked = self.is_audio_track_locked(clip.a_track);
                 let processed = !clip.afx.is_default() || (clip.volume - 1.0).abs() > 1e-3 || clip.muted;
                 let (open, reset) = section(ui, "audio", "Audio", true, processed);
@@ -905,31 +1041,6 @@ impl Editor {
                 }
             }
 
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                let third = (ui.available_width() - 2.0 * ui.spacing().item_spacing.x) / 3.0;
-                if button_sized(ui, Some(Icon::Scissors), "Split", ButtonKind::Secondary, third, 28.0)
-                    .on_hover_text("Split at playhead (S)")
-                    .clicked()
-                {
-                    req.split = true;
-                }
-                if button_sized(ui, Some(Icon::Duplicate), "Duplicate", ButtonKind::Secondary, third, 28.0)
-                    .clicked()
-                {
-                    req.duplicate = true;
-                }
-                if button_sized(ui, Some(Icon::Trash), "Delete", ButtonKind::Danger, third, 28.0)
-                    .on_hover_text("Delete (Del) · Ripple delete (Shift+Del)")
-                    .clicked()
-                {
-                    if ui.input(|i| i.modifiers.shift) {
-                        req.ripple_delete = true;
-                    } else {
-                        req.delete = true;
-                    }
-                }
-            });
         });
 
         self.commit_clip(index, clip, ui.ctx().input(|i| i.pointer.any_down()));
@@ -1088,28 +1199,31 @@ impl Editor {
                 .collect();
         }
         let level = volume.at(local.unwrap_or(0.0) as f64) / 100.0;
-        ui.horizontal(|ui| {
-            let db = if clip.muted || level <= 0.001 {
-                "-∞ dB".to_string()
-            } else {
-                format!("{:+.1} dB", 20.0 * level.log10())
-            };
-            ui.add_sized(
-                vec2(102.0, 18.0),
-                egui::Label::new(
-                    RichText::new(db)
-                        .font(FontId::monospace(11.0))
-                        .color(p.timecode),
-                ),
+        let db = if clip.muted || level <= 0.001 {
+            "-∞ dB".to_string()
+        } else {
+            format!("{:+.1} dB", 20.0 * level.log10())
+        };
+        prop_row(ui, "Mute", clip.muted, |ui| {
+            kit::switch(ui, &mut clip.muted, "Silence this clip");
+            ui.label(
+                RichText::new(db)
+                    .font(FontId::monospace(theme::TEXT_SMALL))
+                    .color(p.muted),
             );
-            if chip(ui, "Mute", clip.muted).clicked() {
-                clip.muted = !clip.muted;
-            }
         });
         slider_row(ui, "Pan", &mut clip.afx.pan, -1.0..=1.0, 0.0, "", 2);
         let max = clip.len() as f32;
-        seconds_row(ui, "Fade In", &mut clip.afx.fade_in, max);
-        seconds_row(ui, "Fade Out", &mut clip.afx.fade_out, max);
+        pair_row(
+            ui,
+            "Fade in · out",
+            ("In", &mut clip.afx.fade_in),
+            ("Out", &mut clip.afx.fade_out),
+            0.0..=max.max(0.0),
+            0.0,
+            " s",
+            1,
+        );
         ui.horizontal(|ui| {
             field_label(ui, "Channels");
             let options: Vec<(Channels, &str)> =

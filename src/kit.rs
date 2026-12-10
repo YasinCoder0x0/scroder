@@ -2,7 +2,7 @@
 //! compact value fields, section headers and panel frames.
 
 use egui::{
-    pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, FontId, Rect, Response,
+    pos2, vec2, Color32, CornerRadius, CursorIcon, FontId, Rect, Response,
     Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 
@@ -127,19 +127,6 @@ pub fn tab_strip(ui: &mut Ui, id: &str, current: &mut usize, labels: &[&str]) ->
         }
     });
     changed
-}
-
-/// A small heading inside a panel, such as "Transform".
-pub fn section(ui: &mut Ui, title: &str) {
-    let p = pal();
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), CONTROL_H), Sense::hover());
-    ui.painter().text(
-        pos2(rect.left(), rect.center().y),
-        Align2::LEFT_CENTER,
-        title,
-        FontId::new(TEXT_SMALL, theme::bold()),
-        p.muted,
-    );
 }
 
 /// A thin upright divider between groups of buttons in a toolbar.
