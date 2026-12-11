@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """Builds Scroder's icon font from the SVG files in resources/icons.
 
-The icons are the ones the FilmCraft editor draws: Lucide icons for general
-actions, and FilmCraft's own drawings (from craft-libs) for the editing tools,
-the transport and the track headers. See resources/icons/README.md for their
+Lucide icons for general actions, and Scroder's own drawings for the
+editing tools, the transport and the track headers, drawn on the same 24 px
+grid with the same 2 px stroke. See resources/icons/README.md for their
 sources and licences.
 
-Every stroke is drawn at 7.29 % of the icon's size, as FilmCraft draws them,
-then turned into filled outlines so the font renders like any other text.
+Strokes are turned into filled outlines so the font renders like any other
+text.
 
 Writes resources/fonts/ScroderIcons.ttf and src/icon_glyphs.rs. Needs the
-fontTools and picosvg packages (pip install fonttools picosvg). Run it from
+fontTools, picosvg and skia-pathops packages (pip install fonttools
+picosvg skia-pathops). Run it from
 anywhere:
 
     python3 scripts/make_icon_font.py
@@ -26,14 +27,16 @@ from fontTools.pens.cu2quPen import Cu2QuPen
 from fontTools.pens.transformPen import TransformPen
 from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.svgLib.path import parse_path
+from fontTools.ttLib.removeOverlaps import removeOverlaps
+from pathops import FillType, Path as SkPath, PathOp, op
 from picosvg.svg import SVG
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ICONS = os.path.join(ROOT, "resources", "icons")
 UPM = 1024
 FIRST = 0xE000
-# FilmCraft's `stroke.icon`: the stroke as a share of the icon's side.
-STROKE = 0.0729
+# The stroke as a share of the icon's side: 2 px on a 24 px grid.
+STROKE = 2 / 24
 
 # (constant, folder, file). Codepoints follow this order: add new icons at
 # the end so existing codepoints never change.
@@ -100,49 +103,64 @@ GLYPHS = [
     ("ZOOM_IN", "lucide", "zoom-in"),
     ("ZOOM_OUT", "lucide", "zoom-out"),
     ("LAYERS", "lucide", "layers"),
-    ("RAZOR", "craft", "razor"),
-    ("SELECTION_ARROW", "craft", "selection-arrow"),
-    ("MARKER", "craft", "marker"),
-    ("TRACK_SELECT_FORWARD", "craft", "track-select-forward"),
-    ("TRACK_SELECT_BACKWARD", "craft", "track-select-backward"),
-    ("RIPPLE_EDIT", "craft", "ripple-edit"),
-    ("ROLLING_EDIT", "craft", "rolling-edit"),
-    ("RATE_STRETCH", "craft", "rate-stretch"),
-    ("SLIP", "craft", "slip"),
-    ("SLIDE", "craft", "slide"),
-    ("GO_TO_IN", "craft", "go-to-in"),
-    ("GO_TO_OUT", "craft", "go-to-out"),
-    ("MARK_IN", "craft", "mark-in"),
-    ("MARK_OUT", "craft", "mark-out"),
-    ("PLAY", "craft", "play-filled"),
-    ("PAUSE", "craft", "pause-filled"),
-    ("STEP_BACK", "craft", "step-back-filled"),
-    ("STEP_FORWARD", "craft", "step-forward-filled"),
-    ("CIRCLE_FILLED", "craft", "circle-filled"),
-    ("STOP", "craft", "stop-filled"),
-    ("TRACK_SYNC_LOCK", "craft", "track-sync-lock"),
-    ("TRACK_LOCK_OPEN", "craft", "track-lock-open"),
-    ("TRACK_MIC", "craft", "track-mic"),
-    ("TRACK_KEYFRAMES", "craft", "track-keyframes"),
-    ("FX", "craft", "fx"),
-    ("FX_BOX", "craft", "fx-box"),
-    ("KEY", "craft", "key-linear"),
-    ("KEY_FILLED", "craft", "key-linear-filled"),
-    ("KEY_PREVIOUS", "craft", "key-previous"),
-    ("KEY_NEXT", "craft", "key-next"),
-    ("LIFT_CLIP", "craft", "lift-clip"),
-    ("EXTRACT_CLIP", "craft", "extract-clip"),
-    ("INSERT_CLIP", "craft", "insert-clip"),
-    ("OVERWRITE_CLIP", "craft", "overwrite-clip"),
-    ("SYNC_LOCK", "craft", "sync-lock"),
-    ("PREVIOUS_EDIT", "craft", "previous-edit"),
-    ("NEXT_EDIT", "craft", "next-edit"),
-    ("PLAY_IN_TO_OUT", "craft", "play-in-to-out"),
-    ("FILM_AUDIO", "craft", "film-audio"),
+    ("RAZOR", "scroder", "split"),
+    ("SELECTION_ARROW", "scroder", "pointer"),
+    ("MARKER", "scroder", "flag"),
+    ("TRACK_SELECT_FORWARD", "scroder", "select-right"),
+    ("TRACK_SELECT_BACKWARD", "scroder", "select-left"),
+    ("RIPPLE_EDIT", "scroder", "ripple"),
+    ("ROLLING_EDIT", "scroder", "roll"),
+    ("RATE_STRETCH", "scroder", "stretch"),
+    ("SLIP", "scroder", "slip"),
+    ("SLIDE", "scroder", "slide"),
+    ("GO_TO_IN", "scroder", "to-in"),
+    ("GO_TO_OUT", "scroder", "to-out"),
+    ("MARK_IN", "scroder", "in"),
+    ("MARK_OUT", "scroder", "out"),
+    ("PLAY", "scroder", "play"),
+    ("PAUSE", "scroder", "pause"),
+    ("STEP_BACK", "scroder", "step-back"),
+    ("STEP_FORWARD", "scroder", "step-forward"),
+    ("RECORD", "scroder", "dot"),
+    ("STOP", "scroder", "stop"),
+    ("TRACK_SYNC_LOCK", "scroder", "track-linked"),
+    ("TRACK_LOCK_OPEN", "scroder", "track-open"),
+    ("TRACK_MIC", "scroder", "track-voice"),
+    ("TRACK_KEYFRAMES", "scroder", "track-keys"),
+    ("FX", "scroder", "wand"),
+    ("FX_BOX", "scroder", "wand-box"),
+    ("KEY", "scroder", "key"),
+    ("KEY_FILLED", "scroder", "key-filled"),
+    ("KEY_PREVIOUS", "scroder", "key-previous"),
+    ("KEY_NEXT", "scroder", "key-next"),
+    ("LIFT_CLIP", "scroder", "lift"),
+    ("EXTRACT_CLIP", "scroder", "extract"),
+    ("INSERT_CLIP", "scroder", "insert"),
+    ("OVERWRITE_CLIP", "scroder", "overwrite"),
+    ("SYNC_LOCK", "scroder", "sync"),
+    ("PREVIOUS_EDIT", "scroder", "previous-cut"),
+    ("NEXT_EDIT", "scroder", "next-cut"),
+    ("PLAY_IN_TO_OUT", "scroder", "play-range"),
+    ("FILM_AUDIO", "scroder", "clip-sound"),
+    ("MIC_OFF", "lucide", "mic-off"),
+    ("VIDEO", "lucide", "video"),
+    ("VIDEO_OFF", "lucide", "video-off"),
+    ("ROTATE_CCW", "lucide", "rotate-ccw"),
+    ("CIRCLE_CHECK", "lucide", "circle-check"),
 ]
 
+# Icons whose weight is not in the middle of their ink box, moved (right
+# and down, in 24 px grid units) so they look centred: triangles toward
+# their point, the arrow cursor away from its heavy tip.
+OPTICAL_SHIFT = {
+    "play": (1.0, 0.0),
+    "key-next": (0.5, 0.0),
+    "key-previous": (-0.5, 0.0),
+    "pointer": (0.6, 0.3),
+}
+
 # Each folder's drawn stroke width, in its view box's units.
-BASE_STROKE = {"lucide": 2.0, "craft": 16.0}
+BASE_STROKE = {"lucide": 2.0, "scroder": 2.0}
 
 
 def restroke(text: str, folder: str, view: float) -> str:
@@ -163,13 +181,31 @@ def glyph(folder: str, name: str):
     view = float(re.search(r'viewBox="0 0 ([0-9.]+)', text).group(1))
     text = restroke(text, folder, view)
     pico = SVG.fromstring(text).topicosvg()
+    # Join the shapes (strokes turned into outlines, and fills) into one
+    # outline, each shape filled by its own rule first, so a fill and the
+    # stroke around it cannot cancel out where they overlap.
+    ink = None
+    for shape in pico.shapes():
+        part = SkPath()
+        parse_path(shape.d, part.getPen())
+        if getattr(shape, "fill_rule", "nonzero") == "evenodd":
+            part.fillType = FillType.EVEN_ODD
+        part.simplify()
+        ink = part if ink is None else op(ink, part, PathOp.UNION)
     tt = TTGlyphPen(None)
+    if ink is None:
+        return tt.glyph()
     pen = Cu2QuPen(tt, max_err=1.0, reverse_direction=False)
     k = UPM / view
+    # Centre the drawing's ink in the em box, so every icon sits in the
+    # middle of whatever holds it. Some shapes look off centre when their
+    # box is centred, so they move a little (see OPTICAL_SHIFT).
+    x0, y0, x1, y1 = ink.bounds
+    sx, sy = OPTICAL_SHIFT.get(name, (0.0, 0.0))
+    dx = view / 2 - (x0 + x1) / 2 + sx * view / 24
+    dy = view / 2 - (y0 + y1) / 2 + sy * view / 24
     # SVG's y axis points down; a font's points up.
-    flip = TransformPen(pen, (k, 0, 0, -k, 0, UPM))
-    for shape in pico.shapes():
-        parse_path(shape.d, flip)
+    ink.draw(TransformPen(pen, (k, 0, 0, -k, dx * k, UPM - dy * k)))
     return tt.glyph()
 
 
@@ -185,7 +221,16 @@ def main() -> None:
     fb.setupGlyphOrder(order)
     fb.setupCharacterMap(cmap)
     fb.setupGlyf(glyphs)
-    fb.setupHorizontalMetrics({g: (UPM, 0) for g in order})
+    # Each glyph's left side bearing must be where its drawing starts: text
+    # renderers place the outline by it, and a bearing of 0 on an icon that
+    # starts further right moves the icon off centre by that much.
+    glyf = fb.font["glyf"]
+    bearings = {}
+    for name in order:
+        g = glyf[name]
+        g.recalcBounds(glyf)
+        bearings[name] = (UPM, g.xMin if g.numberOfContours else 0)
+    fb.setupHorizontalMetrics(bearings)
     # The em box is the line: ascent the whole em, no descent or gap, so an
     # icon laid out as text fills exactly its font size.
     fb.setupHorizontalHeader(ascent=UPM, descent=0, lineGap=0)
@@ -201,6 +246,15 @@ def main() -> None:
     )
     fb.setupPost()
     fb.font["head"].flags |= 1 << 3
+    # A stroke and a fill that overlap would cancel out where they meet in
+    # renderers that add up coverage, leaving holes: merge them into one
+    # outline.
+    removeOverlaps(fb.font)
+    glyf, hmtx = fb.font["glyf"], fb.font["hmtx"]
+    for name in order:
+        g = glyf[name]
+        g.recalcBounds(glyf)
+        hmtx[name] = (UPM, getattr(g, "xMin", 0) if g.numberOfContours else 0)
     fb.save(os.path.join(ROOT, "resources", "fonts", "ScroderIcons.ttf"))
 
     lines = [

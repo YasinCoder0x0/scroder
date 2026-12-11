@@ -9,6 +9,7 @@ use std::process::{Command, Stdio};
 use anyhow::{anyhow, bail, Context as _, Result};
 
 use super::{decode_image, ffmpeg, PreparedVideo, VideoInput};
+use crate::track::{InputSample, KeyId};
 use crate::media::{
     Capabilities, CaptureTarget, DisplaySource, MissingDependency, PreviewFrame, RecordingOptions,
     Region, WindowSource,
@@ -627,4 +628,172 @@ pub fn grab(target: &CaptureTarget) -> Result<PreviewFrame> {
     let frame = decode_image(&temp, display.width, display.height);
     let _ = std::fs::remove_file(&temp);
     frame
+}
+
+// ---------------------------------------------------------------------------
+// Input while recording (see `track.rs`)
+// ---------------------------------------------------------------------------
+
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGEventCreate(source: CFTypeRef) -> CFTypeRef;
+    fn CGEventGetLocation(event: CFTypeRef) -> CGPoint;
+    fn CGEventSourceButtonState(state: i32, button: u32) -> u8;
+    fn CGEventSourceKeyState(state: i32, key: u16) -> u8;
+    fn CGEventSourceFlagsState(state: i32) -> u64;
+    fn CGPreflightListenEventAccess() -> u8;
+    fn CGRequestListenEventAccess() -> u8;
+}
+
+/// kCGEventSourceStateCombinedSessionState.
+const SESSION_STATE: i32 = 0;
+const FLAG_SHIFT: u64 = 1 << 17;
+const FLAG_CONTROL: u64 = 1 << 18;
+const FLAG_OPTION: u64 = 1 << 19;
+const FLAG_COMMAND: u64 = 1 << 20;
+
+/// Reads the pointer, the buttons and the keys while recording. The
+/// position and buttons need no permission; the keys need Input Monitoring,
+/// asked for once, and are left out without it.
+pub struct InputPoller {
+    displays: Vec<DisplaySource>,
+    keys: bool,
+}
+
+impl InputPoller {
+    pub fn available() -> bool {
+        true
+    }
+
+    pub fn new() -> Option<Self> {
+        let keys = unsafe { CGPreflightListenEventAccess() != 0 || CGRequestListenEventAccess() != 0 };
+        Some(Self {
+            displays: list_displays(),
+            keys,
+        })
+    }
+
+    /// Points to the pixels Scroder records: each display's points times its
+    /// scale, as `DisplaySource` places them.
+    fn to_pixels(&self, x: f64, y: f64) -> (i32, i32) {
+        let scale = self
+            .displays
+            .iter()
+            .find(|d| {
+                let (dx, dy) = d.logical_position();
+                let (w, h) = d.logical_size();
+                x >= dx as f64 && x < (dx + w) as f64 && y >= dy as f64 && y < (dy + h) as f64
+            })
+            .map(|d| d.scale as f64)
+            .unwrap_or(1.0);
+        ((x * scale).round() as i32, (y * scale).round() as i32)
+    }
+
+    pub fn sample(&mut self) -> InputSample {
+        let mut sample = InputSample::default();
+        unsafe {
+            let event = CGEventCreate(std::ptr::null());
+            if !event.is_null() {
+                let p = CGEventGetLocation(event);
+                CFRelease(event);
+                sample.cursor = Some(self.to_pixels(p.x, p.y));
+                sample.visible = true;
+            }
+            for button in 0..3u32 {
+                if CGEventSourceButtonState(SESSION_STATE, button) != 0 {
+                    // Left 0, right 1, middle 2.
+                    sample.buttons |= 1 << button;
+                }
+            }
+            let flags = CGEventSourceFlagsState(SESSION_STATE);
+            for (flag, key) in [
+                (FLAG_CONTROL, KeyId::Ctrl),
+                (FLAG_OPTION, KeyId::Alt),
+                (FLAG_SHIFT, KeyId::Shift),
+                (FLAG_COMMAND, KeyId::Meta),
+            ] {
+                if flags & flag != 0 {
+                    sample.keys.push(key);
+                }
+            }
+            if self.keys {
+                for code in 0..0x80u16 {
+                    if let Some(key) = key_id(code) {
+                        if CGEventSourceKeyState(SESSION_STATE, code) != 0
+                            && !sample.keys.contains(&key)
+                        {
+                            sample.keys.push(key);
+                        }
+                    }
+                }
+            }
+        }
+        sample
+    }
+
+    /// The app of the frontmost window.
+    pub fn foreground_app(&mut self) -> Option<String> {
+        window_infos(ON_SCREEN_ONLY | EXCLUDE_DESKTOP, 0)
+            .into_iter()
+            .map(|w| w.app)
+            .find(|app| !app.is_empty())
+            .filter(|app| !app.eq_ignore_ascii_case("Scroder"))
+    }
+
+    /// Where a window is on the screen, in pixels.
+    pub fn window_area(&mut self, id: u64) -> Option<(i32, i32, u32, u32)> {
+        let info = window_infos(INCLUDING_WINDOW, id as u32)
+            .into_iter()
+            .find(|w| w.id as u64 == id)?;
+        let b = info.bounds;
+        let (x0, y0) = self.to_pixels(b.origin.x, b.origin.y);
+        let (x1, y1) = self.to_pixels(
+            b.origin.x + b.size.width - 0.5,
+            b.origin.y + b.size.height - 0.5,
+        );
+        let (w, h) = ((x1 - x0).max(0) as u32, (y1 - y0).max(0) as u32);
+        (w > 0 && h > 0).then_some((x0, y0, w, h))
+    }
+}
+
+/// Mac virtual key codes (ANSI layout).
+fn key_id(code: u16) -> Option<KeyId> {
+    const CHARS: &[(u16, char)] = &[
+        (0x00, 'A'), (0x01, 'S'), (0x02, 'D'), (0x03, 'F'), (0x04, 'H'), (0x05, 'G'),
+        (0x06, 'Z'), (0x07, 'X'), (0x08, 'C'), (0x09, 'V'), (0x0B, 'B'), (0x0C, 'Q'),
+        (0x0D, 'W'), (0x0E, 'E'), (0x0F, 'R'), (0x10, 'Y'), (0x11, 'T'), (0x12, '1'),
+        (0x13, '2'), (0x14, '3'), (0x15, '4'), (0x16, '6'), (0x17, '5'), (0x18, '='),
+        (0x19, '9'), (0x1A, '7'), (0x1B, '-'), (0x1C, '8'), (0x1D, '0'), (0x1E, ']'),
+        (0x1F, 'O'), (0x20, 'U'), (0x21, '['), (0x22, 'I'), (0x23, 'P'), (0x25, 'L'),
+        (0x26, 'J'), (0x27, '\''), (0x28, 'K'), (0x29, ';'), (0x2A, '\\'), (0x2B, ','),
+        (0x2C, '/'), (0x2D, 'N'), (0x2E, 'M'), (0x2F, '.'), (0x32, '`'),
+    ];
+    const FUNCTION: &[(u16, u8)] = &[
+        (0x7A, 1), (0x78, 2), (0x63, 3), (0x76, 4), (0x60, 5), (0x61, 6), (0x62, 7),
+        (0x64, 8), (0x65, 9), (0x6D, 10), (0x67, 11), (0x6F, 12), (0x69, 13), (0x6B, 14),
+        (0x71, 15), (0x6A, 16), (0x40, 17), (0x4F, 18), (0x50, 19), (0x5A, 20),
+    ];
+    if let Some(&(_, c)) = CHARS.iter().find(|(k, _)| *k == code) {
+        return Some(KeyId::Char(c));
+    }
+    if let Some(&(_, n)) = FUNCTION.iter().find(|(k, _)| *k == code) {
+        return Some(KeyId::Function(n));
+    }
+    Some(match code {
+        0x24 | 0x4C => KeyId::Named("↩"),
+        0x30 => KeyId::Named("⇥"),
+        0x31 => KeyId::Named("Space"),
+        0x33 => KeyId::Named("Backspace"),
+        0x35 => KeyId::Named("Esc"),
+        0x73 => KeyId::Named("Home"),
+        0x74 => KeyId::Named("Page Up"),
+        0x75 => KeyId::Named("⌦"),
+        0x77 => KeyId::Named("End"),
+        0x79 => KeyId::Named("Page Down"),
+        0x7B => KeyId::Named("←"),
+        0x7C => KeyId::Named("→"),
+        0x7D => KeyId::Named("↓"),
+        0x7E => KeyId::Named("↑"),
+        _ => return None,
+    })
 }

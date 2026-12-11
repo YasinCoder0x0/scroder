@@ -342,7 +342,11 @@ pub struct RecordingOptions {
     pub codec: Codec,
     pub system_audio: bool,
     pub microphone: bool,
+    /// The backend draws the system cursor into the picture.
     pub capture_cursor: bool,
+    /// The cursor is left out of the picture and recorded on its own, for
+    /// the editor to draw (see `track.rs`).
+    pub cursor_editable: bool,
     pub region: Option<Region>,
     pub aspect_ratio: AspectRatio,
     pub aspect_crop: bool,
@@ -363,12 +367,65 @@ impl RecordingOptions {
             system_audio: true,
             microphone: false,
             capture_cursor: true,
+            cursor_editable: false,
             region: None,
             aspect_ratio: AspectRatio::Auto,
             aspect_crop: true,
             webcam: None,
         }
     }
+
+    /// Where the recorded picture comes from and where it lands in the video,
+    /// for a target of `tw` × `th` pixels, as the backends crop and pad it.
+    pub fn video_layout(&self, tw: u32, th: u32) -> VideoLayout {
+        let full = Region { x: 0, y: 0, width: tw & !1, height: th & !1 };
+        let mut layout = VideoLayout { source: full, video: (full.width, full.height), offset: (0, 0) };
+        let ratio = self.aspect_ratio.ratio();
+        if let Some(region) = self.region.and_then(|r| r.normalized(tw, th)) {
+            layout.source = region;
+            layout.video = (region.width, region.height);
+            // Windows applies the aspect ratio only to whole targets.
+            if cfg!(windows) {
+                return layout;
+            }
+        }
+        let Some((rw, rh)) = ratio else {
+            return layout;
+        };
+        let (sw, sh) = (layout.source.width, layout.source.height);
+        if self.aspect_crop {
+            if let Some(crop) = Region::centered_aspect(sw, sh, rw, rh) {
+                layout.source = Region {
+                    x: layout.source.x + crop.x,
+                    y: layout.source.y + crop.y,
+                    width: crop.width,
+                    height: crop.height,
+                };
+                layout.video = (crop.width, crop.height);
+            }
+        } else if !cfg!(windows) {
+            let (w, h) = if sw as u64 * rh as u64 > sh as u64 * rw as u64 {
+                (sw, (sw as u64 * rh as u64 / rw as u64) as u32)
+            } else {
+                ((sh as u64 * rw as u64 / rh as u64) as u32, sh)
+            };
+            let (w, h) = (w.max(sw) & !1, h.max(sh) & !1);
+            layout.offset = ((w - sw.min(w)) / 2, (h - sh.min(h)) / 2);
+            layout.video = (w, h);
+        }
+        layout
+    }
+}
+
+/// See [`RecordingOptions::video_layout`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoLayout {
+    /// The recorded part of the target, in its pixels.
+    pub source: Region,
+    /// The video's frame size.
+    pub video: (u32, u32),
+    /// Where `source` sits in the frame (black bars around it).
+    pub offset: (u32, u32),
 }
 
 /// A single captured frame used for the region picker preview.

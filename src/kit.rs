@@ -87,7 +87,7 @@ pub fn icon_button_sized(
     response.on_hover_text(tooltip)
 }
 
-/// A row of text tabs, as FilmCraft's panels head their pages: each label
+/// A row of text tabs heading a panel's pages: each label
 /// at its own width, the shown one in the text color and underlined, the
 /// others muted. Returns true when the choice changed.
 pub fn tab_strip(ui: &mut Ui, id: &str, current: &mut usize, labels: &[&str]) -> bool {
@@ -142,7 +142,7 @@ pub fn text_tab(ui: &mut Ui, id: egui::Id, label: &str, selected: bool, size: f3
 /// Height of a panel's title row.
 pub const PANEL_HEAD: f32 = 30.0;
 
-/// A panel's title row in `rect`, as FilmCraft heads its panels: the name
+/// A panel's title row in `rect`: the name
 /// underlined in the text color, then the panel menu's glyph. Returns the
 /// glyph's response, to open the panel menu from.
 pub fn panel_heading(ui: &mut Ui, rect: Rect, title: &str) -> Response {
@@ -187,7 +187,7 @@ pub fn value_field<N: egui::emath::Numeric>(
 ) -> Response {
     let p = pal();
     ui.scope(|ui| {
-        // FilmCraft writes a property's value in blue on the panel itself,
+        // A property's value is written in the accent on the panel itself,
         // with a fill only under the pointer or while it is edited.
         if ui.is_enabled() {
             ui.visuals_mut().override_text_color = Some(p.accent_hi);

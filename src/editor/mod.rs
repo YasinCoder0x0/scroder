@@ -1,4 +1,5 @@
-//! A lightweight, non-destructive NLE video editor modeled after Adobe Premiere Pro.
+//! Scroder's editor: a non-destructive video editor that knows how a
+//! screen recording was made.
 //!
 //! Docked 4-panel workspace: Project (media bin), Program Monitor (preview +
 //! timecode + transport), Effect Controls (trim, volume, actions), and Timeline
@@ -15,6 +16,9 @@ mod media;
 mod player;
 pub mod render;
 mod scopes;
+mod screen;
+mod simple;
+mod smart;
 mod title;
 mod workspace;
 
@@ -22,6 +26,7 @@ pub use self::workspace::cmd;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::time::Instant;
 
 use egui::{
@@ -34,6 +39,7 @@ use self::fx::{AudioFx, Transition, VideoFx};
 use self::media::MediaInfo;
 use self::player::{AudioPreview, FrameRequest, FrameWorker, VideoStream, PREVIEW_FPS};
 use self::render::{RenderClip, Request};
+use self::screen::{ScreenClip, ScreenFx};
 use self::title::Generated;
 use crate::gui::{
     button_sized, command_box, file_name, info_note, keycap, segmented,
@@ -42,6 +48,7 @@ use crate::gui::{
 use crate::icons::{self, Icon};
 use crate::media::AspectRatio;
 use crate::theme::{self, pal};
+use crate::track::EventLog;
 use crate::kit;
 use crate::util;
 
@@ -53,6 +60,8 @@ const HEADER_W: f32 = 164.0;
 const RULER_H: f32 = 52.0;
 const VIDEO_H: f32 = 66.0;
 const CLIP_HEAD_H: f32 = 17.0;
+/// Height of the zoom blocks along a screen recording's clip.
+const ZOOM_BAND_H: f32 = 15.0;
 const LANE_GAP: f32 = 1.0;
 const PREVIEW_BOX: (u32, u32) = (1280, 720);
 
@@ -165,6 +174,8 @@ struct ProjectClip {
     transition_in: Option<Transition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     transition_out: Option<Transition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    screen: Option<ScreenFx>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -267,6 +278,10 @@ struct Source {
     /// Titles and color mattes, drawn by Scroder at the sequence size.
     generated: Option<Generated>,
     generated_size: (u32, u32),
+    /// What happened on screen while it was recorded, and the effects a
+    /// clip of it gets until they are edited.
+    events: Option<Arc<EventLog>>,
+    auto_screen: Option<ScreenFx>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -290,6 +305,8 @@ struct Clip {
     afx: AudioFx,
     transition_in: Option<Transition>,
     transition_out: Option<Transition>,
+    /// Screen effects once edited; until then the source's automatic ones.
+    screen: Option<ScreenFx>,
 }
 
 impl Clip {
@@ -311,6 +328,7 @@ impl Clip {
             afx: AudioFx::default(),
             transition_in: None,
             transition_out: None,
+            screen: None,
         }
     }
 
@@ -333,6 +351,7 @@ enum Loaded {
     Info(usize, Result<MediaInfo, String>),
     Thumbs(usize, Vec<(f64, egui::ColorImage)>),
     Wave(usize, Vec<f32>),
+    Events(usize, Arc<EventLog>),
 }
 
 struct Playing {
@@ -449,6 +468,15 @@ enum Drag {
         is_audio_drag: bool,
     },
     Playhead,
+    /// A zoom block of a screen recording: moved (part 0) or one of its
+    /// ends (1 start, 2 end), in source seconds.
+    Zoom {
+        id: u64,
+        index: usize,
+        part: u8,
+        anchor_t: f64,
+        orig: (f64, f64),
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -498,6 +526,8 @@ pub struct Editor {
     clips: Vec<Clip>,
     next_id: u64,
     selected: Option<u64>,
+    /// The zoom chosen on the selected clip.
+    selected_zoom: Option<usize>,
     playhead: f64,
     playing: Option<Playing>,
     undo: Vec<Vec<Clip>>,
@@ -581,6 +611,7 @@ impl Editor {
             clips: Vec::new(),
             next_id: 1,
             selected: None,
+            selected_zoom: None,
             playhead: 0.0,
             playing: None,
             undo: Vec::new(),
@@ -746,6 +777,7 @@ impl Editor {
                     afx: c.afx.clone(),
                     transition_in: c.transition_in,
                     transition_out: c.transition_out,
+                    screen: c.screen.clone(),
                 })
                 .collect(),
         }
@@ -811,6 +843,7 @@ impl Editor {
                     afx: c.afx,
                     transition_in: c.transition_in,
                     transition_out: c.transition_out,
+                    screen: c.screen,
                     ..Clip::new(self.next_id, c.source, c.start, c.end, ts)
                 }
             })
@@ -1044,6 +1077,8 @@ impl Editor {
             add_when_ready: add,
             generated: None,
             generated_size: (0, 0),
+            events: None,
+            auto_screen: None,
         });
 
         let tx = self.loader_tx.clone();
@@ -1053,6 +1088,10 @@ impl Editor {
             .spawn(move || {
                 let info = media::probe(&path).map_err(|e| format!("{e:#}"));
                 let ok = info.clone().ok();
+                // Before the info, so a clip added then gets its effects.
+                if let Some(log) = EventLog::load(&path) {
+                    let _ = tx.send(Loaded::Events(index, Arc::new(log)));
+                }
                 let _ = tx.send(Loaded::Info(index, info));
                 ctx.request_repaint();
                 let Some(info) = ok else {
@@ -1093,6 +1132,8 @@ impl Editor {
             add_when_ready: false,
             generated: Some(generated),
             generated_size: (0, 0),
+            events: None,
+            auto_screen: None,
         });
         self.render_generated(index);
         index
@@ -1254,6 +1295,11 @@ impl Editor {
                         .collect();
                 }
                 Loaded::Wave(index, wave) => self.sources[index].wave = wave,
+                Loaded::Events(index, log) => {
+                    let source = &mut self.sources[index];
+                    source.auto_screen = Some(ScreenFx::auto(&log));
+                    source.events = Some(log);
+                }
             }
         }
     }
@@ -1708,6 +1754,7 @@ impl Editor {
                 c.transition_out = None;
             }),
             ClipMenu::EnhanceVoice => edit(self, &|c| c.afx.enhance_voice()),
+            ClipMenu::RemovePauses => self.remove_pauses(),
             ClipMenu::ToggleMute => edit(self, &|c| c.muted = !c.muted),
             ClipMenu::TogglePicture => edit(self, &|c| c.video_on = !c.video_on),
             ClipMenu::ResetEffects => edit(self, &|c| {
@@ -1936,6 +1983,12 @@ impl Editor {
                     afx: c.afx.clone(),
                     transition_in: c.transition_in,
                     transition_out: c.transition_out,
+                    screen: self.clip_screen(c).map(|fx| {
+                        Arc::new(ScreenClip {
+                            fx,
+                            events: source.events.clone(),
+                        })
+                    }),
                 })
             })
             .collect();
@@ -1946,6 +1999,52 @@ impl Editor {
             fill: self.scale_mode == ScaleMode::Fill,
             captions: self.caption_overlay(),
         }
+    }
+
+    /// The clip whose Screen controls are showing and its chosen zoom,
+    /// when the zoom stays on one place.
+    fn zoom_focus_target(&self, ctx: &egui::Context) -> Option<(usize, usize)> {
+        let index = if self.layout.simple {
+            self.simple_target()?
+        } else {
+            if !inspector::screen_tab_open(ctx) {
+                return None;
+            }
+            self.index_of(self.selected?)?
+        };
+        let zi = self.selected_zoom?;
+        let fx = self.clip_screen(&self.clips[index])?;
+        fx.zooms.get(zi).filter(|z| !z.follow)?;
+        Some((index, zi))
+    }
+
+    /// Moves zoom `zi` of clip `index` to what was clicked at `n` (a share
+    /// of the Program monitor's picture).
+    fn set_zoom_focus(&mut self, index: usize, zi: usize, n: (f64, f64)) {
+        let clip = &self.clips[index];
+        let Some(mut fx) = self.clip_screen(clip) else {
+            return;
+        };
+        let t = clip.source_time(self.playhead);
+        let Some(z) = fx.zooms.get_mut(zi) else {
+            return;
+        };
+        // The picture may be zoomed in already: look through the camera.
+        let factor = screen::zoom_factor(std::slice::from_ref(z), t);
+        let (cx, cy) = if factor > 1.001 { (z.x as f64, z.y as f64) } else { (0.5, 0.5) };
+        z.x = (cx + (n.0 - 0.5) / factor).clamp(0.0, 1.0) as f32;
+        z.y = (cy + (n.1 - 0.5) / factor).clamp(0.0, 1.0) as f32;
+        self.push_undo();
+        self.clips[index].screen = Some(fx);
+        self.after_edit();
+    }
+
+    /// The screen effects of `clip`: its own once edited, otherwise its
+    /// source's automatic ones.
+    fn clip_screen(&self, clip: &Clip) -> Option<ScreenFx> {
+        clip.screen
+            .clone()
+            .or_else(|| self.sources.get(clip.source)?.auto_screen.clone())
     }
 
     /// Program monitor frame size for the current playback quality.
@@ -2385,7 +2484,7 @@ impl Editor {
     }
 
     // -----------------------------------------------------------------
-    // Docked Premiere Pro 4-Quadrant Editing Workspace
+    // The docked workspace: media, Program monitor, Inspector, timeline
     // -----------------------------------------------------------------
 
     /// Applies `SCRODER_UI_SNAPSHOT_EDITOR` once the media has loaded
@@ -2579,8 +2678,7 @@ impl Editor {
             return;
         }
 
-        // The media list, as FilmCraft's Project panel lists its items: the
-        // project and its count, a search field, columns, and a footer.
+        // The media list: the project and its count, a search field, columns, and a footer.
         let full = ui.available_rect_before_wrap();
         ui.allocate_rect(full, Sense::hover());
         let inner = full.shrink2(vec2(8.0, 0.0));
@@ -2765,7 +2863,7 @@ impl Editor {
             }
         }
 
-        // Footer: import and new items, at the right as FilmCraft's.
+        // Footer: import and new items, at the right.
         ui.painter().line_segment([footer.left_top(), footer.right_top()], Stroke::new(1.0, p.border_soft));
         let mut foot = ui.new_child(
             egui::UiBuilder::new()
@@ -2798,7 +2896,7 @@ impl Editor {
     // Panel 2: Program Monitor + Transport
     // -----------------------------------------------------------------
 
-    /// The Program monitor, as FilmCraft lays it out: its title, the
+    /// The Program monitor: its title, the
     /// picture, a row with the time, the framing and quality and the length,
     /// a scrub bar with In, Out and the markers, and the transport.
     fn program_panel(&mut self, ui: &mut egui::Ui) {
@@ -2899,8 +2997,20 @@ impl Editor {
             let mut spin_ui = ui.new_child(egui::UiBuilder::new().max_rect(spin_rect));
             spin_ui.add(crate::theme::spinner(24.0, p.accent_hi));
         }
+        // With a zoom chosen in the Screen tab, a click on the picture puts
+        // the zoom there; otherwise it plays and pauses.
+        let focusing = self.zoom_focus_target(ui.ctx());
+        if focusing.is_some() && stage_resp.hovered() && self.playing.is_none() {
+            ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+        }
         if stage_resp.clicked() && !self.clips.is_empty() {
-            self.toggle_play();
+            match (focusing, stage_resp.interact_pointer_pos()) {
+                (Some((index, zi)), Some(pos)) if self.playing.is_none() => {
+                    let n = (pos - canvas_rect.min) / canvas_rect.size();
+                    self.set_zoom_focus(index, zi, (n.x as f64, n.y as f64));
+                }
+                _ => self.toggle_play(),
+            }
         }
 
         let enabled = !self.clips.is_empty();
@@ -3149,7 +3259,7 @@ impl Editor {
 
     fn inspector_panel(&mut self, ui: &mut egui::Ui) {
         let p = pal();
-        // The panel's pages, as FilmCraft tabs its upper-left panel.
+        // The panel's pages.
         const TABS: [(InspectorTab, &str); 4] = [
             (InspectorTab::EffectControls, "Effect Controls"),
             (InspectorTab::Source, "Source"),
@@ -3626,7 +3736,7 @@ impl Editor {
     // Panel 4: Timeline (Tools Dock + Track Headers + V1/A1 + Playhead)
     // -----------------------------------------------------------------
 
-    /// The Timeline panel, as FilmCraft lays it out: its title and menu,
+    /// The Timeline panel: its title and menu,
     /// the tools down the left, the tracks, and the zoom bar along the
     /// bottom.
     fn timeline_panel(&mut self, ui: &mut egui::Ui) {
@@ -3636,8 +3746,7 @@ impl Editor {
         let head = Rect::from_min_size(full.min, vec2(full.width(), kit::PANEL_HEAD));
         let menu = kit::panel_heading(ui, head, "Timeline");
         egui::Popup::menu(&menu).show(|ui| self.timeline_menu(ui));
-        // The sequence's name, after the title, as FilmCraft tabs its
-        // sequences.
+        // The sequence's name, after the title.
         let name = ui.painter().layout_no_wrap(
             self.project_name(),
             FontId::proportional(theme::TEXT_SMALL),
@@ -3709,6 +3818,21 @@ impl Editor {
             self.delete_selected();
         }
         ui.separator();
+        if ui
+            .add_enabled(selected, egui::Button::new("Remove Pauses in Clip"))
+            .on_hover_text("Cut out the quiet moments longer than 0.7 s")
+            .clicked()
+        {
+            self.remove_pauses();
+        }
+        if ui
+            .add_enabled(has_clips, egui::Button::new("Chapters from Programs"))
+            .on_hover_text("A marker wherever the recording moved to another program")
+            .clicked()
+        {
+            self.markers_from_apps();
+        }
+        ui.separator();
         if ui.add(egui::Button::new("Zoom In").shortcut_text("+")).clicked() {
             self.zoom_by(1.25);
         }
@@ -3720,7 +3844,7 @@ impl Editor {
         }
     }
 
-    /// The zoom bar under the tracks, as FilmCraft's: the thumb is the part
+    /// The zoom bar under the tracks: the thumb is the part
     /// of the sequence in view; drag it to scroll, or drag the round grip at
     /// either end to zoom.
     fn timeline_zoom_bar(&mut self, ui: &mut egui::Ui, bar: Rect) {
@@ -3863,7 +3987,7 @@ impl Editor {
         );
         let lanes_viewport = Rect::from_min_max(pos2(rect.left(), tracks_top), rect.max);
 
-        // Compute Premiere vertical geometry: Vn..V1 top-to-bottom above divider, A1..An below divider
+        // Lanes from the top: Vn..V1 above the divider, A1..An below it.
         let mut y = tracks_top - self.timeline_v_scroll;
         let mut v_lanes = vec![Rect::NOTHING; v_count];
         for vi in (0..v_count).rev() {
@@ -3881,8 +4005,8 @@ impl Editor {
             y += a_h + LANE_GAP;
         }
 
-        // The corner above the track headers: the time in blue, and under it
-        // the timeline's switches, as FilmCraft heads its tracks.
+        // The corner above the track headers: the time in the accent, and under it
+        // the timeline's switches.
         let corner_rect = Rect::from_min_max(rect.min, pos2(x0 - 4.0, ruler.bottom()));
         painter.text(
             pos2(corner_rect.left() + 6.0, corner_rect.top() + 4.0),
@@ -3924,7 +4048,7 @@ impl Editor {
             );
         }
 
-        // Premiere Pro Track Headers (Target Patching + Track Badge + Lock + Eye/Mute)
+        // Track headers: target, name, lock, and show or mute.
         let mut new_target_v = None;
         let mut new_target_a = None;
         let mut toggle_v_lock = None;
@@ -4043,7 +4167,7 @@ impl Editor {
                 }
 
                 // Video: show or hide the picture. Audio: Mute, lit green,
-                // and Solo, lit yellow, as FilmCraft's track headers.
+                // and Solo, lit yellow.
                 let s1 = Rect::from_center_size(pos2(header.left() + 90.0, cy), vec2(20.0, 20.0));
                 let s2 = Rect::from_center_size(pos2(header.left() + 112.0, cy), vec2(20.0, 20.0));
                 if !is_audio {
@@ -4201,6 +4325,8 @@ impl Editor {
         let mut clicked_clip = None;
         let mut razor_cut_t = None;
         let mut new_drag = None;
+        // A zoom block clicked on a clip: the clip and the zoom's index.
+        let mut zoom_click: Option<(u64, usize)> = None;
         let mut menu_action: Option<(u64, ClipMenu)> = None;
 
         let forward_anchor = if self.tool == TimelineTool::TrackSelect {
@@ -4439,6 +4565,90 @@ impl Editor {
                         FontId::proportional(10.0),
                         clip_ink(selected || forward_selected),
                     );
+                }
+            }
+
+            // Zooms of a screen recording, as blocks along the clip's foot.
+            let zooms = if is_image_clip {
+                Vec::new()
+            } else {
+                self.clip_screen(clip).map(|s| s.zooms).unwrap_or_default()
+            };
+            if !zooms.is_empty() && v_clip_area.height() > 24.0 {
+                let band_h = ZOOM_BAND_H.min(video_rect.height() * 0.35);
+                let band = Rect::from_min_max(
+                    pos2(video_rect.left(), video_rect.bottom() - band_h),
+                    video_rect.max,
+                );
+                let zoom_painter = painter.with_clip_rect(band.intersect(lanes_viewport));
+                zoom_painter.rect_filled(band, CornerRadius::ZERO, Color32::from_black_alpha(110));
+                let speed = clip.speed.max(0.01);
+                for (zi, z) in zooms.iter().enumerate() {
+                    let za = to_x(clip.timeline_start + (z.start - clip.start) / speed)
+                        .max(video_rect.left());
+                    let zb = to_x(clip.timeline_start + (z.end - clip.start) / speed)
+                        .min(video_rect.right());
+                    if zb - za < 2.0 {
+                        continue;
+                    }
+                    let block = Rect::from_min_max(pos2(za, band.top() + 1.0), pos2(zb, band.bottom() - 1.0));
+                    let chosen = selected && self.selected_zoom == Some(zi);
+                    let fill = if chosen { p.smart_hi } else { p.smart };
+                    zoom_painter.rect_filled(block, CornerRadius::same(3), fill);
+                    if block.width() > 34.0 {
+                        let follow = if z.follow { " · follow" } else { "" };
+                        zoom_painter.text(
+                            pos2(block.left() + 5.0, block.center().y),
+                            Align2::LEFT_CENTER,
+                            format!("{:.1}×{follow}", z.scale),
+                            FontId::new(9.5, theme::bold()),
+                            Color32::from_rgb(8, 30, 18),
+                        );
+                    }
+                    if razor || clip_locked {
+                        continue;
+                    }
+                    let hit = block.intersect(lanes_viewport);
+                    if hit.width() < 1.0 {
+                        continue;
+                    }
+                    let edge = 5.0f32.min(block.width() / 3.0);
+                    let parts = [
+                        (1u8, Rect::from_min_max(hit.min, pos2(hit.left() + edge, hit.bottom()))),
+                        (2u8, Rect::from_min_max(pos2(hit.right() - edge, hit.top()), hit.max)),
+                        (0u8, hit.shrink2(vec2(edge, 0.0))),
+                    ];
+                    for (part, part_rect) in parts {
+                        if part_rect.width() < 1.0 {
+                            continue;
+                        }
+                        let resp = ui.interact(part_rect, id.with(("zoom", zi, part)), Sense::click_and_drag());
+                        if resp.hovered() || resp.dragged() {
+                            ui.ctx().set_cursor_icon(if part == 0 {
+                                CursorIcon::Grab
+                            } else {
+                                CursorIcon::ResizeHorizontal
+                            });
+                        }
+                        let resp = resp.on_hover_text(if part == 0 {
+                            "Zoom: drag to move, click to edit"
+                        } else {
+                            "Drag to change when the zoom starts or ends"
+                        });
+                        if resp.clicked() {
+                            zoom_click = Some((clip.id, zi));
+                        }
+                        if resp.drag_started() {
+                            zoom_click = Some((clip.id, zi));
+                            new_drag = Some(Drag::Zoom {
+                                id: clip.id,
+                                index: zi,
+                                part,
+                                anchor_t: pointer.map(|pt| to_t(pt.x)).unwrap_or(0.0),
+                                orig: (z.start, z.end),
+                            });
+                        }
+                    }
                 }
             }
 
@@ -4692,7 +4902,7 @@ impl Editor {
                 );
             }
 
-            // Borders / selection highlight (Premiere Pro crisp bright selection stroke)
+            // Border, bright when the clip is selected.
             let border = if selected || forward_selected {
                 Stroke::new(1.5, Color32::WHITE)
             } else {
@@ -4889,7 +5099,20 @@ impl Editor {
             if let Drag::Trim { id, .. } | Drag::Move { id, .. } = drag {
                 self.selected = Some(id);
             }
+            if let Drag::Zoom { id, .. } = drag {
+                // The clip keeps its own effects from now on.
+                if let Some(index) = self.index_of(id) {
+                    let fx = self.clip_screen(&self.clips[index]);
+                    self.clips[index].screen = fx;
+                }
+            }
             self.drag = Some(drag);
+        }
+        if let Some((id, zi)) = zoom_click {
+            self.selected = Some(id);
+            self.selected_zoom = Some(zi);
+            self.inspector_tab = InspectorTab::EffectControls;
+            inspector::show_screen_tab(ui.ctx());
         }
 
         // Only the ruler moves the playhead (or grabbing the playhead line
@@ -4915,6 +5138,9 @@ impl Editor {
             }
         }
         if let Some(id) = clicked_clip {
+            if self.selected != Some(id) {
+                self.selected_zoom = None;
+            }
             self.selected = Some(id);
         }
 
@@ -4965,6 +5191,39 @@ impl Editor {
                     } else {
                         let longest = if is_image { f64::MAX } else { duration };
                         self.clips[index].end = (end + dt).clamp(start + MIN_CLIP, longest);
+                    }
+                    self.frame_key = None;
+                }
+            }
+            Some(Drag::Zoom {
+                id,
+                index,
+                part,
+                anchor_t,
+                orig,
+            }) => {
+                if let (Some(ci), Some(pos)) = (self.index_of(id), pointer) {
+                    let clip = &mut self.clips[ci];
+                    let speed = clip.speed.max(0.01);
+                    let (lo, hi) = (clip.start, clip.end);
+                    if let Some(fx) = clip.screen.as_mut() {
+                        if index < fx.zooms.len() {
+                            // Neighbours bound the zoom.
+                            let before = if index > 0 { fx.zooms[index - 1].end } else { lo };
+                            let after = fx.zooms.get(index + 1).map(|z| z.start).unwrap_or(hi);
+                            let dt = (to_t(pos.x) - anchor_t) * speed;
+                            let z = &mut fx.zooms[index];
+                            match part {
+                                0 => {
+                                    let len = orig.1 - orig.0;
+                                    let start = (orig.0 + dt).clamp(before, (after - len).max(before));
+                                    z.start = start;
+                                    z.end = start + len;
+                                }
+                                1 => z.start = (orig.0 + dt).clamp(before, z.end - 0.3),
+                                _ => z.end = (orig.1 + dt).clamp(z.start + 0.3, after),
+                            }
+                        }
                     }
                     self.frame_key = None;
                 }
@@ -5024,7 +5283,7 @@ impl Editor {
             None => {}
         }
         if released && self.drag.is_some() {
-            if matches!(self.drag, Some(Drag::Trim { .. })) {
+            if matches!(self.drag, Some(Drag::Trim { .. } | Drag::Zoom { .. })) {
                 self.after_edit();
             }
             self.drag = None;
@@ -5143,6 +5402,16 @@ impl Editor {
                 self.export = ExportState::Done(result);
             }
         }
+    }
+
+    /// Whether a clip comes from a recording with its pointer and keys
+    /// recorded, so the camera can follow the cursor.
+    fn has_tracked_clips(&self) -> bool {
+        self.clips.iter().any(|c| {
+            self.sources
+                .get(c.source)
+                .is_some_and(|s| s.events.as_ref().is_some_and(|e| !e.is_empty()))
+        })
     }
 
     fn project_size(&self) -> (u32, u32) {
@@ -5345,6 +5614,11 @@ impl Editor {
                                 if inspector::chip(ui, label, active).clicked() {
                                     self.aspect_ratio = ratio;
                                     self.resolution = res;
+                                    // In another shape a screen recording is
+                                    // cropped and the camera follows the cursor.
+                                    if ratio != AspectRatio::Auto && self.has_tracked_clips() {
+                                        self.scale_mode = ScaleMode::Fill;
+                                    }
                                     if ratio != AspectRatio::Auto
                                         && matches!(
                                             self.export_format,
@@ -5413,6 +5687,16 @@ impl Editor {
                                 &mut self.scale_mode,
                                 &ScaleMode::ALL.map(|m| (m, None, m.label())),
                             );
+                            if self.scale_mode == ScaleMode::Fill && self.has_tracked_clips() {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(
+                                        "Screen recordings are framed around the cursor.",
+                                    )
+                                    .size(11.0)
+                                    .color(p.muted),
+                                );
+                            }
                             ui.add_space(10.0);
                             ui.label(RichText::new("Frame rate").size(11.5).color(p.muted));
                             segmented(
@@ -5668,7 +5952,7 @@ impl Editor {
 }
 
 // ---------------------------------------------------------------------------
-// Premiere-style Panel Primitives & Helpers
+// Panel primitives and helpers
 // ---------------------------------------------------------------------------
 
 /// Actions from a clip's right-click menu.
@@ -5686,6 +5970,7 @@ enum ClipMenu {
     ToggleMute,
     TogglePicture,
     ResetEffects,
+    RemovePauses,
 }
 
 fn clip_menu(
@@ -5748,6 +6033,13 @@ fn clip_menu(
         pick(ClipMenu::ClearTransitions);
     }
     if has_sound {
+        if ui
+            .button("Remove Pauses")
+            .on_hover_text("Cut out the quiet moments longer than 0.7 s")
+            .clicked()
+        {
+            pick(ClipMenu::RemovePauses);
+        }
         if ui.button("Enhance Voice").clicked() {
             pick(ClipMenu::EnhanceVoice);
         }
@@ -5915,7 +6207,7 @@ fn toggle_icon_button(
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let hovered = resp.hovered() && ui.is_enabled();
     // A switch that is on shows the pressed fill, its glyph in the text
-    // color, as FilmCraft's toggles do.
+    // color.
     if active {
         ui.painter().rect_filled(
             rect,
@@ -6042,7 +6334,7 @@ fn pill_choice(
         Align2::CENTER_CENTER,
         label,
         FontId::new(10.0, theme::bold()),
-        if active { Color32::WHITE } else { p.muted },
+        if active { theme::ink_on(active_color) } else { p.muted },
     );
     if hovered {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -6050,7 +6342,7 @@ fn pill_choice(
     resp
 }
 
-/// "00:01:05.40" Premiere-style sequence timecode.
+/// "00:01:05.40": hours, minutes, seconds and hundredths.
 pub fn fmt_timecode(seconds: f64) -> String {
     let seconds = seconds.max(0.0);
     let whole = seconds.floor() as u64;

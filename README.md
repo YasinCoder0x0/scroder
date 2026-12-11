@@ -31,6 +31,27 @@ screenshots.
 
 ## Editor
 
+Scroder's editor knows how a recording was made. While you record, Scroder
+notes where the cursor goes, what you click, the shortcuts you press and which
+program is in front (typing is kept only as moments, never as the keys), so
+the editor can:
+
+- **Zoom in by itself** where you click and type, with a smooth camera that
+  follows the cursor. Zooms show as green blocks on the timeline; drag them,
+  stretch them, or click the preview to point one at a spot.
+- **Redraw the cursor:** bigger, smoother, hidden when still, highlighted,
+  with a ripple on each click (turn on Settings › Editable cursor).
+- **Frame the recording** on a gradient or color with padding, rounded
+  corners and a shadow.
+- **Show shortcuts** as keycaps at the bottom of the picture.
+- **Cut the pauses** out of a clip, and **add chapters** wherever you moved
+  to another program.
+- **Export one edit in every shape:** 16:9, 9:16 and 1:1, with tall and
+  square versions framed around the cursor instead of letterboxed.
+
+The editor opens in **Simple** mode: the preview, a short timeline and one
+panel with all of the above and Export. **Full** shows every panel and tool:
+
 - **Timeline:** unlimited video and audio tracks with lock, hide, mute and solo;
   snapping; razor, track-select and ripple tools; ripple delete, close gaps, Q/W
   ripple trims, copy/paste, In/Out points, markers with names and colors, and full
@@ -88,7 +109,8 @@ may say "Windows protected your PC": click **More info → Run anyway**.
    **System Settings › Privacy & Security**, scroll down and click **Open
    Anyway** (or run `xattr -dr com.apple.quarantine /Applications/Scroder.app`).
 3. Allow Scroder under **System Settings › Privacy & Security › Screen & System
-   Audio Recording**, then reopen it.
+   Audio Recording**, then reopen it. To have clicks and shortcuts recorded
+   for automatic zooms, also allow it under **Input Monitoring**.
 
 macOS cannot record system audio directly. Install a free loopback driver such as
 [BlackHole](https://github.com/ExistentialAudio/BlackHole) and Scroder will
@@ -109,7 +131,9 @@ double-click it: it runs without installing anything. Or use a terminal:
 
 On **Wayland** Scroder records through the desktop's screen-sharing dialog and
 the GStreamer PipeWire plugin that GNOME and KDE already include. Wayland does not
-allow global shortcuts; F9/F10/F11 work while Scroder is focused.
+allow global shortcuts; F9/F10/F11 work while Scroder is focused. It also does
+not let apps see the pointer or keyboard, so recordings made there have no
+automatic zooms or editable cursor; zooms can still be added by hand.
 
 ## Command line
 
@@ -196,10 +220,9 @@ It includes open source components that keep their own licenses:
   (`resources/fonts/Inter-LICENSE.txt`). `Inter-Medium-Tabular.ttf` is a
   modified copy, renamed Inter Tabular, with Inter's same-width digits made
   the default.
-- The **icons** are the FilmCraft editor's, from
-  [craft-libs](https://github.com/storytold/craft-libs): Lucide icons under the
-  ISC License, craft-libs' own drawings under the MIT or Apache 2.0 License,
-  and one Phosphor icon under the MIT License (`resources/icons`).
+- The general **icons** are [Lucide](https://lucide.dev) icons under the ISC
+  License; the editing tool, transport and track icons are drawn for Scroder
+  (`resources/icons`).
 - The **Rust libraries** compiled into Scroder are licensed under MIT, Apache
   2.0 and similar licenses. Their notices ship with every package as
   `THIRD-PARTY-LICENSES.txt`, written by `scripts/third-party-licenses.sh`.

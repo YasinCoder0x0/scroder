@@ -1,8 +1,8 @@
-//! Scroder's icons: the ones the FilmCraft editor draws.
+//! Scroder's icons.
 //!
 //! They come from `resources/fonts/ScroderIcons.ttf`, which
 //! `scripts/make_icon_font.py` builds from the SVG files in
-//! `resources/icons`: Lucide icons for general actions, and FilmCraft's own
+//! `resources/icons`: Lucide icons for general actions, and Scroder's own
 //! drawings for the editing tools, the transport and the track headers, all
 //! with the same stroke. The window controls of the title bar are thin lines
 //! drawn here instead, to match the system's own.
@@ -23,6 +23,12 @@ pub enum Icon {
     Chip,
     Speaker,
     Microphone,
+    MicrophoneOff,
+    Video,
+    VideoOff,
+    SpeakerOff,
+    Restart,
+    Done,
     Cursor,
     Camera,
     Timer,
@@ -121,6 +127,12 @@ fn glyph(icon: Icon) -> Option<char> {
         Icon::Chip => g::CPU,
         Icon::Speaker => g::VOLUME,
         Icon::Microphone => g::MIC,
+        Icon::MicrophoneOff => g::MIC_OFF,
+        Icon::Video => g::VIDEO,
+        Icon::VideoOff => g::VIDEO_OFF,
+        Icon::SpeakerOff => g::VOLUME_OFF,
+        Icon::Restart => g::ROTATE_CCW,
+        Icon::Done => g::CIRCLE_CHECK,
         Icon::Cursor => g::SELECTION_ARROW,
         Icon::Camera => g::WEBCAM,
         Icon::Timer | Icon::Stopwatch => g::TIMER,
@@ -129,7 +141,7 @@ fn glyph(icon: Icon) -> Option<char> {
         Icon::FolderOpen => g::FOLDER_OPEN,
         Icon::Home => g::HOUSE,
         Icon::Refresh => g::REFRESH,
-        Icon::Record => g::CIRCLE_FILLED,
+        Icon::Record => g::RECORD,
         Icon::Stop => g::STOP,
         Icon::Pause => g::PAUSE,
         Icon::Play => g::PLAY,

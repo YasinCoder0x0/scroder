@@ -15,6 +15,23 @@ use crate::icons::{self, Icon};
 use crate::kit;
 use crate::theme::{self, pal};
 
+mod screen_panel;
+
+/// The key of the Video / Screen / Audio choice.
+fn media_tab_key() -> egui::Id {
+    egui::Id::NULL.with("inspector-media-tab")
+}
+
+/// Opens the Screen tab of Effect Controls.
+pub(super) fn show_screen_tab(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(media_tab_key(), 2usize));
+}
+
+/// Whether the Screen tab of Effect Controls is showing.
+pub(super) fn screen_tab_open(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<usize>(media_tab_key())) == Some(2)
+}
+
 /// What an Effect Controls row asks the editor to do besides editing.
 #[derive(Default)]
 struct Requests {
@@ -628,21 +645,47 @@ impl Editor {
             ui.add_space(6.0);
         }
 
-        // Video and Audio tabs for a clip with both.
-        let tab_key = egui::Id::NULL.with("inspector-media-tab");
+        // Video, Screen and Audio tabs (0, 2 and 1) for what the clip has.
+        let tab_key = media_tab_key();
         let mut tab: usize = ui.data(|d| d.get_temp(tab_key)).unwrap_or(0);
-        if has_video && has_audio {
+        let screen_capable =
+            has_video && !is_image && self.sources[clip.source].generated.is_none();
+        let mut tabs: Vec<(usize, &str)> = Vec::new();
+        if has_video {
+            tabs.push((0, "Video"));
+        }
+        if screen_capable {
+            tabs.push((2, "Screen"));
+        }
+        if has_audio {
+            tabs.push((1, "Audio"));
+        }
+        if !tabs.iter().any(|t| t.0 == tab) {
+            tab = tabs.first().map(|t| t.0).unwrap_or(0);
+        }
+        if tabs.len() > 1 {
             ui.add_space(4.0);
-            if kit::tab_strip(ui, "inspector-media", &mut tab, &["Video", "Audio"]) {
+            let labels: Vec<&str> = tabs.iter().map(|t| t.1).collect();
+            let mut shown = tabs.iter().position(|t| t.0 == tab).unwrap_or(0);
+            if kit::tab_strip(ui, "inspector-media", &mut shown, &labels) {
+                tab = tabs[shown].0;
                 ui.data_mut(|d| d.insert_temp(tab_key, tab));
             }
         }
-        let video_view = has_video && (tab == 0 || !has_audio);
-        let audio_view = has_audio && (tab == 1 || !has_video);
+        let screen_view = screen_capable && tab == 2;
+        let video_view = has_video && tab == 0;
+        let audio_view = has_audio && tab == 1;
         // Timing belongs to the whole clip: shown with the picture, or with
         // the sound when there is no picture.
         let timing_view = video_view || !has_video;
         ui.add_space(4.0);
+        if screen_view {
+            ui.add_enabled_ui(!locked, |ui| {
+                if let Some(t) = self.screen_controls(ui, &mut clip) {
+                    req.seek = Some(t - clip.timeline_start);
+                }
+            });
+        }
 
         ui.add_enabled_ui(!locked, |ui| {
             if video_view {
@@ -1130,7 +1173,7 @@ impl Editor {
                     ui.horizontal(|ui| {
                         let bar = spec.accent.is_some();
                         if chip(ui, "Accent Bar", bar).clicked() {
-                            spec.accent = (!bar).then_some([66, 160, 70, 255]);
+                            spec.accent = (!bar).then_some([0, 255, 199, 255]);
                         }
                         if let Some(accent) = &mut spec.accent {
                             color_button(ui, accent);
@@ -1297,6 +1340,20 @@ impl Editor {
             1,
         );
         ui.add_space(6.0);
+    }
+
+    /// The Screen controls of clip `index` on their own, as Simple mode
+    /// shows them.
+    pub(super) fn screen_controls_for(&mut self, ui: &mut egui::Ui, index: usize) {
+        let mut clip = self.clips[index].clone();
+        let locked = self.clip_locked(&clip);
+        let seek = ui
+            .add_enabled_ui(!locked, |ui| self.screen_controls(ui, &mut clip))
+            .inner;
+        self.commit_clip(index, clip, ui.ctx().input(|i| i.pointer.any_down()));
+        if let Some(t) = seek {
+            self.seek(t);
+        }
     }
 
     /// Stores an edited copy of clip `index` with one undo step per gesture,

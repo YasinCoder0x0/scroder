@@ -11,6 +11,7 @@ mod shell;
 mod snapshot;
 mod theme;
 mod tools;
+mod track;
 mod util;
 
 use std::path::PathBuf;
@@ -398,7 +399,9 @@ fn run_headless(args: &Args) -> Result<()> {
         options.output.display()
     );
 
+    let spec = track::TrackSpec::for_options(&options);
     let recording = backend::start(options)?;
+    let tracker = spec.and_then(|spec| track::Tracker::start(spec, recording.elapsed()));
     if args.seconds > 0 {
         println!(
             "Recording started. Stopping automatically in {}s...",
@@ -456,7 +459,13 @@ fn run_headless(args: &Args) -> Result<()> {
     }
 
     std::thread::sleep(Duration::from_millis(150));
+    if let Some(tracker) = &tracker {
+        tracker.stop();
+    }
     let path = recording.stop()?;
+    if let Some(tracker) = tracker {
+        tracker.finish(&path);
+    }
     let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
 
     println!("Saved {} ({})", path.display(), util::human_size(size));

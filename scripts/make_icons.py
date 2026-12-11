@@ -19,11 +19,14 @@ RES = os.path.join(ROOT, "resources")
 SIZES = [16, 24, 32, 48, 64, 128, 256]
 SS = 1  # edges are anti-aliased analytically
 
-# Brand green (theme::BRAND_PRIMARY = #42A046) with a lighter top-left and a
-# deeper bottom-right for depth.
-PRIMARY = (66, 160, 70)        # #42A046
-PRIMARY_LIGHT = (96, 182, 86)
-PRIMARY_DEEP = (44, 132, 58)
+# Brand aqua (theme::BRAND_PRIMARY = #00FFC7) with a lighter top-left and a
+# deeper bottom-right for depth. The letter is the dark ink drawn on the
+# accent in the app (theme::DARK.on_accent), since white does not read on
+# the aqua.
+PRIMARY = (0, 255, 199)        # #00FFC7
+PRIMARY_LIGHT = (110, 255, 222)
+PRIMARY_DEEP = (0, 204, 160)
+INK = (4, 31, 25)              # #041F19
 WHITE = (255, 255, 255)
 RECORD_RED = (229, 72, 77)  # the record button red used in the app
 
@@ -95,8 +98,8 @@ def s_pieces(size: float):
 
 def render_hires(size: int, ss: int = 1):
     """Returns straight-alpha RGBA tuples at size*ss resolution: a bold,
-    sharp-edged white S on the green rounded square, with a red record light
-    in a white ring where its middle stroke would be."""
+    sharp-edged dark S on the aqua rounded square, with a red record light
+    in a dark ring where its middle stroke would be."""
     hi = size * ss
     pieces = s_pieces(hi)
     center = hi * 0.5
@@ -116,9 +119,9 @@ def render_hires(size: int, ss: int = 1):
             glow = max(0.0, 1.0 - math.hypot(px / hi - 0.3, py / hi - 0.15) * 2.2)
             col = mix(col, WHITE, glow * 0.10)
             letter = min(polygon_distance(px, py, piece) for piece in pieces)
-            col = mix(col, WHITE, coverage(letter))
+            col = mix(col, INK, coverage(letter))
             d = math.hypot(px - center, py - center)
-            col = mix(col, WHITE, coverage(d - dot - ring))
+            col = mix(col, INK, coverage(d - dot - ring))
             col = mix(col, RECORD_RED, coverage(d - dot))
 
             r, g, b = (int(round(v)) for v in col)

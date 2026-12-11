@@ -190,6 +190,7 @@ impl App {
                             {
                                 close = true;
                             }
+                            ui.add_space(12.0);
                             ui.label(
                                 RichText::new("Changes are saved automatically")
                                     .size(11.5)
@@ -368,6 +369,15 @@ impl App {
             &mut self.capture_cursor,
             "Include the mouse pointer in recordings",
         );
+        if self.capture_cursor && crate::backend::InputPoller::available() {
+            form_switch(
+                ui,
+                "opt-cursor-editable",
+                "Editable cursor",
+                &mut self.editable_cursor,
+                "Record the cursor on its own so the editor can smooth, enlarge or hide it and                  show clicks. Other players show it once the video is exported",
+            );
+        }
         form_switch(
             ui,
             "opt-minimize",
@@ -582,9 +592,9 @@ impl App {
             RichText::new(
                 "Scroder is free software released under the MIT license. It includes \
                  open source components under their own licenses: FFmpeg (LGPL/GPL), the \
-                 Inter font (SIL Open Font License), the Lucide (ISC) and craft-libs (MIT or \n                 Apache 2.0) icons and Rust \
-                 libraries (MIT, Apache 2.0 and similar). Their notices are in LICENSE.txt and THIRD-PARTY-LICENSES.txt next \
-                 to the app.",
+                 Inter font (SIL Open Font License), the Lucide icons (ISC) and Rust \
+                 libraries (MIT, Apache 2.0 and similar). Their notices are in LICENSE.txt \
+                 and THIRD-PARTY-LICENSES.txt next to the app.",
             )
             .size(11.5)
             .color(p.muted),
@@ -849,6 +859,12 @@ fn paint_switch(ui: &egui::Ui, rect: Rect, on: bool, enabled: bool, hovered: boo
     ui.painter().circle_filled(
         pos2(knob_x, rect.center().y),
         radius - 3.0,
-        if enabled { Color32::WHITE } else { p.muted_dim },
+        if !enabled {
+            p.muted_dim
+        } else if on {
+            p.on_accent
+        } else {
+            Color32::WHITE
+        },
     );
 }

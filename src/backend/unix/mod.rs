@@ -44,7 +44,7 @@ use crate::media::{
     WebcamOptions,
 };
 
-pub use self::platform::{ffmpeg_missing, list_cameras, list_displays, list_windows};
+pub use self::platform::{ffmpeg_missing, list_cameras, list_displays, list_windows, InputPoller};
 #[cfg(target_os = "linux")]
 pub use self::linux::{is_wayland as is_wayland_session, x11_window_monitors};
 

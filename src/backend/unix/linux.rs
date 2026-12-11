@@ -11,6 +11,7 @@ use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, Window};
 use x11rb::rust_connection::RustConnection;
 
 use super::{ffmpeg, portal, PreparedVideo, VideoInput};
+use crate::track::{InputSample, KeyId};
 use crate::media::{
     Capabilities, CaptureTarget, DisplaySource, MissingDependency, PreviewFrame, RecordingOptions,
     Region, WindowSource,
@@ -787,5 +788,145 @@ pub fn grab(target: &CaptureTarget) -> Result<PreviewFrame> {
         width,
         height,
         rgba,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Input while recording (see `track.rs`)
+// ---------------------------------------------------------------------------
+
+/// Reads the pointer, the buttons and the keys from the X server while
+/// recording. Nothing is grabbed: the state is polled. Wayland does not let
+/// programs read the input of others, so there is no poller there.
+pub struct InputPoller {
+    conn: RustConnection,
+    root: Window,
+    /// The first keysym of each keycode, from `min_keycode`.
+    keysyms: Vec<u32>,
+    min_keycode: u8,
+    active_atom: u32,
+    class_atom: u32,
+    pid_atom: u32,
+}
+
+impl InputPoller {
+    pub fn available() -> bool {
+        !is_wayland() && std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty())
+    }
+
+    pub fn new() -> Option<Self> {
+        if !Self::available() {
+            return None;
+        }
+        let (conn, root) = connect()?;
+        let min = conn.setup().min_keycode;
+        let max = conn.setup().max_keycode;
+        let mapping = conn
+            .get_keyboard_mapping(min, max - min + 1)
+            .ok()?
+            .reply()
+            .ok()?;
+        let per = mapping.keysyms_per_keycode.max(1) as usize;
+        let keysyms = mapping.keysyms.chunks(per).map(|c| c[0]).collect();
+        let active_atom = intern(&conn, "_NET_ACTIVE_WINDOW");
+        let class_atom = u32::from(AtomEnum::WM_CLASS);
+        let pid_atom = intern(&conn, "_NET_WM_PID");
+        Some(Self {
+            conn,
+            root,
+            keysyms,
+            min_keycode: min,
+            active_atom,
+            class_atom,
+            pid_atom,
+        })
+    }
+
+    pub fn sample(&mut self) -> InputSample {
+        let mut sample = InputSample::default();
+        let Some(pointer) = self
+            .conn
+            .query_pointer(self.root)
+            .ok()
+            .and_then(|c| c.reply().ok())
+        else {
+            return sample;
+        };
+        sample.cursor = Some((pointer.root_x as i32, pointer.root_y as i32));
+        sample.visible = true;
+        let mask = u16::from(pointer.mask);
+        // Button1 left, Button2 middle, Button3 right.
+        sample.buttons = ((mask & 0x100 != 0) as u8)
+            | ((mask & 0x400 != 0) as u8) << 1
+            | ((mask & 0x200 != 0) as u8) << 2;
+        if let Some(keymap) = self.conn.query_keymap().ok().and_then(|c| c.reply().ok()) {
+            for (byte, bits) in keymap.keys.iter().enumerate() {
+                for bit in 0..8 {
+                    if bits & (1 << bit) == 0 {
+                        continue;
+                    }
+                    let code = byte * 8 + bit;
+                    let Some(index) = code.checked_sub(self.min_keycode as usize) else {
+                        continue;
+                    };
+                    let Some(key) = self.keysyms.get(index).and_then(|&k| key_id(k)) else {
+                        continue;
+                    };
+                    if !sample.keys.contains(&key) {
+                        sample.keys.push(key);
+                    }
+                }
+            }
+        }
+        sample
+    }
+
+    /// The class of the window in front, such as "firefox" or "Code".
+    pub fn foreground_app(&mut self) -> Option<String> {
+        let active = property_u32(&self.conn, self.root, self.active_atom, AtomEnum::WINDOW.into());
+        let window = *active.first().filter(|&&w| w != 0)?;
+        let pid = property_u32(&self.conn, window, self.pid_atom, AtomEnum::CARDINAL.into());
+        if pid.first() == Some(&std::process::id()) {
+            return None;
+        }
+        let class = property_bytes(&self.conn, window, self.class_atom, AtomEnum::STRING.into());
+        // WM_CLASS holds the instance and then the class, each ending in 0.
+        let mut parts = class.split(|&b| b == 0).filter(|p| !p.is_empty());
+        let instance = parts.next();
+        let name = parts.next().or(instance)?;
+        Some(String::from_utf8_lossy(name).to_string())
+    }
+
+    /// Where a window is on the screen.
+    pub fn window_area(&mut self, id: u64) -> Option<(i32, i32, u32, u32)> {
+        window_geometry(&self.conn, self.root, id as Window)
+    }
+}
+
+fn key_id(keysym: u32) -> Option<KeyId> {
+    Some(match keysym {
+        0x20 => KeyId::Named("Space"),
+        0x21..=0x7e => KeyId::Char((keysym as u8 as char).to_ascii_uppercase()),
+        0xff08 => KeyId::Named("Backspace"),
+        0xff09 | 0xfe20 => KeyId::Named("Tab"),
+        0xff0d | 0xff8d => KeyId::Named("Enter"),
+        0xff1b => KeyId::Named("Esc"),
+        0xff50 => KeyId::Named("Home"),
+        0xff51 => KeyId::Named("←"),
+        0xff52 => KeyId::Named("↑"),
+        0xff53 => KeyId::Named("→"),
+        0xff54 => KeyId::Named("↓"),
+        0xff55 => KeyId::Named("Page Up"),
+        0xff56 => KeyId::Named("Page Down"),
+        0xff57 => KeyId::Named("End"),
+        0xff63 => KeyId::Named("Insert"),
+        0xffff => KeyId::Named("Delete"),
+        0xffb0..=0xffb9 => KeyId::Char((b'0' + (keysym - 0xffb0) as u8) as char),
+        0xffbe..=0xffd5 => KeyId::Function((keysym - 0xffbd) as u8),
+        0xffe1 | 0xffe2 => KeyId::Shift,
+        0xffe3 | 0xffe4 => KeyId::Ctrl,
+        0xffe9 | 0xffea | 0xffe7 | 0xffe8 => KeyId::Alt,
+        0xffeb | 0xffec => KeyId::Meta,
+        _ => return None,
     })
 }

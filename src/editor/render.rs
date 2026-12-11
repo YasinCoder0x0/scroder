@@ -18,7 +18,10 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
+use std::sync::Arc;
+
 use super::fx::{self, atempo, num, AudioFx, ClipGeometry, Transition, VideoFx};
+use super::screen::{self, ScreenClip};
 
 /// One timeline clip, resolved for rendering.
 #[derive(Clone, Debug)]
@@ -44,6 +47,8 @@ pub struct RenderClip {
     pub afx: AudioFx,
     pub transition_in: Option<Transition>,
     pub transition_out: Option<Transition>,
+    /// Cursor, zooms, style and shortcuts of a screen recording.
+    pub screen: Option<Arc<ScreenClip>>,
 }
 
 impl RenderClip {
@@ -349,16 +354,59 @@ impl Builder<'_> {
             "setpts=PTS-STARTPTS+{}/TB",
             num(a - clip.timeline_start)
         ));
+        let screen = clip
+            .screen
+            .clone()
+            .filter(|s| !clip.is_image && s.fx.active(s.events.as_deref()));
+        let (cw, ch) = self.canvas;
+        // A styled picture fits inside the padding.
+        let inner = match &screen {
+            Some(s) if s.fx.style.on => {
+                let pad = (s.fx.style.padding.clamp(0.0, 40.0) as f64 / 100.0
+                    * cw.min(ch) as f64)
+                    .round() as u32;
+                (cw.saturating_sub(pad * 2).max(2), ch.saturating_sub(pad * 2).max(2))
+            }
+            _ => self.canvas,
+        };
         let geo = ClipGeometry {
-            canvas: self.canvas,
+            canvas: inner,
             scale: self.scale,
-            fill: tl.fill,
+            fill: tl.fill && inner == self.canvas,
             source: clip.source_size,
             len: clip.len(),
         };
         let local = format!("(t+{})", num(self.w0 - clip.timeline_start));
         let (fx_chain, x, y) = fx::video_chain(&clip.vfx, &geo, &local);
+        let span = screen::Span {
+            from: a - clip.timeline_start,
+            frames: ((b - a) * fps as f64).ceil() as usize + 1,
+            fps,
+            start: clip.start,
+            speed: clip.speed.max(0.01),
+        };
+        let name = self.label("s");
         let mut text = chain.join(",");
+        if let Some(layer) = screen.as_ref().and_then(|s| screen::cursor_layer(s, &span, &name)) {
+            let sheet = self.still(&layer.sheet.path, b - a);
+            let base = self.label("sb");
+            let _ = write!(text, "[{base}]");
+            self.filters.push(text);
+            let sprite = self.label("sp");
+            let cell = layer.sheet.cell;
+            // The commands travel with the sprite's frames, so each reaches
+            // the crop and the overlay with the frame it is for.
+            self.filters.push(format!(
+                "[{sheet}:v]format=rgba,setpts=PTS-STARTPTS+{}/TB,sendcmd=f={},{}=w={cell}:h={cell}:x=0:y=0[{sprite}]",
+                num(span.from),
+                layer.commands,
+                layer.crop
+            ));
+            text = format!(
+                "[{base}][{sprite}]{}=x=-100000:y=-100000:eval=frame:format=auto",
+                layer.overlay
+            );
+        }
         for filter in fx_chain {
             if filter.contains('[') {
                 // A filter with its own split/blend pads: wrap it.
@@ -368,6 +416,10 @@ impl Builder<'_> {
                 let _ = write!(text, ",{filter}");
             }
         }
+        let (x, y) = match &screen {
+            Some(s) => self.screen_scene(clip, s, &span, &mut text, (x, y), &name, b - a),
+            None => (x, y),
+        };
         // Window time.
         let _ = write!(
             text,
@@ -395,6 +447,172 @@ impl Builder<'_> {
             self.filters.push(text);
             (out, x, y)
         }
+    }
+
+    /// Opens a picture as an input lasting `duration` seconds.
+    fn still(&mut self, path: &std::path::Path, duration: f64) -> usize {
+        let input = self.input_count;
+        self.input_count += 1;
+        self.inputs.extend([
+            "-loop".into(),
+            "1".into(),
+            "-framerate".into(),
+            self.tl.fps.max(1).to_string(),
+            "-t".into(),
+            num(duration.max(0.05) + 0.1),
+            "-i".into(),
+            path.to_string_lossy().into_owned(),
+        ]);
+        input
+    }
+
+    /// A transparent frame-size picture in clip time, for `span`.
+    fn clear_frame(&mut self, span: &screen::Span, duration: f64) -> String {
+        let (w, h) = self.canvas;
+        let out = self.label("cf");
+        self.filters.push(format!(
+            "color=c=black@0:s={w}x{h}:r={}:d={},format=yuva420p,setpts=PTS-STARTPTS+{}/TB[{out}]",
+            span.fps,
+            num(duration.max(1.0 / span.fps as f64)),
+            num(span.from)
+        ));
+        out
+    }
+
+    /// Puts a screen recording's picture on its styled background, moves
+    /// the camera over it and adds the shortcuts. `text` is the picture's
+    /// chain so far, in clip time; afterwards it continues from the frame.
+    /// Returns where the result goes.
+    #[allow(clippy::too_many_arguments)]
+    fn screen_scene(
+        &mut self,
+        clip: &RenderClip,
+        sc: &ScreenClip,
+        span: &screen::Span,
+        text: &mut String,
+        (x, y): (String, String),
+        name: &str,
+        duration: f64,
+    ) -> (String, String) {
+        let (cw, ch) = self.canvas;
+        let vfx = &clip.vfx;
+        // Where the picture lands (as `video_chain` places it, before any
+        // keyframed motion).
+        let inner = if sc.fx.style.on {
+            let pad = (sc.fx.style.padding.clamp(0.0, 40.0) as f64 / 100.0 * cw.min(ch) as f64)
+                .round() as u32;
+            (cw.saturating_sub(pad * 2).max(2), ch.saturating_sub(pad * 2).max(2))
+        } else {
+            self.canvas
+        };
+        let geo = ClipGeometry {
+            canvas: inner,
+            scale: self.scale,
+            fill: self.tl.fill && !sc.fx.style.on,
+            source: clip.source_size,
+            len: clip.len(),
+        };
+        let (fw, fh) = geo.fitted_size(vfx.crop);
+        let s = (vfx.scale.at(0.0) as f64 / 100.0).max(0.001);
+        let even = |v: f64| ((v * s / 2.0).round() as i64 * 2).max(2);
+        let (pw, ph) = (even(fw), even(fh));
+        let px = ((cw as f64 - pw as f64) / 2.0 + vfx.pos_x.at(0.0) as f64 * self.scale) as i64 & !1;
+        let py = ((ch as f64 - ph as f64) / 2.0 + vfx.pos_y.at(0.0) as f64 * self.scale) as i64 & !1;
+        let place = screen::Placement {
+            canvas: self.canvas,
+            picture: (px, py, pw, ph),
+            source: clip.source_size,
+            crop: vfx.crop,
+        };
+        let keys = screen::keys_layer(sc, self.canvas, clip.start, clip.end, clip.speed);
+        let plan = match screen::scene(sc, span, &place, name) {
+            Some(plan) => plan,
+            None if keys.is_some() => screen::Scene::plain(self.canvas),
+            None => return (x, y),
+        };
+
+        let picture = self.label("pic");
+        let _ = write!(text, "[{picture}]");
+        self.filters.push(std::mem::take(text));
+        let mut current = if plan.picture_only {
+            picture
+        } else {
+            let bottom = match &plan.style {
+                Some((back, _)) => {
+                    let input = self.still(back, duration);
+                    let out = self.label("bg");
+                    self.filters.push(format!(
+                        "[{input}:v]format=yuva420p,setpts=PTS-STARTPTS+{}/TB[{out}]",
+                        num(span.from)
+                    ));
+                    out
+                }
+                None => self.clear_frame(span, duration),
+            };
+            let mut out = self.label("sc");
+            self.filters.push(format!(
+                "[{bottom}][{picture}]overlay=x='{x}':y='{y}':eval=frame:format=auto:eof_action=pass[{out}]"
+            ));
+            if let Some((_, over)) = &plan.style {
+                let input = self.still(over, duration);
+                let frame = self.label("fr");
+                self.filters.push(format!(
+                    "[{input}:v]format=yuva420p,setpts=PTS-STARTPTS+{}/TB[{frame}]",
+                    num(span.from)
+                ));
+                let styled = self.label("st");
+                self.filters.push(format!(
+                    "[{out}][{frame}]overlay=0:0:format=auto:eof_action=pass[{styled}]"
+                ));
+                out = styled;
+            }
+            out
+        };
+        if let Some((commands, overlay)) = &plan.camera {
+            if let Some(zoom) = &plan.zoom {
+                let (sw, sh) = plan.size;
+                let scaled = self.label("zs");
+                self.filters.push(format!(
+                    "[{current}]scale=w='max(2,2*trunc({sw}*({zoom})/2))':h='max(2,2*trunc({sh}*({zoom})/2))':eval=frame[{scaled}]"
+                ));
+                current = scaled;
+            }
+            let view = self.clear_frame(span, duration);
+            let cued = self.label("cv");
+            self.filters.push(format!("[{view}]sendcmd=f={commands}[{cued}]"));
+            let out = self.label("cam");
+            self.filters.push(format!(
+                "[{cued}][{current}]{overlay}=x={}:y={}:eval=frame:format=auto:eof_action=pass[{out}]",
+                plan.x, plan.y
+            ));
+            current = out;
+        }
+        if let Some(list) = keys {
+            let input = self.input_count;
+            self.input_count += 1;
+            self.inputs.extend([
+                "-f".into(),
+                "concat".into(),
+                "-safe".into(),
+                "0".into(),
+                "-i".into(),
+                list.to_string_lossy().into_owned(),
+            ]);
+            let caps = self.label("kc");
+            self.filters.push(format!(
+                "[{input}:v]fps={},trim=start={}:end={},scale={cw}:{ch},format=yuva420p[{caps}]",
+                span.fps,
+                num((span.from - 1.0 / span.fps as f64).max(0.0)),
+                num(span.from + duration + 1.0 / span.fps as f64)
+            ));
+            let out = self.label("ks");
+            self.filters.push(format!(
+                "[{current}][{caps}]overlay=0:0:format=auto:eof_action=pass[{out}]"
+            ));
+            current = out;
+        }
+        *text = format!("[{current}]format=yuva420p");
+        ("0".into(), "0".into())
     }
 
     /// A transparent frame sequence starting at time 0, for transitions
@@ -793,6 +1011,7 @@ mod tests {
             afx: AudioFx::default(),
             transition_in: None,
             transition_out: None,
+            screen: None,
         }
     }
 
@@ -913,6 +1132,61 @@ mod tests {
         assert!(g.filter.contains("setpts=PTS/2"));
         assert!(g.filter.contains("atempo=2"));
         assert!(g.inputs.join(" ").contains("-ss 0 -t 4 -i a.mp4"));
+    }
+
+    /// Renders frames of a screen recording with its effects to PNGs, to
+    /// look at: `SCRODER_SCREEN_TEST=video.mp4` (with `video.events.json`
+    /// beside it), optionally `SCRODER_SCREEN_STYLE=1` and
+    /// `SCRODER_SCREEN_SIZE=1080x1920`. Writes `video-<time>.png`.
+    #[test]
+    #[ignore = "needs ffmpeg and a recording"]
+    fn renders_screen_effects_to_pictures() {
+        use std::process::Command;
+        let Some(video) = std::env::var_os("SCRODER_SCREEN_TEST").map(PathBuf::from) else {
+            return;
+        };
+        let ffmpeg = crate::tools::ffmpeg().expect("ffmpeg");
+        let log = Arc::new(crate::track::EventLog::load(&video).expect("events"));
+        let mut fx = screen::ScreenFx::auto(&log);
+        fx.keys = true;
+        fx.cursor.highlight = std::env::var_os("SCRODER_SCREEN_HIGHLIGHT").is_some();
+        fx.style.on = std::env::var_os("SCRODER_SCREEN_STYLE").is_some();
+        let size = std::env::var("SCRODER_SCREEN_SIZE")
+            .ok()
+            .and_then(|s| {
+                let (w, h) = s.split_once('x')?;
+                Some((w.parse().ok()?, h.parse().ok()?))
+            })
+            .unwrap_or((log.video[0], log.video[1]));
+        let mut c = clip("", 0.0, 7.0, 0.0, 0);
+        c.path = video.clone();
+        c.source_size = (log.video[0], log.video[1]);
+        c.source_duration = 7.0;
+        c.screen = Some(Arc::new(ScreenClip { fx, events: Some(log.clone()) }));
+        let tl = Timeline { clips: vec![c], size, fps: 30, fill: true, captions: None };
+        let times: Vec<f64> = std::env::var("SCRODER_SCREEN_TIMES")
+            .ok()
+            .map(|s| s.split(',').filter_map(|t| t.parse().ok()).collect())
+            .unwrap_or_else(|| vec![1.0, 3.0, 3.62, 3.7, 4.1, 4.5, 6.5]);
+        for t in times {
+            let g = build(&tl, Request { start: t, end: t + 1.0 / 30.0, canvas: size, video: true, audio: false });
+            if std::env::var_os("SCRODER_SCREEN_PRINT").is_some() {
+                eprintln!("{}", g.args().join(" "));
+            }
+            let out = video.with_file_name(format!(
+                "{}-{t}.png",
+                video.file_stem().unwrap().to_string_lossy()
+            ));
+            let res = Command::new(&ffmpeg)
+                .args(["-hide_banner", "-loglevel", "error", "-y"])
+                .args(g.args())
+                .args(["-frames:v", "1"])
+                .arg(&out)
+                .output()
+                .unwrap();
+            assert!(res.status.success(), "{}
+{}", String::from_utf8_lossy(&res.stderr), g.filter);
+        }
     }
 
     /// Renders real frames through FFmpeg and checks the composite.

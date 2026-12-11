@@ -1,10 +1,12 @@
-//! Scroder's dark theme, after the FilmCraft editor's: neutral grey panels
-//! (#1d1d1d) standing apart on a black window, dark wells for fields and
-//! lists, one blue accent for the selected tool, switches, focus and the main
-//! action, blue numbers and timecodes, and Inter at 11 and 12 px.
+//! Scroder's dark theme: graphite panels with a faint green cast on a near
+//! black window, darker wells for fields and lists, and a bright aqua
+//! (#00FFC7) for the selected tool, switches, focus and the main action,
+//! with dark text and icons on it. Numbers and timecodes are aqua, the
+//! playhead is amber so it stands out over clips, and the text is Inter at
+//! 11 and 12 px.
 //!
 //! Spacing follows a 4 px grid: controls are 24 px tall with 4 px corners,
-//! and panels have 4 px corners and sit 4 px apart.
+//! and panels have 6 px corners and sit 4 px apart.
 
 use std::sync::Arc;
 
@@ -42,7 +44,9 @@ pub struct Palette {
     pub clip_image_head: Color32,
     pub clip_audio: Color32,
     pub clip_audio_head: Color32,
-    pub clip_caption: Color32,
+    /// The zoom blocks and other things Scroder works out by itself.
+    pub smart: Color32,
+    pub smart_hi: Color32,
     pub wave: Color32,
     pub danger: Color32,
     pub danger_soft: Color32,
@@ -57,66 +61,67 @@ pub struct Palette {
     pub focus: Color32,
 }
 
-/// The green of the application icon and the logo in the title bar
-/// (`scripts/make_icons.py` draws the icon in this color).
+/// The aqua of the application icon and the logo in the title bar, the same
+/// as the accent (`scripts/make_icons.py` draws the icon in this color).
 #[cfg_attr(not(test), allow(dead_code))]
-pub const BRAND_PRIMARY: Color32 = Color32::from_rgb(66, 160, 70);
+pub const BRAND_PRIMARY: Color32 = Color32::from_rgb(0x00, 0xFF, 0xC7);
 
-/// FilmCraft's dark look: grey panels on black, wells darker than the panel,
-/// neutral greys that keep footage and color tools perceptually accurate,
-/// and a blue accent.
+/// Graphite with a little green in it, so the window feels like Scroder's
+/// own while footage and color tools are still judged against near-neutral
+/// greys.
 pub const DARK: Palette = Palette {
-    bg: Color32::from_rgb(0x00, 0x00, 0x00),
-    panel_top: Color32::from_rgb(0x1D, 0x1D, 0x1D),
-    panel_header: Color32::from_rgb(0x1D, 0x1D, 0x1D),
-    surface: Color32::from_rgb(0x1D, 0x1D, 0x1D),
-    surface_elevated: Color32::from_rgb(0x26, 0x26, 0x26),
-    surface_hover: Color32::from_rgb(0x2C, 0x2C, 0x2C),
-    surface_active: Color32::from_rgb(0x4B, 0x4B, 0x4B),
-    input_bg: Color32::from_rgb(0x0E, 0x0E, 0x0E),
-    stage_bg: Color32::from_rgb(0x1D, 0x1D, 0x1D),
-    border: Color32::from_rgb(0x30, 0x30, 0x30),
-    border_soft: Color32::from_rgb(0x26, 0x26, 0x26),
-    border_hi: Color32::from_rgb(0x50, 0x50, 0x50),
-    text: Color32::from_rgb(0xD1, 0xD1, 0xD1),
-    text_soft: Color32::from_rgb(0xBB, 0xBB, 0xBB),
-    muted: Color32::from_rgb(0xA6, 0xA6, 0xA6),
-    muted_dim: Color32::from_rgb(0x6E, 0x6E, 0x6E),
-    // Fills carry white text and icons; the lighter blue is for numbers,
-    // timecodes and links on the grey.
-    accent: Color32::from_rgb(0x2F, 0x6B, 0xDF),
-    accent_hi: Color32::from_rgb(0x5C, 0x9F, 0xFF),
-    accent_hover: Color32::from_rgb(0x3D, 0x78, 0xE8),
-    accent_soft: Color32::from_rgb(0x20, 0x2B, 0x40),
-    accent_tint: Color32::from_rgb(0x18, 0x20, 0x2E),
-    on_accent: Color32::WHITE,
-    timecode: Color32::from_rgb(0x5C, 0x9F, 0xFF),
-    playhead: Color32::from_rgb(0x5C, 0x9F, 0xFF),
-    // Clips take their label's color: Iris for video, Caribbean for audio,
-    // Lavender for stills and Rose for titles and captions.
-    clip_video: Color32::from_rgb(0x1E, 0x4E, 0x69),
-    clip_video_head: Color32::from_rgb(0x1E, 0x4E, 0x69),
-    clip_image_head: Color32::from_rgb(0x6B, 0x1C, 0x82),
-    clip_audio: Color32::from_rgb(0x4D, 0x69, 0x34),
-    clip_audio_head: Color32::from_rgb(0x4D, 0x69, 0x34),
-    clip_caption: Color32::from_rgb(0x80, 0x18, 0x36),
-    wave: Color32::from_rgb(0xC7, 0xE9, 0xFA),
+    bg: Color32::from_rgb(0x0C, 0x0F, 0x0E),
+    panel_top: Color32::from_rgb(0x16, 0x1A, 0x18),
+    panel_header: Color32::from_rgb(0x16, 0x1A, 0x18),
+    surface: Color32::from_rgb(0x16, 0x1A, 0x18),
+    surface_elevated: Color32::from_rgb(0x1E, 0x23, 0x21),
+    surface_hover: Color32::from_rgb(0x25, 0x2B, 0x28),
+    surface_active: Color32::from_rgb(0x33, 0x3D, 0x38),
+    input_bg: Color32::from_rgb(0x0A, 0x0D, 0x0C),
+    stage_bg: Color32::from_rgb(0x12, 0x15, 0x14),
+    border: Color32::from_rgb(0x28, 0x2F, 0x2C),
+    border_soft: Color32::from_rgb(0x1F, 0x25, 0x22),
+    border_hi: Color32::from_rgb(0x3E, 0x4A, 0x44),
+    text: Color32::from_rgb(0xE2, 0xE8, 0xE4),
+    text_soft: Color32::from_rgb(0xC0, 0xC9, 0xC4),
+    muted: Color32::from_rgb(0x93, 0x9E, 0x98),
+    muted_dim: Color32::from_rgb(0x5F, 0x69, 0x64),
+    // The aqua is light, so fills carry dark text and icons; on the panels
+    // it is bright enough for numbers, timecodes and links as it is.
+    accent: Color32::from_rgb(0x00, 0xFF, 0xC7),
+    accent_hi: Color32::from_rgb(0x00, 0xFF, 0xC7),
+    accent_hover: Color32::from_rgb(0x66, 0xFF, 0xDB),
+    accent_soft: Color32::from_rgb(0x0C, 0x3D, 0x34),
+    accent_tint: Color32::from_rgb(0x0A, 0x27, 0x22),
+    on_accent: Color32::from_rgb(0x04, 0x1F, 0x19),
+    timecode: Color32::from_rgb(0x00, 0xFF, 0xC7),
+    playhead: Color32::from_rgb(0xFF, 0xB8, 0x4D),
+    // Video clips are teal, stills plum and sound slate blue, so none of
+    // them reads as the green of the controls.
+    clip_video: Color32::from_rgb(0x1C, 0x52, 0x55),
+    clip_video_head: Color32::from_rgb(0x1C, 0x52, 0x55),
+    clip_image_head: Color32::from_rgb(0x5A, 0x2E, 0x6E),
+    clip_audio: Color32::from_rgb(0x2B, 0x46, 0x6E),
+    clip_audio_head: Color32::from_rgb(0x2B, 0x46, 0x6E),
+    smart: Color32::from_rgb(0x3C, 0xC4, 0x7C),
+    smart_hi: Color32::from_rgb(0x9B, 0xEB, 0xBE),
+    wave: Color32::from_rgb(0xCC, 0xE4, 0xF5),
     danger: Color32::from_rgb(0xF0, 0x60, 0x60),
     danger_soft: Color32::from_rgb(0x3A, 0x1A, 0x1A),
     danger_border: Color32::from_rgb(0x6E, 0x2C, 0x2C),
     danger_text: Color32::from_rgb(0xFF, 0x9C, 0x96),
-    success: Color32::from_rgb(0x3B, 0x8F, 0x3A),
-    success_soft: Color32::from_rgb(0x1E, 0x33, 0x1D),
-    success_text: Color32::from_rgb(0x85, 0xDC, 0x6A),
+    success: Color32::from_rgb(0x2E, 0x9E, 0x5B),
+    success_soft: Color32::from_rgb(0x17, 0x30, 0x22),
+    success_text: Color32::from_rgb(0x7F, 0xE0, 0xA6),
     caution: Color32::from_rgb(0xF0, 0xBE, 0x5A),
     caution_soft: Color32::from_rgb(0x34, 0x2B, 0x16),
-    toggle_off: Color32::from_rgb(0x4B, 0x4B, 0x4B),
-    focus: Color32::from_rgb(0x57, 0x94, 0xEC),
+    toggle_off: Color32::from_rgb(0x3E, 0x47, 0x43),
+    focus: Color32::from_rgb(0x00, 0xFF, 0xC7),
 };
 
 /// Corner radii: controls, and the panels and cards that hold them.
 pub const RADIUS: u8 = 4;
-pub const RADIUS_PANEL: u8 = 4;
+pub const RADIUS_PANEL: u8 = 6;
 
 /// Height of buttons, fields and other controls.
 pub const CONTROL_H: f32 = 24.0;
@@ -137,6 +142,17 @@ pub const MOTION_SECS: f32 = 0.14;
 
 pub fn pal() -> &'static Palette {
     &DARK
+}
+
+/// Text and icons to draw on `fill`: dark on light colors such as the
+/// accent, white on dark ones.
+pub fn ink_on(fill: Color32) -> Color32 {
+    let lum = 0.2126 * fill.r() as f32 + 0.7152 * fill.g() as f32 + 0.0722 * fill.b() as f32;
+    if lum > 150.0 {
+        DARK.on_accent
+    } else {
+        Color32::WHITE
+    }
 }
 
 /// A busy indicator. Unlike `egui::Spinner`, which asks for a new frame at

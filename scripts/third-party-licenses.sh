@@ -15,7 +15,7 @@ out=THIRD-PARTY-LICENSES.txt
 
 cargo about generate --locked --fail --config about.toml --output-file "$out.part" about.hbs
 cat resources/fonts/Inter-LICENSE.txt >> "$out.part"
-printf '\n%s\nPHOSPHOR ICONS\n\n' "================================================================================" >> "$out.part"
-cat resources/fonts/Phosphor-LICENSE.txt >> "$out.part"
+printf '\n%s\nLUCIDE ICONS\n\n' "================================================================================" >> "$out.part"
+cat resources/icons/lucide/LICENSE >> "$out.part"
 mv "$out.part" "$out"
 echo "Wrote $out"

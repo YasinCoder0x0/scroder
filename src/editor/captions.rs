@@ -642,6 +642,7 @@ mod tests {
                 afx: AudioFx::default(),
                 transition_in: None,
                 transition_out: None,
+                screen: None,
             }],
             size: (320, 180),
             fps: 30,

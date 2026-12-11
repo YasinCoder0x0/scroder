@@ -202,8 +202,12 @@ impl App {
 // ---------------------------------------------------------------------------
 
 /// The card's size in each state.
-pub(super) const CARD_SIZE: Vec2 = vec2(680.0, 158.0);
-const HEADER_H: f32 = 36.0;
+pub(super) const CARD_SIZE: Vec2 = vec2(742.0, 144.0);
+const HEADER_H: f32 = 34.0;
+/// Side padding of the card's body.
+const PAD: f32 = 16.0;
+/// Height of the card's buttons and of the source control.
+const BUTTON_H: f32 = 36.0;
 const RECORD_RED: Color32 = Color32::from_rgb(229, 72, 77);
 const RECORD_RED_HI: Color32 = Color32::from_rgb(242, 94, 99);
 
@@ -245,168 +249,242 @@ pub(super) struct CardActions {
     pub request: Option<CardRequest>,
 }
 
-/// A tile with an icon over a short label (capture modes and inputs).
-fn card_tile(
-    ui: &mut egui::Ui,
-    rect: Rect,
-    icon: Icon,
-    label: &str,
-    active: bool,
-    enabled: bool,
-    crossed: bool,
-    tip: &str,
-) -> bool {
-    let p = pal();
-    let resp = ui.interact(
-        rect,
-        ui.scope_id().with(("card-tile", label)),
-        Sense::click(),
-    );
-    let hovered = resp.hovered() && enabled;
-    let (fill, stroke) = if active && enabled {
-        (p.accent_tint, Stroke::new(1.5, p.accent))
-    } else if hovered {
-        (p.surface_hover, Stroke::new(1.0, p.border_hi))
-    } else {
-        (p.surface_elevated, Stroke::new(1.0, p.border_soft))
-    };
-    ui.painter().rect(
-        rect,
-        CornerRadius::same(8),
-        fill,
-        stroke,
-        StrokeKind::Inside,
-    );
-    let fg = if !enabled {
-        p.muted_dim
-    } else if active {
-        p.accent_hi
-    } else {
-        p.muted
-    };
-    let icon_rect =
-        Rect::from_center_size(pos2(rect.center().x, rect.top() + 27.0), Vec2::splat(26.0));
-    icons::paint(ui.painter(), icon_rect, icon, fg);
-    if crossed {
-        ui.painter().line_segment(
-            [
-                icon_rect.left_bottom() + vec2(1.0, -1.0),
-                icon_rect.right_top() + vec2(-1.0, 1.0),
-            ],
-            Stroke::new(1.6, fg),
-        );
-    }
-    ui.painter().text(
-        pos2(rect.center().x, rect.bottom() - 14.0),
-        Align2::CENTER_CENTER,
-        label,
-        FontId::new(12.5, theme::bold()),
-        if active && enabled { p.text } else { fg },
-    );
-    if hovered {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    resp.on_hover_text(tip).clicked() && enabled
+/// The look of a card button.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// The main action: the accent.
+    Primary,
+    /// Record and Stop.
+    Record,
+    Secondary,
 }
 
-/// A round button with an icon and a caption underneath.
-fn round_button(
-    ui: &mut egui::Ui,
-    center: Pos2,
-    radius: f32,
-    fill: Color32,
-    fill_hover: Color32,
-    icon: Icon,
+/// Lays out an icon and a label side by side, centred in `rect`, with an
+/// optional key hint after the label.
+fn icon_label(
+    painter: &egui::Painter,
+    rect: Rect,
+    icon: Option<Icon>,
+    label: &str,
+    key: Option<&str>,
+    fg: Color32,
     icon_color: Color32,
-    caption: &str,
+) {
+    const ICON: f32 = 16.0;
+    const GAP: f32 = 8.0;
+    let font = FontId::new(13.0, theme::bold());
+    let galley = painter.layout_no_wrap(label.to_string(), font, fg);
+    let key = key.map(|k| {
+        painter.layout_no_wrap(
+            k.to_string(),
+            FontId::new(theme::TEXT_SMALL, theme::bold()),
+            fg.gamma_multiply(0.62),
+        )
+    });
+    let mut total = galley.size().x;
+    if icon.is_some() {
+        total += ICON + if label.is_empty() { 0.0 } else { GAP };
+    }
+    if let Some(k) = &key {
+        total += GAP + k.size().x;
+    }
+    let mut x = (rect.center().x - total / 2.0).round();
+    let cy = rect.center().y;
+    if let Some(icon) = icon {
+        icons::paint(
+            painter,
+            Rect::from_min_size(pos2(x, cy - ICON / 2.0), Vec2::splat(ICON)),
+            icon,
+            icon_color,
+        );
+        x += ICON + GAP;
+    }
+    let text_y = (cy - galley.size().y / 2.0).round();
+    let text_w = galley.size().x;
+    painter.galley(pos2(x, text_y), galley, fg);
+    x += text_w;
+    if let Some(k) = key {
+        let y = (cy - k.size().y / 2.0).round();
+        painter.galley(pos2(x + GAP, y), k, fg);
+    }
+}
+
+/// A card button: an icon and a label on a filled, slightly rounded box.
+#[allow(clippy::too_many_arguments)]
+fn button(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    id: &str,
+    icon: Icon,
+    label: &str,
+    key: Option<&str>,
+    kind: Kind,
     tip: &str,
 ) -> bool {
     let p = pal();
-    let hit = Rect::from_center_size(center, Vec2::splat(radius * 2.0));
-    let resp = ui.interact(
-        hit,
-        ui.scope_id().with(("card-round", caption)),
-        Sense::click(),
-    );
+    let resp = ui.interact(rect, ui.scope_id().with(("card-button", id)), Sense::click());
     let hovered = resp.hovered();
+    let (fill, stroke, fg, icon_color) = match (kind, hovered) {
+        (Kind::Primary, false) => (p.accent, p.accent, p.on_accent, p.on_accent),
+        (Kind::Primary, true) => (p.accent_hover, p.accent_hover, p.on_accent, p.on_accent),
+        (Kind::Record, false) => (RECORD_RED, RECORD_RED, Color32::WHITE, Color32::WHITE),
+        (Kind::Record, true) => (RECORD_RED_HI, RECORD_RED_HI, Color32::WHITE, Color32::WHITE),
+        (Kind::Secondary, false) => (p.surface_elevated, p.border, p.text, p.text),
+        (Kind::Secondary, true) => (p.surface_hover, p.border_hi, p.text, p.text),
+    };
     ui.painter().rect(
-        hit,
-        CornerRadius::same(crate::theme::RADIUS),
-        if hovered { fill_hover } else { fill },
-        Stroke::new(
-            1.0,
-            Color32::from_white_alpha(if hovered { 40 } else { 22 }),
-        ),
+        rect,
+        CornerRadius::same(theme::RADIUS),
+        fill,
+        Stroke::new(1.0, stroke),
         StrokeKind::Inside,
     );
-    let s = (radius * 0.8).max(16.0);
-    icons::paint(
-        ui.painter(),
-        Rect::from_center_size(center, Vec2::splat(s)),
-        icon,
-        icon_color,
-    );
-    ui.painter().text(
-        pos2(center.x, center.y + radius + 13.0),
-        Align2::CENTER_CENTER,
-        caption,
-        FontId::new(12.0, theme::bold()),
-        if hovered { p.text } else { p.muted },
-    );
+    icon_label(ui.painter(), rect, Some(icon), label, key, fg, icon_color);
     if hovered {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     resp.on_hover_text(tip).clicked()
 }
 
-/// The big record button: a red disc with a white core.
-fn record_button(ui: &mut egui::Ui, center: Pos2, radius: f32) -> bool {
+/// The source choice: Screen, Window and Region as one segmented control.
+/// Returns the mode clicked.
+fn source_control(ui: &mut egui::Ui, rect: Rect, info: &CardInfo) -> Option<CaptureMode> {
     let p = pal();
-    let hit = Rect::from_center_size(center, Vec2::splat(radius * 2.0));
-    let resp = ui.interact(hit, ui.scope_id().with("card-record"), Sense::click());
-    let hovered = resp.hovered();
-    if hovered {
-        ui.painter().rect_filled(
-            hit.expand(4.0),
-            CornerRadius::same(crate::theme::RADIUS + 2),
-            RECORD_RED.gamma_multiply(0.22),
-        );
-    }
+    let mut picked = None;
     ui.painter().rect(
-        hit,
-        CornerRadius::same(crate::theme::RADIUS),
-        if hovered { RECORD_RED_HI } else { RECORD_RED },
-        Stroke::new(2.0, Color32::from_white_alpha(60)),
+        rect,
+        CornerRadius::same(theme::RADIUS),
+        p.input_bg,
+        Stroke::new(1.0, p.border),
         StrokeKind::Inside,
     );
-    ui.painter()
-        .circle_filled(center, radius * 0.34, Color32::WHITE);
-    ui.painter().text(
-        pos2(center.x, center.y + radius + 13.0),
-        Align2::CENTER_CENTER,
-        "Record · F9",
-        FontId::new(12.0, theme::bold()),
-        if hovered { p.text } else { p.muted },
+    let w = rect.width() / 3.0;
+    for (i, mode) in CaptureMode::ALL.iter().enumerate() {
+        let seg = Rect::from_min_size(pos2(rect.left() + i as f32 * w, rect.top()), vec2(w, rect.height()));
+        let enabled = info.modes[i];
+        let active = info.mode == *mode && enabled;
+        let resp = ui.interact(seg, ui.scope_id().with(("card-source", i)), Sense::click());
+        let hovered = resp.hovered() && enabled;
+        let inner = seg.shrink(3.0);
+        if active {
+            ui.painter().rect(
+                inner,
+                CornerRadius::same(theme::RADIUS.saturating_sub(1)),
+                p.surface_active,
+                Stroke::NONE,
+                StrokeKind::Inside,
+            );
+        } else if hovered {
+            ui.painter()
+                .rect_filled(inner, CornerRadius::same(theme::RADIUS.saturating_sub(1)), p.surface_hover);
+        }
+        let (fg, icon_color) = if !enabled {
+            (p.muted_dim, p.muted_dim)
+        } else if active {
+            (p.text, p.accent)
+        } else if hovered {
+            (p.text, p.text)
+        } else {
+            (p.muted, p.muted)
+        };
+        icon_label(ui.painter(), seg, Some(mode.icon()), mode.label(), None, fg, icon_color);
+        let tip = match mode {
+            _ if !enabled => "Not available on this system",
+            CaptureMode::Screen if info.displays > 1 && active => {
+                "Record a whole display: click again for the next display"
+            }
+            CaptureMode::Screen => "Record a whole display",
+            CaptureMode::Window => "Record one window",
+            CaptureMode::Region => "Draw an area to record",
+        };
+        if hovered {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if resp.on_hover_text(tip).clicked() && enabled {
+            picked = Some(*mode);
+        }
+    }
+    picked
+}
+
+/// An input that is on or off: system audio, the microphone or the camera.
+/// `state` is `None` when the input is not available.
+#[allow(clippy::too_many_arguments)]
+fn input_toggle(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    on_icon: Icon,
+    off_icon: Icon,
+    label: &str,
+    state: Option<bool>,
+    what: &str,
+) -> bool {
+    let p = pal();
+    let resp = ui.interact(rect, ui.scope_id().with(("card-input", label)), Sense::click());
+    let enabled = state.is_some();
+    let on = state == Some(true);
+    let hovered = resp.hovered() && enabled;
+    let (fill, stroke) = match (on, hovered) {
+        (true, false) => (p.accent_tint, p.accent_soft),
+        (true, true) => (p.accent_soft, p.accent_soft),
+        (false, false) => (Color32::TRANSPARENT, p.border),
+        (false, true) => (p.surface_hover, p.border_hi),
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(theme::RADIUS),
+        fill,
+        Stroke::new(1.0, stroke),
+        StrokeKind::Inside,
     );
+    let (fg, icon_color) = if !enabled {
+        (p.muted_dim, p.muted_dim)
+    } else if on {
+        (p.text, p.accent)
+    } else {
+        (p.muted, p.muted)
+    };
+    let icon = if on { on_icon } else { off_icon };
+    icon_label(ui.painter(), rect, Some(icon), label, None, fg, icon_color);
     if hovered {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    resp.on_hover_text("Start recording (F9)").clicked()
+    let tip = match state {
+        None => format!("{what}: not available"),
+        Some(true) => format!("{what} on: click to turn off"),
+        Some(false) => format!("{what} off: click to turn on"),
+    };
+    resp.on_hover_text(tip).clicked() && enabled
 }
 
-fn group_label(ui: &egui::Ui, pos: Pos2, text: &str) {
+/// A small caption over a group of controls.
+fn caption(ui: &egui::Ui, pos: Pos2, text: &str) {
     ui.painter().text(
         pos,
         Align2::LEFT_BOTTOM,
         text,
-        FontId::new(10.5, theme::bold()),
-        pal().muted_dim,
+        FontId::new(theme::TEXT_SMALL, theme::bold()),
+        pal().muted,
     );
 }
 
-fn divider(ui: &egui::Ui, x: f32, body: Rect) {
+/// A line of secondary text, cut short to `width`.
+fn note(ui: &egui::Ui, pos: Pos2, text: &str, width: f32, align: Align2) {
+    let p = pal();
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        text.to_string(),
+        FontId::proportional(theme::TEXT_SMALL + 0.5),
+        p.muted,
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(40.0));
+    let galley = ui.painter().layout_job(job);
+    let rect = align.anchor_size(pos, galley.size());
+    ui.painter().galley(rect.min, galley, p.muted);
+}
+
+fn divider(ui: &egui::Ui, x: f32, top: f32, bottom: f32) {
     ui.painter().line_segment(
-        [pos2(x, body.top() + 14.0), pos2(x, body.bottom() - 14.0)],
+        [pos2(x.round() + 0.5, top), pos2(x.round() + 0.5, bottom)],
         Stroke::new(1.0, pal().border),
     );
 }
@@ -418,6 +496,21 @@ fn fmt_elapsed(elapsed: Duration) -> String {
     } else {
         format!("{:02}:{:02}", s / 60, s % 60)
     }
+}
+
+/// Lays out buttons of the given widths from the right edge of `body`,
+/// vertically centred on `cy`, 8 px apart. Returns their rects, rightmost
+/// first.
+fn from_right(body: Rect, cy: f32, widths: &[f32]) -> Vec<Rect> {
+    let mut right = body.right();
+    widths
+        .iter()
+        .map(|w| {
+            let r = Rect::from_min_size(pos2(right - w, (cy - BUTTON_H / 2.0).round()), vec2(*w, BUTTON_H));
+            right -= w + 8.0;
+            r
+        })
+        .collect()
 }
 
 /// Paints the whole card and returns what was clicked.
@@ -432,64 +525,47 @@ pub(super) fn card(
     let p = pal();
     let mut acts = CardActions::default();
 
-    // Card body with a soft top highlight.
+    // The card and its title bar.
     ui.painter().rect(
         rect,
-        CornerRadius::same(12),
+        CornerRadius::same(theme::RADIUS_PANEL + 2),
         p.surface,
         Stroke::new(1.0, p.border_hi),
         StrokeKind::Inside,
     );
     let header = Rect::from_min_size(rect.min, vec2(rect.width(), HEADER_H));
-    ui.painter().rect_filled(
-        header.shrink(1.0),
-        CornerRadius {
-            nw: 11,
-            ne: 11,
-            sw: 0,
-            se: 0,
-        },
-        p.panel_top,
-    );
     ui.painter().line_segment(
-        [header.left_bottom(), header.right_bottom()],
+        [
+            pos2(header.left() + 1.0, header.bottom() - 0.5),
+            pos2(header.right() - 1.0, header.bottom() - 0.5),
+        ],
         Stroke::new(1.0, p.border_soft),
     );
 
-    // Header: drag anywhere except the window buttons.
-    let buttons_w = 2.0 * 30.0 + 8.0;
-    let drag_rect = Rect::from_min_max(
-        header.min,
-        pos2(header.right() - buttons_w, header.bottom()),
-    );
-    let drag = ui.interact(
-        drag_rect,
-        ui.scope_id().with("card-drag"),
-        Sense::click_and_drag(),
-    );
+    // Drag the card by its title bar, except the window buttons.
+    const WIN_W: f32 = 32.0;
+    let drag_rect = Rect::from_min_max(header.min, pos2(header.right() - 2.0 * WIN_W - 8.0, header.bottom()));
+    let drag = ui.interact(drag_rect, ui.scope_id().with("card-drag"), Sense::click_and_drag());
     if drag.drag_started() {
         ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
     }
-    if drag.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::Grab);
-    }
-    let logo_rect = Rect::from_center_size(
-        pos2(header.left() + 22.0, header.center().y),
-        Vec2::splat(20.0),
-    );
+    let logo_rect = Rect::from_center_size(pos2(header.left() + PAD + 8.0, header.center().y), Vec2::splat(16.0));
     ui.painter().image(
         logo.id(),
         logo_rect,
         Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
         Color32::WHITE,
     );
-    ui.painter().text(
-        pos2(logo_rect.right() + 8.0, header.center().y),
-        Align2::LEFT_CENTER,
-        "Scroder Recorder",
-        FontId::new(13.5, theme::bold()),
+    let title = ui.painter().layout_no_wrap(
+        "Scroder Recorder".into(),
+        FontId::new(theme::TEXT_TITLE, theme::bold()),
         p.text,
     );
+    let title_w = title.size().x;
+    let title_pos = pos2(logo_rect.right() + 8.0, (header.center().y - title.size().y / 2.0).round());
+    ui.painter().galley(title_pos, title, p.text);
+
+    // The state, as a dot and a word after the title.
     let (state_text, state_color) = match view {
         CardView::Ready { .. } => ("Ready", p.success_text),
         CardView::Countdown(_) => ("Starting", p.caution),
@@ -498,81 +574,35 @@ pub(super) fn card(
         CardView::Recording { .. } => ("Recording", RECORD_RED_HI),
         CardView::Saved { .. } => ("Saved", p.success_text),
     };
-    let title_w = ui
-        .painter()
-        .layout_no_wrap(
-            "Scroder Recorder".into(),
-            FontId::new(13.5, theme::bold()),
-            p.text,
-        )
-        .size()
-        .x;
-    let pill_x = logo_rect.right() + 8.0 + title_w + 10.0;
-    let galley = ui.painter().layout_no_wrap(
-        state_text.into(),
-        FontId::new(10.0, theme::bold()),
-        state_color,
+    let dot = pos2(title_pos.x + title_w + 14.0, header.center().y);
+    ui.painter().circle_filled(dot, 3.5, state_color);
+    ui.painter().text(
+        pos2(dot.x + 9.0, header.center().y),
+        Align2::LEFT_CENTER,
+        state_text,
+        FontId::proportional(theme::TEXT_BODY),
+        p.muted,
     );
-    let pill = Rect::from_min_size(
-        pos2(pill_x, header.center().y - 9.0),
-        vec2(galley.size().x + 16.0, 18.0),
-    );
-    ui.painter().rect_filled(
-        pill,
-CornerRadius::same(crate::theme::RADIUS),
-        state_color.gamma_multiply(0.16),
-    );
-    ui.painter().galley(
-        pos2(pill.left() + 8.0, pill.center().y - galley.size().y / 2.0),
-        galley,
-        state_color,
-    );
-    if let CardView::Ready { summary, fps } = view {
-        let text = format!("{summary} · {fps} fps");
-        let mut job =
-            egui::text::LayoutJob::simple_singleline(text, FontId::proportional(12.5), p.muted);
-        job.wrap = egui::text::TextWrapping::truncate_at_width(
-            (header.right() - buttons_w - pill.right() - 20.0).max(40.0),
-        );
-        let galley = ui.painter().layout_job(job);
-        ui.painter().galley(
-            pos2(
-                pill.right() + 10.0,
-                header.center().y - galley.size().y / 2.0,
-            ),
-            galley,
-            p.muted,
-        );
-    }
-    for (i, (icon, tip)) in [(Icon::Close, "Close"), (Icon::WinMinimize, "Minimize")]
-        .iter()
-        .enumerate()
-    {
-        let r = Rect::from_center_size(
-            pos2(header.right() - 18.0 - i as f32 * 30.0, header.center().y),
-            vec2(26.0, 22.0),
+
+    for (i, (icon, tip)) in [(Icon::Close, "Close"), (Icon::WinMinimize, "Minimize")].iter().enumerate() {
+        let r = Rect::from_min_size(
+            pos2(header.right() - 6.0 - (i as f32 + 1.0) * WIN_W, header.top() + 5.0),
+            vec2(WIN_W, HEADER_H - 10.0),
         );
         let resp = ui.interact(r, ui.scope_id().with(("card-win", i)), Sense::click());
-        if resp.hovered() {
+        let hovered = resp.hovered();
+        if hovered {
             ui.painter().rect_filled(
                 r,
-                CornerRadius::same(5),
-                if i == 0 {
-                    p.danger.gamma_multiply(0.85)
-                } else {
-                    p.surface_hover
-                },
+                CornerRadius::same(theme::RADIUS),
+                if i == 0 { p.danger } else { p.surface_hover },
             );
         }
         icons::paint(
             ui.painter(),
-            r.shrink2(vec2(8.0, 6.0)),
+            Rect::from_center_size(r.center(), Vec2::splat(14.0)),
             *icon,
-            if resp.hovered() {
-                Color32::WHITE
-            } else {
-                p.muted
-            },
+            if hovered { Color32::WHITE } else { p.muted },
         );
         if resp.on_hover_text(*tip).clicked() {
             if i == 0 {
@@ -583,331 +613,160 @@ CornerRadius::same(crate::theme::RADIUS),
         }
     }
 
-    let body =
-        Rect::from_min_max(pos2(rect.left(), header.bottom()), rect.max).shrink2(vec2(16.0, 0.0));
+    let body = Rect::from_min_max(pos2(rect.left() + PAD, header.bottom()), pos2(rect.right() - PAD, rect.bottom()));
     match view {
-        CardView::Ready { .. } => {
-            // Capture mode
-            let tile = vec2(80.0, 74.0);
-            let top = body.center().y - tile.y / 2.0 + 8.0;
-            group_label(ui, pos2(body.left(), top - 5.0), "CAPTURE");
-            for (i, mode) in CaptureMode::ALL.iter().enumerate() {
-                let r =
-                    Rect::from_min_size(pos2(body.left() + i as f32 * (tile.x + 6.0), top), tile);
-                let tip = match mode {
-                    CaptureMode::Screen if info.displays > 1 && info.mode == CaptureMode::Screen => {
-                        "Record a whole display: click again to switch display"
-                    }
-                    CaptureMode::Screen => "Record a whole display",
-                    CaptureMode::Window => "Record one window",
-                    CaptureMode::Region => "Draw an area to record",
-                };
-                if card_tile(
-                    ui,
-                    r,
-                    mode.icon(),
-                    mode.label(),
-                    info.mode == *mode,
-                    info.modes[i],
-                    false,
-                    tip,
-                ) {
-                    acts.request = Some(CardRequest::Mode(*mode));
-                }
-            }
-            let x = body.left() + 3.0 * (tile.x + 6.0) + 8.0;
-            divider(ui, x, body);
+        CardView::Ready { summary, fps } => {
+            // Captions, the controls under them, and what will be recorded.
+            let caption_y = body.top() + 26.0;
+            let row = Rect::from_min_size(pos2(body.left(), caption_y + 8.0), vec2(body.width(), BUTTON_H));
+            let cy = row.center().y;
 
-            // Inputs
-            let left = x + 14.0;
-            group_label(ui, pos2(left, top - 5.0), "INPUTS");
+            let source = Rect::from_min_size(row.min, vec2(264.0, BUTTON_H));
+            caption(ui, pos2(source.left(), caption_y), "Source");
+            if let Some(mode) = source_control(ui, source, info) {
+                acts.request = Some(CardRequest::Mode(mode));
+            }
+            note(
+                ui,
+                pos2(source.left(), row.bottom() + 9.0),
+                &format!("{summary} · {fps} fps"),
+                380.0,
+                Align2::LEFT_TOP,
+            );
+
+            let split = source.right() + 16.0;
+            divider(ui, split, caption_y - 12.0, row.bottom());
+            let inputs_left = split + 16.0;
+            caption(ui, pos2(inputs_left, caption_y), "Audio and camera");
             let inputs = [
-                (
-                    Icon::Speaker,
-                    "System",
-                    info.system_audio,
-                    CardRequest::SystemAudio,
-                    "System audio",
-                ),
-                (
-                    Icon::Microphone,
-                    "Mic",
-                    Some(info.microphone),
-                    CardRequest::Microphone,
-                    "Microphone",
-                ),
-                (
-                    Icon::Camera,
-                    "Camera",
-                    info.camera,
-                    CardRequest::Camera,
-                    "Webcam overlay",
-                ),
+                (Icon::Speaker, Icon::SpeakerOff, "System", info.system_audio, CardRequest::SystemAudio, "System audio"),
+                (Icon::Microphone, Icon::MicrophoneOff, "Mic", Some(info.microphone), CardRequest::Microphone, "Microphone"),
+                (Icon::Video, Icon::VideoOff, "Camera", info.camera, CardRequest::Camera, "Webcam overlay"),
             ];
-            for (i, (icon, label, state, request, what)) in inputs.into_iter().enumerate() {
-                let r = Rect::from_min_size(pos2(left + i as f32 * (tile.x + 6.0), top), tile);
-                let on = state.unwrap_or(false);
-                let tip = match state {
-                    None => format!("{what} is not available"),
-                    Some(true) => format!("{what} on: click to turn off"),
-                    Some(false) => format!("{what} off: click to turn on"),
-                };
-                if card_tile(ui, r, icon, label, on, state.is_some(), !on, &tip) {
+            const INPUT_W: f32 = 84.0;
+            for (i, (on_icon, off_icon, label, state, request, what)) in inputs.into_iter().enumerate() {
+                let r = Rect::from_min_size(
+                    pos2(inputs_left + i as f32 * (INPUT_W + 6.0), row.top()),
+                    vec2(INPUT_W, BUTTON_H),
+                );
+                if input_toggle(ui, r, on_icon, off_icon, label, state, what) {
                     acts.request = Some(request);
                 }
             }
 
-            // Actions
-            let rec = pos2(body.right() - 40.0, body.center().y - 8.0);
-            divider(ui, rec.x - 58.0, body);
-            if record_button(ui, rec, 32.0) {
+            let record = from_right(body, cy, &[118.0])[0];
+            divider(ui, record.left() - 16.0, caption_y - 12.0, row.bottom());
+            if button(ui, record, "record", Icon::Record, "Record", Some("F9"), Kind::Record, "Start recording (F9)") {
                 acts.start = true;
             }
         }
-        CardView::Recording {
-            elapsed,
-            paused,
-            size,
-            fps,
-        } => {
+        CardView::Recording { elapsed, paused, size, fps } => {
+            let cy = body.center().y;
+            // The time, with a light that pulses while recording.
             let pulse = ((ui.ctx().input(|i| i.time) * 2.4).sin() * 0.5 + 0.5) as f32;
-            let dot = pos2(body.left() + 8.0, body.center().y - 10.0);
-            let color = if *paused {
-                p.caution
-            } else {
-                RECORD_RED.gamma_multiply(0.55 + 0.45 * pulse)
-            };
-            ui.painter().circle_filled(dot, 7.0, color);
+            let light = pos2(body.left() + 6.0, cy - 9.0);
+            let color = if *paused { p.caution } else { RECORD_RED.gamma_multiply(0.55 + 0.45 * pulse) };
+            ui.painter().circle_filled(light, 6.0, color);
             ui.painter().text(
-                pos2(dot.x + 18.0, dot.y),
+                pos2(light.x + 16.0, light.y),
                 Align2::LEFT_CENTER,
                 fmt_elapsed(*elapsed),
-                FontId::new(30.0, egui::FontFamily::Monospace),
-                if *paused { p.muted } else { Color32::WHITE },
+                FontId::new(28.0, egui::FontFamily::Monospace),
+                if *paused { p.muted } else { p.text },
             );
-            let meta = if *fps >= 1.0 {
-                format!("{fps:.0} fps · {size}")
-            } else {
-                size.clone()
-            };
-            let mut line = meta;
+            let mut line = if *fps >= 1.0 { format!("{fps:.0} fps · {size}") } else { size.clone() };
             if audio.0 {
                 line.push_str(" · System audio");
             }
             if audio.1 {
                 line.push_str(" · Mic");
             }
-            ui.painter().text(
-                pos2(body.left(), body.center().y + 22.0),
-                Align2::LEFT_CENTER,
-                if *paused {
-                    format!("Paused · {line}")
-                } else {
-                    line
-                },
-                FontId::proportional(11.5),
-                p.muted,
-            );
-
-            let stop = pos2(body.right() - 34.0, body.center().y - 6.0);
-            let hit = Rect::from_center_size(stop, Vec2::splat(56.0));
-            let resp = ui.interact(hit, ui.scope_id().with("card-stop"), Sense::click());
-            let hovered = resp.hovered();
-            ui.painter().circle(
-                stop,
-                28.0,
-                if hovered { RECORD_RED_HI } else { RECORD_RED },
-                Stroke::new(2.0, Color32::from_white_alpha(60)),
-            );
-            ui.painter().rect_filled(
-                Rect::from_center_size(stop, Vec2::splat(18.0)),
-                CornerRadius::same(3),
-                Color32::WHITE,
-            );
-            ui.painter().text(
-                pos2(stop.x, stop.y + 39.0),
-                Align2::CENTER_CENTER,
-                "Stop · F9",
-                FontId::new(10.5, theme::bold()),
-                if hovered { p.text } else { p.muted },
-            );
-            if hovered {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            if *paused {
+                line = format!("Paused · {line}");
             }
-            if resp
-                .on_hover_text("Stop and open in the editor (F9)")
-                .clicked()
-            {
+            note(ui, pos2(body.left(), cy + 14.0), &line, 300.0, Align2::LEFT_CENTER);
+
+            let rects = from_right(body, cy, &[104.0, 112.0, 108.0]);
+            if button(ui, rects[0], "stop", Icon::Stop, "Stop", Some("F9"), Kind::Record, "Stop and open in the editor (F9)") {
                 acts.stop = true;
             }
-            let mut x = stop.x - 74.0;
-            let (icon, caption, tip) = if *paused {
+            let (icon, label, tip) = if *paused {
                 (Icon::Play, "Resume", "Resume recording (F10)")
             } else {
                 (Icon::Pause, "Pause", "Pause recording (F10)")
             };
-            if round_button(
-                ui,
-                pos2(x, stop.y),
-                22.0,
-                p.surface_elevated,
-                p.surface_hover,
-                icon,
-                p.text,
-                caption,
-                tip,
-            ) {
+            if button(ui, rects[1], "pause", icon, label, Some("F10"), Kind::Secondary, tip) {
                 acts.pause = true;
             }
-            x -= 62.0;
-            if round_button(
-                ui,
-                pos2(x, stop.y),
-                22.0,
-                p.surface_elevated,
-                p.surface_hover,
-                Icon::Refresh,
-                p.caution,
-                "Restart",
-                "Discard this take and start again",
-            ) {
+            if button(ui, rects[2], "restart", Icon::Restart, "Restart", None, Kind::Secondary, "Discard this take and start again") {
                 acts.restart = true;
             }
-            divider(ui, x - 40.0, body);
         }
         CardView::Countdown(secs) => {
-            let c = pos2(body.left() + 30.0, body.center().y);
-            ui.painter()
-                .circle_stroke(c, 26.0, Stroke::new(3.0, p.caution));
+            let cy = body.center().y;
+            let c = pos2(body.left() + 24.0, cy);
+            ui.painter().circle_stroke(c, 22.0, Stroke::new(2.5, p.caution));
             ui.painter().text(
                 c,
                 Align2::CENTER_CENTER,
                 secs.to_string(),
-                FontId::new(26.0, theme::bold()),
-                Color32::WHITE,
+                FontId::new(22.0, theme::bold()),
+                p.text,
             );
             ui.painter().text(
-                pos2(c.x + 44.0, c.y - 9.0),
+                pos2(c.x + 38.0, cy - 9.0),
                 Align2::LEFT_CENTER,
                 "Recording starts in a moment",
                 FontId::new(15.0, theme::bold()),
                 p.text,
             );
-            ui.painter().text(
-                pos2(c.x + 44.0, c.y + 12.0),
-                Align2::LEFT_CENTER,
-                "Press Esc to cancel",
-                FontId::proportional(11.5),
-                p.muted,
-            );
-            if round_button(
-                ui,
-                pos2(body.right() - 30.0, body.center().y - 6.0),
-                22.0,
-                p.surface_elevated,
-                p.surface_hover,
-                Icon::Close,
-                p.text,
-                "Cancel",
-                "Cancel the countdown (Esc)",
-            ) {
+            note(ui, pos2(c.x + 38.0, cy + 12.0), "Press Esc to cancel", 300.0, Align2::LEFT_CENTER);
+            let r = from_right(body, cy, &[104.0])[0];
+            if button(ui, r, "cancel", Icon::Close, "Cancel", Some("Esc"), Kind::Secondary, "Cancel the countdown (Esc)") {
                 acts.cancel_countdown = true;
             }
         }
         CardView::Busy { title, detail } => {
-            let spin = Rect::from_center_size(
-                pos2(body.left() + 16.0, body.center().y),
-                Vec2::splat(28.0),
-            );
+            let cy = body.center().y;
+            let spin = Rect::from_center_size(pos2(body.left() + 14.0, cy), Vec2::splat(28.0));
             ui.put(spin, theme::spinner(26.0, p.accent_hi));
             ui.painter().text(
-                pos2(spin.right() + 16.0, body.center().y - 9.0),
+                pos2(spin.right() + 14.0, cy - 9.0),
                 Align2::LEFT_CENTER,
                 *title,
                 FontId::new(15.0, theme::bold()),
                 p.text,
             );
-            ui.painter().text(
-                pos2(spin.right() + 16.0, body.center().y + 12.0),
-                Align2::LEFT_CENTER,
-                *detail,
-                FontId::proportional(11.5),
-                p.muted,
-            );
+            note(ui, pos2(spin.right() + 14.0, cy + 12.0), detail, 400.0, Align2::LEFT_CENTER);
         }
         CardView::Saved { name } => {
-            let c = pos2(body.left() + 18.0, body.center().y);
-            ui.painter()
-                .circle_filled(c, 16.0, p.success.gamma_multiply(0.2));
-            icons::paint(
-                ui.painter(),
-                Rect::from_center_size(c, Vec2::splat(16.0)),
-                Icon::Check,
-                p.success_text,
-            );
+            let cy = body.center().y;
+            let c = pos2(body.left() + 14.0, cy);
+            icons::paint(ui.painter(), Rect::from_center_size(c, Vec2::splat(28.0)), Icon::Done, p.success_text);
             ui.painter().text(
-                pos2(c.x + 28.0, c.y - 9.0),
+                pos2(c.x + 26.0, cy - 9.0),
                 Align2::LEFT_CENTER,
                 "Recording saved",
                 FontId::new(15.0, theme::bold()),
                 p.text,
             );
-            let mut job = egui::text::LayoutJob::simple_singleline(
-                name.clone(),
-                FontId::proportional(11.5),
-                p.muted,
-            );
-            job.wrap = egui::text::TextWrapping::truncate_at_width(260.0);
-            let galley = ui.painter().layout_job(job);
-            ui.painter()
-                .galley(pos2(c.x + 28.0, c.y + 4.0), galley, p.muted);
-            let y = body.center().y - 6.0;
-            let x = body.right() - 30.0;
-            if round_button(
-                ui,
-                pos2(x, y),
-                22.0,
-                p.surface_elevated,
-                p.surface_hover,
-                Icon::Close,
-                p.text,
-                "Close",
-                "Close the card",
-            ) {
+            let rects = from_right(body, cy, &[132.0, 92.0, 140.0]);
+            note(ui, pos2(c.x + 26.0, cy + 12.0), name, rects[2].left() - c.x - 46.0, Align2::LEFT_CENTER);
+            if button(ui, rects[0], "edit", Icon::Edit, "Open in Editor", None, Kind::Primary, "Open the recording in the editor") {
+                acts.edit = true;
+            }
+            if button(ui, rects[1], "dismiss", Icon::Close, "Close", None, Kind::Secondary, "Close the card") {
                 acts.dismiss = true;
             }
-            if round_button(
-                ui,
-                pos2(x - 62.0, y),
-                22.0,
-                p.surface_elevated,
-                p.surface_hover,
-                Icon::Folder,
-                p.text,
-                "Folder",
-                "Show the file in its folder",
-            ) {
+            if button(ui, rects[2], "reveal", Icon::FolderOpen, "Show in Folder", None, Kind::Secondary, "Show the file in its folder") {
                 acts.reveal = true;
-            }
-            if round_button(
-                ui,
-                pos2(x - 124.0, y),
-                22.0,
-                p.accent,
-                p.accent_hover,
-                Icon::Edit,
-                p.on_accent,
-                "Edit",
-                "Open the recording in the editor",
-            ) {
-                acts.edit = true;
             }
         }
     }
     acts
 }
 
-/// Debug builds: `SCRODER_UI_SNAPSHOT_CARD=ready|recording|saved` draws the
+/// Debug builds: `SCRODER_UI_SNAPSHOT_CARD=ready|countdown|busy|recording|saved` draws the
 /// floating card in the main window, for interface snapshots.
 pub(super) fn snapshot_preview(ui: &mut egui::Ui, info: &CardInfo) {
     if !cfg!(debug_assertions) {
@@ -922,6 +781,11 @@ pub(super) fn snapshot_preview(ui: &mut egui::Ui, info: &CardInfo) {
             paused: false,
             size: "48.2 MB".into(),
             fps: 60.0,
+        },
+        "countdown" => CardView::Countdown(3),
+        "busy" => CardView::Busy {
+            title: "Finishing the recording",
+            detail: "Writing the video file",
         },
         "saved" => CardView::Saved {
             name: "Recording 2026-12-07 18-42-10.mp4".into(),

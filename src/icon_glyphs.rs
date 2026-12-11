@@ -127,81 +127,91 @@ pub const ZOOM_IN: char = '\u{E03B}';
 pub const ZOOM_OUT: char = '\u{E03C}';
 /// `lucide/layers.svg`
 pub const LAYERS: char = '\u{E03D}';
-/// `craft/razor.svg`
+/// `scroder/split.svg`
 pub const RAZOR: char = '\u{E03E}';
-/// `craft/selection-arrow.svg`
+/// `scroder/pointer.svg`
 pub const SELECTION_ARROW: char = '\u{E03F}';
-/// `craft/marker.svg`
+/// `scroder/flag.svg`
 pub const MARKER: char = '\u{E040}';
-/// `craft/track-select-forward.svg`
+/// `scroder/select-right.svg`
 pub const TRACK_SELECT_FORWARD: char = '\u{E041}';
-/// `craft/track-select-backward.svg`
+/// `scroder/select-left.svg`
 pub const TRACK_SELECT_BACKWARD: char = '\u{E042}';
-/// `craft/ripple-edit.svg`
+/// `scroder/ripple.svg`
 pub const RIPPLE_EDIT: char = '\u{E043}';
-/// `craft/rolling-edit.svg`
+/// `scroder/roll.svg`
 pub const ROLLING_EDIT: char = '\u{E044}';
-/// `craft/rate-stretch.svg`
+/// `scroder/stretch.svg`
 pub const RATE_STRETCH: char = '\u{E045}';
-/// `craft/slip.svg`
+/// `scroder/slip.svg`
 pub const SLIP: char = '\u{E046}';
-/// `craft/slide.svg`
+/// `scroder/slide.svg`
 pub const SLIDE: char = '\u{E047}';
-/// `craft/go-to-in.svg`
+/// `scroder/to-in.svg`
 pub const GO_TO_IN: char = '\u{E048}';
-/// `craft/go-to-out.svg`
+/// `scroder/to-out.svg`
 pub const GO_TO_OUT: char = '\u{E049}';
-/// `craft/mark-in.svg`
+/// `scroder/in.svg`
 pub const MARK_IN: char = '\u{E04A}';
-/// `craft/mark-out.svg`
+/// `scroder/out.svg`
 pub const MARK_OUT: char = '\u{E04B}';
-/// `craft/play-filled.svg`
+/// `scroder/play.svg`
 pub const PLAY: char = '\u{E04C}';
-/// `craft/pause-filled.svg`
+/// `scroder/pause.svg`
 pub const PAUSE: char = '\u{E04D}';
-/// `craft/step-back-filled.svg`
+/// `scroder/step-back.svg`
 pub const STEP_BACK: char = '\u{E04E}';
-/// `craft/step-forward-filled.svg`
+/// `scroder/step-forward.svg`
 pub const STEP_FORWARD: char = '\u{E04F}';
-/// `craft/circle-filled.svg`
-pub const CIRCLE_FILLED: char = '\u{E050}';
-/// `craft/stop-filled.svg`
+/// `scroder/dot.svg`
+pub const RECORD: char = '\u{E050}';
+/// `scroder/stop.svg`
 pub const STOP: char = '\u{E051}';
-/// `craft/track-sync-lock.svg`
+/// `scroder/track-linked.svg`
 pub const TRACK_SYNC_LOCK: char = '\u{E052}';
-/// `craft/track-lock-open.svg`
+/// `scroder/track-open.svg`
 pub const TRACK_LOCK_OPEN: char = '\u{E053}';
-/// `craft/track-mic.svg`
+/// `scroder/track-voice.svg`
 pub const TRACK_MIC: char = '\u{E054}';
-/// `craft/track-keyframes.svg`
+/// `scroder/track-keys.svg`
 pub const TRACK_KEYFRAMES: char = '\u{E055}';
-/// `craft/fx.svg`
+/// `scroder/wand.svg`
 pub const FX: char = '\u{E056}';
-/// `craft/fx-box.svg`
+/// `scroder/wand-box.svg`
 pub const FX_BOX: char = '\u{E057}';
-/// `craft/key-linear.svg`
+/// `scroder/key.svg`
 pub const KEY: char = '\u{E058}';
-/// `craft/key-linear-filled.svg`
+/// `scroder/key-filled.svg`
 pub const KEY_FILLED: char = '\u{E059}';
-/// `craft/key-previous.svg`
+/// `scroder/key-previous.svg`
 pub const KEY_PREVIOUS: char = '\u{E05A}';
-/// `craft/key-next.svg`
+/// `scroder/key-next.svg`
 pub const KEY_NEXT: char = '\u{E05B}';
-/// `craft/lift-clip.svg`
+/// `scroder/lift.svg`
 pub const LIFT_CLIP: char = '\u{E05C}';
-/// `craft/extract-clip.svg`
+/// `scroder/extract.svg`
 pub const EXTRACT_CLIP: char = '\u{E05D}';
-/// `craft/insert-clip.svg`
+/// `scroder/insert.svg`
 pub const INSERT_CLIP: char = '\u{E05E}';
-/// `craft/overwrite-clip.svg`
+/// `scroder/overwrite.svg`
 pub const OVERWRITE_CLIP: char = '\u{E05F}';
-/// `craft/sync-lock.svg`
+/// `scroder/sync.svg`
 pub const SYNC_LOCK: char = '\u{E060}';
-/// `craft/previous-edit.svg`
+/// `scroder/previous-cut.svg`
 pub const PREVIOUS_EDIT: char = '\u{E061}';
-/// `craft/next-edit.svg`
+/// `scroder/next-cut.svg`
 pub const NEXT_EDIT: char = '\u{E062}';
-/// `craft/play-in-to-out.svg`
+/// `scroder/play-range.svg`
 pub const PLAY_IN_TO_OUT: char = '\u{E063}';
-/// `craft/film-audio.svg`
+/// `scroder/clip-sound.svg`
 pub const FILM_AUDIO: char = '\u{E064}';
+/// `lucide/mic-off.svg`
+pub const MIC_OFF: char = '\u{E065}';
+/// `lucide/video.svg`
+pub const VIDEO: char = '\u{E066}';
+/// `lucide/video-off.svg`
+pub const VIDEO_OFF: char = '\u{E067}';
+/// `lucide/rotate-ccw.svg`
+pub const ROTATE_CCW: char = '\u{E068}';
+/// `lucide/circle-check.svg`
+pub const CIRCLE_CHECK: char = '\u{E069}';

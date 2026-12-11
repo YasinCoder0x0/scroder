@@ -22,6 +22,7 @@ use crate::media::{
 };
 use crate::shell;
 use crate::theme::{self, pal};
+use crate::track;
 use crate::util;
 
 const HISTORY_PREVIEW: usize = 6;
@@ -167,8 +168,10 @@ struct LiveCapture {
     ready: Option<ReadyCard>,
     active_ready: Option<ReadyCard>,
     recording: Option<ActiveRecording>,
+    /// Records the cursor, clicks and keys beside the video.
+    tracker: Option<track::Tracker>,
     countdown: Option<(u8, Instant, RecordingOptions)>,
-    starting_rx: Option<Receiver<Result<ActiveRecording, String>>>,
+    starting_rx: Option<Receiver<Result<(ActiveRecording, Option<track::Tracker>), String>>>,
     stopping_rx: Option<Receiver<Result<PathBuf, String>>>,
     restarting_rx: Option<Receiver<()>>,
     screenshot_rx: Option<Receiver<Result<PathBuf, String>>>,
@@ -202,6 +205,7 @@ impl Default for LiveCapture {
             ready: None,
             active_ready: None,
             recording: None,
+            tracker: None,
             countdown: None,
             starting_rx: None,
             stopping_rx: None,
@@ -291,6 +295,7 @@ fn live_restart(live: &Arc<Mutex<LiveCapture>>) {
         let Some(recording) = l.recording.take() else {
             return;
         };
+        l.tracker = None;
         l.pending_duration = None;
         l.bar_saved = None;
         recording
@@ -311,7 +316,14 @@ fn live_start_options(live: &Arc<Mutex<LiveCapture>>, options: RecordingOptions)
     std::thread::Builder::new()
         .name("scroder-start".to_string())
         .spawn(move || {
-            let result = backend::start(options).map_err(|e| format!("{e:#}"));
+            let spec = track::TrackSpec::for_options(&options);
+            let result = backend::start(options)
+                .map(|recording| {
+                    let tracker =
+                        spec.and_then(|spec| track::Tracker::start(spec, recording.elapsed()));
+                    (recording, tracker)
+                })
+                .map_err(|e| format!("{e:#}"));
             let _ = tx.send(result);
         })
         .ok();
@@ -325,13 +337,21 @@ fn live_stop(live: &Arc<Mutex<LiveCapture>>) {
             return;
         };
         l.pending_duration = Some(recording.elapsed().as_secs_f64());
-        recording
+        let tracker = l.tracker.take();
+        if let Some(tracker) = &tracker {
+            tracker.stop();
+        }
+        (recording, tracker)
     };
+    let (recording, tracker) = recording;
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
         .name("scroder-stop".to_string())
         .spawn(move || {
             let result = recording.stop().map_err(|e| format!("{e:#}"));
+            if let (Ok(path), Some(tracker)) = (&result, tracker) {
+                tracker.finish(path);
+            }
             let _ = tx.send(result);
         })
         .ok();
@@ -341,10 +361,14 @@ fn live_stop(live: &Arc<Mutex<LiveCapture>>) {
 fn live_toggle_pause(live: &Arc<Mutex<LiveCapture>>) {
     let l = live.lock();
     if let Some(recording) = &l.recording {
-        if recording.is_paused() {
-            recording.resume();
-        } else {
+        let pause = !recording.is_paused();
+        if pause {
             recording.pause();
+        } else {
+            recording.resume();
+        }
+        if let Some(tracker) = &l.tracker {
+            tracker.set_paused(pause);
         }
     }
 }
@@ -412,8 +436,9 @@ fn live_tick(live: &Arc<Mutex<LiveCapture>>, ctx: &egui::Context) {
 
         if let Some(rx) = l.starting_rx.take() {
             match rx.try_recv() {
-                Ok(Ok(recording)) => {
+                Ok(Ok((recording, tracker))) => {
                     l.recording = Some(recording);
+                    l.tracker = tracker;
                     l.fps_mark = Instant::now();
                     l.fps_frames = 0;
                     l.display_fps = 0.0;
@@ -635,6 +660,7 @@ struct Prefs {
     system_audio: bool,
     microphone: bool,
     capture_cursor: bool,
+    editable_cursor: bool,
     countdown_secs: u8,
     minimize_on_record: bool,
     hotkeys_enabled: bool,
@@ -673,6 +699,7 @@ impl Default for Prefs {
             system_audio: true,
             microphone: false,
             capture_cursor: true,
+            editable_cursor: true,
             countdown_secs: 3,
             minimize_on_record: true,
             hotkeys_enabled: true,
@@ -716,6 +743,7 @@ pub struct App {
     system_audio: bool,
     microphone: bool,
     capture_cursor: bool,
+    editable_cursor: bool,
     countdown_secs: u8,
     minimize_on_record: bool,
     hotkeys_enabled: bool,
@@ -830,6 +858,7 @@ impl App {
             system_audio: prefs.system_audio,
             microphone: prefs.microphone,
             capture_cursor: prefs.capture_cursor,
+            editable_cursor: prefs.editable_cursor,
             countdown_secs: prefs.countdown_secs.min(10),
             minimize_on_record: prefs.minimize_on_record,
             hotkeys_enabled: prefs.hotkeys_enabled,
@@ -1137,6 +1166,11 @@ impl App {
         std::fs::create_dir_all(&dir)
             .map_err(|e| format!("Cannot create the recordings folder {}: {e}", dir.display()))?;
 
+        // The cursor is drawn by the editor where Scroder can follow it.
+        let cursor_editable = self.capture_cursor
+            && self.editable_cursor
+            && !matches!(target, CaptureTarget::Portal { .. })
+            && backend::InputPoller::available();
         Ok(RecordingOptions {
             target,
             output: util::timestamped_path(&dir, "mp4"),
@@ -1147,7 +1181,8 @@ impl App {
             codec: self.codec,
             system_audio: self.system_audio && self.caps.system_audio,
             microphone: self.microphone,
-            capture_cursor: self.capture_cursor,
+            capture_cursor: self.capture_cursor && !cursor_editable,
+            cursor_editable,
             region,
             aspect_ratio: self.aspect_ratio,
             aspect_crop: self.aspect_crop,
@@ -1832,6 +1867,7 @@ impl App {
             system_audio: self.system_audio,
             microphone: self.microphone,
             capture_cursor: self.capture_cursor,
+            editable_cursor: self.editable_cursor,
             countdown_secs: self.countdown_secs,
             minimize_on_record: self.minimize_on_record,
             hotkeys_enabled: self.hotkeys_enabled,
@@ -3775,14 +3811,20 @@ fn paint_button(
     );
 
     let galley = painter.layout_no_wrap(label.to_string(), FontId::proportional(12.0), fg);
-    let icon_w = if icon.is_some() { 20.0 } else { 0.0 };
+    // The icon, then a 6 px gap before the label, if there is one.
+    const ICON: f32 = 14.0;
+    let icon_w = match (icon.is_some(), label.is_empty()) {
+        (false, _) => 0.0,
+        (true, true) => ICON,
+        (true, false) => ICON + 6.0,
+    };
     let total = icon_w + galley.size().x;
     let start_x = rect.center().x - total / 2.0;
 
     if let Some(icon) = icon {
         icons::paint(
             painter,
-            Rect::from_center_size(pos2(start_x + 7.0, rect.center().y), Vec2::splat(14.0)),
+            Rect::from_center_size(pos2(start_x + ICON / 2.0, rect.center().y), Vec2::splat(ICON)),
             icon,
             fg,
         );
@@ -3976,10 +4018,10 @@ fn recorder_icon() -> egui::IconData {
     })
 }
 
-/// The screenshot window's icon: the corners of a capture frame around a
-/// green dot.
+/// The screenshot window's icon: the corners of a capture frame around an
+/// aqua dot.
 fn screenshot_icon() -> egui::IconData {
-    let green = theme::BRAND_PRIMARY;
+    let brand = theme::BRAND_PRIMARY;
     drawn_icon(move |x, y| {
         let (lo, hi, w, arm) = (0.22, 0.78, 0.065, 0.2);
         let near = |v: f32, edge: f32| (v - edge).abs() < w / 2.0;
@@ -3992,7 +4034,7 @@ fn screenshot_icon() -> egui::IconData {
         if corner {
             Some([236, 238, 241])
         } else if (x - 0.5).hypot(y - 0.5) < 0.11 {
-            Some([green.r(), green.g(), green.b()])
+            Some([brand.r(), brand.g(), brand.b()])
         } else {
             None
         }
@@ -4094,9 +4136,9 @@ mod tests {
             assert!(got.abs_diff(want) <= 3, "icon {px:?} vs brand {brand:?}");
         }
         assert_eq!(px[3], 255);
-        // The letter is white: the middle of its top bar.
+        // The letter is the dark ink: the middle of its top bar.
         let off = (60 * 256 + 128) * 4;
-        assert!(rgba[off..off + 3].iter().all(|v| *v > 240));
+        assert!(rgba[off..off + 3].iter().all(|v| *v < 40));
         // The record light sits where the S's middle stroke would be.
         let off = (128 * 256 + 128) * 4;
         let (r, g, b) = (rgba[off], rgba[off + 1], rgba[off + 2]);

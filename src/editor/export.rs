@@ -523,6 +523,7 @@ mod tests {
             afx: AudioFx::default(),
             transition_in: None,
             transition_out: None,
+            screen: None,
         }
     }
 

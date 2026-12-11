@@ -152,7 +152,7 @@ impl Template {
                 align: TitleAlign::Left,
                 placement: Placement::LowerThird,
                 background: Some([16, 20, 28, 215]),
-                accent: Some([66, 160, 70, 255]),
+                accent: Some([0, 255, 199, 255]),
                 shadow: false,
                 ..TitleSpec::default()
             },
@@ -181,6 +181,20 @@ impl Template {
                 ..TitleSpec::default()
             },
         }
+    }
+}
+
+/// The look of the shortcuts shown over a screen recording.
+pub fn keycap_spec() -> TitleSpec {
+    TitleSpec {
+        text: String::new(),
+        size: 40.0,
+        color: [255, 255, 255, 255],
+        bold: true,
+        placement: Placement::Bottom,
+        background: Some([18, 20, 22, 225]),
+        shadow: false,
+        ..TitleSpec::default()
     }
 }
 

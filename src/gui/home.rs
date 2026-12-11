@@ -467,15 +467,21 @@ fn action_tile(
         StrokeKind::Inside,
     );
     let dim = |c: Color32| if enabled { c } else { c.gamma_multiply(0.45) };
-    let badge = pos2(rect.left() + 32.0, rect.center().y);
-    painter.circle_filled(badge, 19.0, dim(icon_color.gamma_multiply(0.16)));
+    let badge = Rect::from_center_size(pos2(rect.left() + 32.0, rect.center().y), Vec2::splat(36.0));
+    painter.rect(
+        badge,
+        CornerRadius::same(theme::RADIUS_PANEL),
+        dim(icon_color.gamma_multiply(0.14)),
+        Stroke::new(1.0, dim(icon_color.gamma_multiply(0.28))),
+        StrokeKind::Inside,
+    );
     icons::paint(
         painter,
-        Rect::from_center_size(badge, Vec2::splat(18.0)),
+        Rect::from_center_size(badge.center(), Vec2::splat(18.0)),
         icon,
         dim(icon_color),
     );
-    let x = badge.x + 30.0;
+    let x = badge.right() + 12.0;
     let key_w = key
         .map(|key| {
             painter

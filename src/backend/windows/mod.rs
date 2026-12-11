@@ -3,6 +3,7 @@
 
 mod audio;
 mod capture;
+mod input;
 mod monitor_util;
 mod webcam;
 
@@ -38,6 +39,7 @@ use self::capture::{
     ScreenshotHandler,
 };
 use self::webcam::WebcamStream;
+pub use self::input::InputPoller;
 use crate::media::{
     Capabilities, CaptureTarget, DisplaySource, PauseClock, PreviewFrame, RecordingOptions, Region,
     WindowSource,

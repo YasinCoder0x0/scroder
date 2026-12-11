@@ -33,8 +33,10 @@ pub(super) struct Layout {
     timeline_h: f32,
     left_open: bool,
     right_open: bool,
-    /// The panel last pressed, outlined in blue as FilmCraft marks the
-    /// panel its shortcuts go to: 0 media, 1 program, 2 inspector,
+    /// Simple mode: the preview, a short timeline and the guided panel.
+    pub(super) simple: bool,
+    /// The panel last pressed, outlined in the accent to show the panel
+    /// its shortcuts go to: 0 media, 1 program, 2 inspector,
     /// 3 timeline.
     #[serde(skip)]
     focus: u8,
@@ -48,6 +50,7 @@ impl Default for Layout {
             timeline_h: 0.0,
             left_open: true,
             right_open: true,
+            simple: true,
             focus: 3,
         }
     }
@@ -187,6 +190,14 @@ fn splitter(ui: &mut Ui, id: &str, rect: Rect, horizontal: bool) -> egui::Respon
 impl Editor {
     /// Lays out and draws the four panels in `area`.
     pub(super) fn workspace(&mut self, ui: &mut Ui, area: Rect) {
+        if self.layout.simple {
+            let (center, side, timeline) = super::simple::rects(area);
+            panel(ui, center, |ui| self.program_panel(ui));
+            panel(ui, side, |ui| self.simple_panel(ui));
+            panel(ui, timeline, |ui| self.timeline_panel(ui));
+            self.draw_notice(ui, center);
+            return;
+        }
         let rects = self.layout.rects(area);
         if let Some(rect) = rects.left {
             panel(ui, rect, |ui| self.project_panel(ui));
@@ -291,28 +302,26 @@ impl Editor {
         painter.galley(rect.min + vec2(14.0, 8.0), galley, p.text);
     }
 
-    /// The left of the title bar, after Home: the Import, Edit and Export
-    /// pages, as FilmCraft heads its window, then the File and View menus.
+    /// The left of the title bar, after Home: the Simple and Full modes,
+    /// then the File and View menus.
     pub fn title_bar_left(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         ui.spacing_mut().item_spacing.x = 0.0;
         let height = ui.available_height();
-        let has_clips = !self.clips.is_empty();
         let id = ui.scope_id();
-        if kit::text_tab(ui, id.with("mode-import"), "Import", false, theme::TEXT_TITLE, height)
-            .on_hover_text("Import media into the project")
-            .clicked()
-        {
-            self.import_dialog(&ctx);
-        }
-        kit::text_tab(ui, id.with("mode-edit"), "Edit", true, theme::TEXT_TITLE, height);
-        let export = ui
-            .add_enabled_ui(has_clips && !self.is_exporting(), |ui| {
-                kit::text_tab(ui, id.with("mode-export"), "Export", false, theme::TEXT_TITLE, height)
-            })
-            .inner;
-        if export.on_hover_text(kit::tip("Export", Some(&cmd("M")))).clicked() {
-            self.open_export();
+        let simple = self.layout.simple;
+        for (label, wants, tip) in [
+            ("Simple", true, "The preview and what Scroder does for you"),
+            ("Full", false, "Every panel and tool of the editor"),
+        ] {
+            if kit::text_tab(ui, id.with(label), label, simple == wants, theme::TEXT_TITLE, height)
+                .on_hover_text(tip)
+                .clicked()
+                && simple != wants
+            {
+                self.layout.simple = wants;
+                self.layout.save();
+            }
         }
         ui.add_space(12.0);
         ui.spacing_mut().item_spacing.x = 2.0;
@@ -425,8 +434,12 @@ impl Editor {
 
     fn view_menu(&mut self, ui: &mut Ui) {
         let mut changed = false;
-        changed |= ui.checkbox(&mut self.layout.left_open, "Media Panel").changed();
-        changed |= ui.checkbox(&mut self.layout.right_open, "Inspector").changed();
+        changed |= ui.checkbox(&mut self.layout.simple, "Simple Mode").changed();
+        ui.separator();
+        ui.add_enabled_ui(!self.layout.simple, |ui| {
+            changed |= ui.checkbox(&mut self.layout.left_open, "Media Panel").changed();
+            changed |= ui.checkbox(&mut self.layout.right_open, "Inspector").changed();
+        });
         ui.separator();
         for (tab, label) in [
             (InspectorTab::EffectControls, "Clip Properties"),
@@ -436,20 +449,22 @@ impl Editor {
         ] {
             if ui.radio(self.inspector_tab == tab, label).clicked() {
                 self.show_in_inspector(tab);
-                changed |= !self.layout.right_open;
+                changed |= !self.layout.right_open || self.layout.simple;
                 self.layout.right_open = true;
+                self.layout.simple = false;
                 ui.close();
             }
         }
         ui.separator();
         if ui.button("Keyboard Shortcuts").clicked() {
             self.project_tab = ProjectTab::Shortcuts;
-            changed |= !self.layout.left_open;
+            changed |= !self.layout.left_open || self.layout.simple;
             self.layout.left_open = true;
+            self.layout.simple = false;
             ui.close();
         }
         if ui.button("Reset Layout").clicked() {
-            self.layout = Layout::default();
+            self.layout = Layout { simple: self.layout.simple, ..Layout::default() };
             changed = true;
             ui.close();
         }
@@ -471,9 +486,26 @@ impl Editor {
         self.export = ExportState::Settings;
     }
 
-    /// Undo, Redo and Save, drawn right to left before the settings button.
+    /// Export, Save, Redo and Undo, drawn right to left before the
+    /// settings button.
     pub fn title_bar_edit(&mut self, ui: &mut Ui) {
         let has_clips = !self.clips.is_empty();
+        ui.add_enabled_ui(has_clips && !self.is_exporting(), |ui| {
+            if crate::gui::button_sized(
+                ui,
+                Some(Icon::Export),
+                "Export",
+                crate::gui::ButtonKind::Primary,
+                84.0,
+                theme::CONTROL_H,
+            )
+            .on_hover_text(kit::tip("Export", Some(&cmd("M"))))
+            .clicked()
+            {
+                self.open_export();
+            }
+        });
+        ui.add_space(6.0);
         ui.add_enabled_ui(has_clips, |ui| {
             if kit::icon_button(ui, Icon::Save, &kit::tip("Save project", Some(&cmd("S"))), false)
                 .clicked()
