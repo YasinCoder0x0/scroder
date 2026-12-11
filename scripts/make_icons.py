@@ -1,243 +1,165 @@
 #!/usr/bin/env python3
-"""Generates the Scroder application icon (ICO, PNGs and raw RGBA for egui).
+"""Generates Scroder's icons from the logos in resources/logos.
 
-The script only uses the Python standard library so it can be re-run on any
-machine without extra tooling. Run it from the project root:
+    app.svg         the application: Scroder.ico, icon_256.rgba, icon_256.png
+                    and icon_1024.png
+    recorder.svg    the recorder window: recorder_256.rgba
+    screenshot.svg  the screenshot window: screenshot_256.rgba
+
+The SVGs are drawn by headless Chrome or Edge onto a canvas at each size, so
+small icons come from the vector art and not from a scaled-down picture.
+Everything else uses only the Python standard library. Run it from the
+project root:
 
     python3 scripts/make_icons.py
 """
 
 from __future__ import annotations
 
-import math
+import base64
+import json
 import os
+import re
+import shutil
 import struct
+import subprocess
+import tempfile
 import zlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RES = os.path.join(ROOT, "resources")
-SIZES = [16, 24, 32, 48, 64, 128, 256]
-SS = 1  # edges are anti-aliased analytically
+LOGOS = os.path.join(RES, "logos")
+ICO_SIZES = [16, 24, 32, 48, 64, 128, 256]
 
-# Brand aqua (theme::BRAND_PRIMARY = #00FFC7) with a lighter top-left and a
-# deeper bottom-right for depth. The letter is the dark ink drawn on the
-# accent in the app (theme::DARK.on_accent), since white does not read on
-# the aqua.
-PRIMARY = (0, 255, 199)        # #00FFC7
-PRIMARY_LIGHT = (110, 255, 222)
-PRIMARY_DEEP = (0, 204, 160)
-INK = (4, 31, 25)              # #041F19
-WHITE = (255, 255, 255)
-RECORD_RED = (229, 72, 77)  # the record button red used in the app
-
-
-def lerp(a: float, b: float, t: float) -> float:
-    return a + (b - a) * t
+BROWSERS = [
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "google-chrome",
+    "chromium",
+    "chromium-browser",
+]
 
 
-def mix(c1, c2, t: float):
-    t = max(0.0, min(1.0, t))
-    return tuple(lerp(a, b, t) for a, b in zip(c1, c2))
+def find_browser() -> str:
+    for candidate in BROWSERS:
+        if os.path.isfile(candidate):
+            return candidate
+        found = shutil.which(candidate)
+        if found:
+            return found
+    raise SystemExit("make_icons.py needs Chrome, Chromium or Edge to draw the SVGs")
 
 
-def coverage(distance: float) -> float:
-    """Anti-aliased coverage of a shape at a signed distance (pixels)."""
-    return max(0.0, min(1.0, 0.5 - distance))
+def load_svg(name: str) -> str:
+    with open(os.path.join(LOGOS, name), encoding="utf-8") as fh:
+        svg = fh.read()
+    # Figma exports its background blur as a foreignObject. It blurs only
+    # the flat purple behind the glass, so leaving it out changes nothing,
+    # and a canvas that has drawn a foreignObject can no longer be read.
+    return re.sub(r"<foreignObject.*?</foreignObject>", "", svg, flags=re.S)
 
 
-def squircle_distance(px: float, py: float, size: float) -> float:
-    """Approximate signed distance to the superellipse |x|^5 + |y|^5 = 1."""
-    half = size * 0.5 * 0.94
-    nx = abs(px - size * 0.5) / half
-    ny = abs(py - size * 0.5) / half
-    return ((nx ** 5 + ny ** 5) ** 0.2 - 1.0) * half
+PAGE = """<!DOCTYPE html><html><body><pre id="out"></pre><script>
+const jobs = %s;
+(async () => {
+  const out = {};
+  for (const [key, svg, size] of jobs) {
+    const img = new Image();
+    img.src = "data:image/svg+xml;base64," + btoa(svg);
+    await img.decode();
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = size;
+    const ctx = canvas.getContext("2d");
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(img, 0, 0, size, size);
+    const data = ctx.getImageData(0, 0, size, size).data;
+    let bin = "";
+    for (let i = 0; i < data.length; i += 0x8000) {
+      bin += String.fromCharCode.apply(null, data.subarray(i, i + 0x8000));
+    }
+    out[key] = btoa(bin);
+  }
+  document.getElementById("out").textContent = JSON.stringify(out);
+})();
+</script></body></html>"""
 
 
-def seg_dist(px, py, ax, ay, bx, by):
-    vx, vy = bx - ax, by - ay
-    t = max(0.0, min(1.0, ((px - ax) * vx + (py - ay) * vy) / (vx * vx + vy * vy)))
-    return math.hypot(px - (ax + vx * t), py - (ay + vy * t))
-
-
-def polygon_distance(px, py, pts):
-    """Signed distance to a polygon (negative inside)."""
-    inside = False
-    nearest = float("inf")
-    for i, (ax, ay) in enumerate(pts):
-        bx, by = pts[(i + 1) % len(pts)]
-        nearest = min(nearest, seg_dist(px, py, ax, ay, bx, by))
-        if (ay > py) != (by > py) and px < ax + (py - ay) * (bx - ax) / (by - ay):
-            inside = not inside
-    return -nearest if inside else nearest
-
-
-def s_pieces(size: float):
-    """The two halves of the bold S, with its middle stroke left out for the
-    record light: the top bar running down the left side, and the right side
-    running into the bottom bar. Straight strokes, crisp inner corners,
-    chamfered outer corners and short hooks on both ends. Coordinates are
-    fractions of the icon, y pointing down."""
-    left, right, top, bottom = 0.27, 0.73, 0.19, 0.81
-    stroke, chamfer, hook = 0.145, 0.07, 0.045
-    upper = [
-        (right - chamfer, top),
-        (left + chamfer, top),
-        (left, top + chamfer),
-        (left, 0.5),
-        (left + stroke, 0.5),
-        (left + stroke, top + stroke),
-        (right - stroke, top + stroke),
-        (right - stroke, top + stroke + hook),
-        (right, top + stroke + hook),
-        (right, top + chamfer),
-    ]
-    # The lower half is the upper half turned half a circle.
-    lower = [(1.0 - x, 1.0 - y) for x, y in upper]
-    return [[(x * size, y * size) for x, y in piece] for piece in (upper, lower)]
-
-
-def render_hires(size: int, ss: int = 1):
-    """Returns straight-alpha RGBA tuples at size*ss resolution: a bold,
-    sharp-edged dark S on the aqua rounded square, with a red record light
-    in a dark ring where its middle stroke would be."""
-    hi = size * ss
-    pieces = s_pieces(hi)
-    center = hi * 0.5
-    dot = hi * 0.072
-    ring = hi * 0.022
-
-    pixels = []
-    for y in range(hi):
-        for x in range(hi):
-            px, py = x + 0.5, y + 0.5
-            bg = coverage(squircle_distance(px, py, hi))
-            if bg <= 0.0:
-                pixels.append((0, 0, 0, 0))
-                continue
-            t = (px + py) / (2.0 * hi)
-            col = mix(PRIMARY_LIGHT, PRIMARY, t * 1.6) if t < 0.5 else mix(PRIMARY, PRIMARY_DEEP, (t - 0.5) * 2.0)
-            glow = max(0.0, 1.0 - math.hypot(px / hi - 0.3, py / hi - 0.15) * 2.2)
-            col = mix(col, WHITE, glow * 0.10)
-            letter = min(polygon_distance(px, py, piece) for piece in pieces)
-            col = mix(col, INK, coverage(letter))
-            d = math.hypot(px - center, py - center)
-            col = mix(col, INK, coverage(d - dot - ring))
-            col = mix(col, RECORD_RED, coverage(d - dot))
-
-            r, g, b = (int(round(v)) for v in col)
-            pixels.append((r, g, b, int(round(bg * 255))))
-    return pixels, hi
-
-
-def downsample(pixels, hi: int, size: int):
-    out = []
-    scale = hi // size
-    inv = 1.0 / (scale * scale)
-    for y in range(size):
-        for x in range(size):
-            ar = ag = ab = aa = 0.0
-            for sy in range(scale):
-                row = (y * scale + sy) * hi
-                for sx in range(scale):
-                    r, g, b, a = pixels[row + x * scale + sx]
-                    af = a / 255.0
-                    ar += r * af
-                    ag += g * af
-                    ab += b * af
-                    aa += af
-            if aa <= 0.0001:
-                out.append((0, 0, 0, 0))
-                continue
-            out.append(
-                (
-                    int(round(ar / aa)),
-                    int(round(ag / aa)),
-                    int(round(ab / aa)),
-                    int(round(aa * inv * 255.0)),
-                )
-            )
+def render(jobs):
+    """Draws each (key, svg file, size) job; returns {key: straight RGBA bytes}."""
+    page_jobs = [[key, load_svg(name), size] for key, name, size in jobs]
+    with tempfile.TemporaryDirectory() as tmp:
+        page = os.path.join(tmp, "icons.html")
+        with open(page, "w", encoding="utf-8") as fh:
+            fh.write(PAGE % json.dumps(page_jobs))
+        dom = subprocess.run(
+            [
+                find_browser(),
+                "--headless=new",
+                "--disable-gpu",
+                f"--user-data-dir={os.path.join(tmp, 'profile')}",
+                "--virtual-time-budget=20000",
+                "--dump-dom",
+                "file:///" + page.replace(os.sep, "/"),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    match = re.search(r'<pre id="out">(.*?)</pre>', dom, flags=re.S)
+    if not match or not match.group(1):
+        raise SystemExit("the browser did not draw the icons")
+    drawn = json.loads(match.group(1))
+    out = {}
+    for key, _, size in jobs:
+        rgba = base64.b64decode(drawn[key])
+        assert len(rgba) == size * size * 4, key
+        out[key] = rgba
     return out
 
 
-def ico_bitmap_bits(rgba, size: int):
-    header = struct.pack(
-        "<IiiHHIIiiII",
-        40,
-        size,
-        size * 2,
-        1,
-        32,
-        0,
-        size * size * 4,
-        0,
-        0,
-        0,
-        0,
-    )
+def ico_bitmap_bits(rgba: bytes, size: int) -> bytes:
+    header = struct.pack("<IiiHHIIiiII", 40, size, size * 2, 1, 32, 0, size * size * 4, 0, 0, 0, 0)
     body = bytearray()
     for y in range(size - 1, -1, -1):
         for x in range(size):
-            r, g, b, a = rgba[y * size + x]
+            i = (y * size + x) * 4
+            r, g, b, a = rgba[i : i + 4]
             body += bytes((b, g, r, a))
     mask_row = ((size + 31) // 32) * 4
     mask = bytearray()
     for y in range(size - 1, -1, -1):
         row = bytearray(mask_row)
         for x in range(size):
-            if rgba[y * size + x][3] < 128:
+            if rgba[(y * size + x) * 4 + 3] < 128:
                 row[x // 8] |= 0x80 >> (x % 8)
         mask += row
     return header + bytes(body) + bytes(mask)
 
 
-def build_ico(path: str):
-    images = []
-    for size in SIZES:
-        pixels, hi = render_hires(size)
-        rgba = downsample(pixels, hi, size)
-        images.append((size, ico_bitmap_bits(rgba, size)))
-
+def write_ico(path: str, images):
+    """images: list of (size, rgba)."""
     header = struct.pack("<HHH", 0, 1, len(images))
     offset = 6 + 16 * len(images)
     entries = bytearray()
     data = bytearray()
-    for size, bits in images:
-        entries += struct.pack(
-            "<BBBBHHII",
-            0 if size >= 256 else size,
-            0 if size >= 256 else size,
-            0,
-            0,
-            1,
-            32,
-            len(bits),
-            offset,
-        )
+    for size, rgba in images:
+        bits = ico_bitmap_bits(rgba, size)
+        dim = 0 if size >= 256 else size
+        entries += struct.pack("<BBBBHHII", dim, dim, 0, 0, 1, 32, len(bits), offset)
         data += bits
         offset += len(bits)
-
     with open(path, "wb") as fh:
-        fh.write(header)
-        fh.write(entries)
-        fh.write(data)
+        fh.write(header + entries + data)
 
 
-def write_raw_rgba(path: str, size: int):
-    pixels, hi = render_hires(size)
-    rgba = downsample(pixels, hi, size)
-    with open(path, "wb") as fh:
-        for r, g, b, a in rgba:
-            fh.write(bytes((r, g, b, a)))
-
-
-def write_png(path: str, size: int, ss: int = SS):
-    pixels, hi = render_hires(size, ss)
-    rgba = downsample(pixels, hi, size)
+def write_png(path: str, rgba: bytes, size: int):
     raw = bytearray()
     for y in range(size):
         raw.append(0)
-        for x in range(size):
-            raw += bytes(rgba[y * size + x])
+        raw += rgba[y * size * 4 : (y + 1) * size * 4]
 
     def chunk(tag: bytes, payload: bytes) -> bytes:
         return (
@@ -255,13 +177,26 @@ def write_png(path: str, size: int, ss: int = SS):
         fh.write(png)
 
 
+def write_raw(path: str, rgba: bytes):
+    with open(path, "wb") as fh:
+        fh.write(rgba)
+
+
 def main():
-    os.makedirs(RES, exist_ok=True)
-    build_ico(os.path.join(RES, "Scroder.ico"))
-    write_raw_rgba(os.path.join(RES, "icon_256.rgba"), 256)
-    write_png(os.path.join(RES, "icon_256.png"), 256)
-    write_png(os.path.join(RES, "icon_1024.png"), 1024)
-    print("Generated resources/Scroder.ico, icon_256.rgba, icon_256.png, icon_1024.png")
+    jobs = [(f"app{s}", "app.svg", s) for s in ICO_SIZES + [1024]]
+    jobs += [("recorder256", "recorder.svg", 256), ("screenshot256", "screenshot.svg", 256)]
+    drawn = render(jobs)
+
+    write_ico(os.path.join(RES, "Scroder.ico"), [(s, drawn[f"app{s}"]) for s in ICO_SIZES])
+    write_raw(os.path.join(RES, "icon_256.rgba"), drawn["app256"])
+    write_png(os.path.join(RES, "icon_256.png"), drawn["app256"], 256)
+    write_png(os.path.join(RES, "icon_1024.png"), drawn["app1024"], 1024)
+    write_raw(os.path.join(RES, "recorder_256.rgba"), drawn["recorder256"])
+    write_raw(os.path.join(RES, "screenshot_256.rgba"), drawn["screenshot256"])
+    print(
+        "Generated resources/Scroder.ico, icon_256.rgba, icon_256.png, icon_1024.png,"
+        " recorder_256.rgba and screenshot_256.rgba"
+    )
 
 
 if __name__ == "__main__":

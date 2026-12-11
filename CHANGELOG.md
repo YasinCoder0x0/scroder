@@ -68,25 +68,28 @@ All notable changes to Scroder are listed here. The format follows
   buttons. Choosing Screen again on the card switches to the next display.
 - Screenshots hide Scroder's main window while they are taken.
 - A new look for the editor: graphite panels with a green cast on a near
-  black window, a bright aqua (#00FFC7) with dark text for the accent and
-  the panel in use, aqua timecodes, an amber playhead, teal, plum and
+  black window, a deep purple (#7000D3) with white text for the accent and
+  the panel in use, light purple timecodes, an amber playhead, teal, rose and
   slate clips, 12 px text, 4 px corners on controls and 6 px on panels.
-- The app icon and logo are aqua with a dark S, in the accent's color.
+- New logos in the accent's purple: a play button for Scroder, a record
+  light for the recorder window and a lens for the screenshot window, each in
+  a glass shape. The recorder and screenshot windows show theirs in the
+  taskbar.
 - New icons: Lucide for general actions, and Scroder's own drawings for the
   editing tools, the transport and the track headers, all with a 2 px
   stroke and centred in their buttons.
 - The title bar has Simple and Full after Home, the menus after them, the
-  project's name in the middle, and an aqua Export button on the right.
+  project's name in the middle, and a purple Export button on the right.
 - The Program monitor shows the time with the framing beside it, the
   quality and the length on the right, a scrub bar with In, Out and the
   markers, and the transport as plain glyphs.
 - The timeline has a Timeline menu for tracks, editing and zoom, the time
-  and its switches above the track headers, aqua V1 and A1 labels for the
+  and its switches above the track headers, purple V1 and A1 labels for the
   targeted tracks, M and S switches that light green and yellow, clips in
   their label colors, and a zoom bar with a grip at each end.
 - The Media panel lists the project's media with a search field and Name,
   Frame Rate and Duration columns, and the Inspector has Effect Controls,
-  Source, Scopes and Sequence tabs with its values in aqua.
+  Source, Scopes and Sequence tabs with its values in light purple.
 
 - Larger icons in the capture card, the recorder and the editor toolbars.
 - Buttons, chips and badges share the same softly rounded corners instead

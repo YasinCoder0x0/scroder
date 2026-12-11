@@ -3941,104 +3941,35 @@ pub(crate) fn fmt_duration(duration: Duration) -> String {
 }
 
 const WINDOW_ICON: &[u8] = include_bytes!("../resources/icon_256.rgba");
+const RECORDER_ICON: &[u8] = include_bytes!("../resources/recorder_256.rgba");
+const SCREENSHOT_ICON: &[u8] = include_bytes!("../resources/screenshot_256.rgba");
 
-/// The application icon (256 px RGBA), drawn in `theme::BRAND_PRIMARY` by
-/// `scripts/make_icons.py`.
+/// The application logo (256 px RGBA), drawn from `resources/logos/app.svg`
+/// by `scripts/make_icons.py`.
 fn logo_rgba() -> &'static [u8] {
     WINDOW_ICON
 }
 
-fn window_icon() -> egui::IconData {
+fn icon_data(rgba: &[u8]) -> egui::IconData {
     egui::IconData {
-        rgba: logo_rgba().to_vec(),
+        rgba: rgba.to_vec(),
         width: 256,
         height: 256,
     }
 }
 
-/// Draws a 128 px icon on Scroder's dark tile: `shape` gives the color and
-/// coverage of a point in the unit square (0..1, y down), sampled 4×4 times
-/// per pixel for smooth edges.
-fn drawn_icon(shape: impl Fn(f32, f32) -> Option<[u8; 3]>) -> egui::IconData {
-    const SIZE: usize = 128;
-    const SUB: usize = 4;
-    let tile = [30u8, 33, 38];
-    let mut rgba = vec![0u8; SIZE * SIZE * 4];
-    for py in 0..SIZE {
-        for px in 0..SIZE {
-            let (mut r, mut g, mut b, mut a) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-            for sy in 0..SUB {
-                for sx in 0..SUB {
-                    let x = (px as f32 + (sx as f32 + 0.5) / SUB as f32) / SIZE as f32;
-                    let y = (py as f32 + (sy as f32 + 0.5) / SUB as f32) / SIZE as f32;
-                    // The rounded tile.
-                    let (inset, radius) = (0.04, 0.2);
-                    let dx = (x - 0.5).abs() - (0.5 - inset - radius);
-                    let dy = (y - 0.5).abs() - (0.5 - inset - radius);
-                    let outside = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0);
-                    if outside > radius {
-                        continue;
-                    }
-                    let c = shape(x, y).unwrap_or(tile);
-                    r += c[0] as f32;
-                    g += c[1] as f32;
-                    b += c[2] as f32;
-                    a += 255.0;
-                }
-            }
-            let n = (SUB * SUB) as f32;
-            let covered = a / 255.0;
-            let i = (py * SIZE + px) * 4;
-            if covered > 0.0 {
-                rgba[i] = (r / covered).round() as u8;
-                rgba[i + 1] = (g / covered).round() as u8;
-                rgba[i + 2] = (b / covered).round() as u8;
-                rgba[i + 3] = (a / n).round() as u8;
-            }
-        }
-    }
-    egui::IconData {
-        rgba,
-        width: SIZE as u32,
-        height: SIZE as u32,
-    }
+fn window_icon() -> egui::IconData {
+    icon_data(logo_rgba())
 }
 
-/// The recorder card's icon: a red record light in a white ring.
+/// The recorder window's icon: a record light in the logo's glass shape.
 fn recorder_icon() -> egui::IconData {
-    drawn_icon(|x, y| {
-        let d = (x - 0.5).hypot(y - 0.5);
-        if d < 0.24 {
-            Some([229, 72, 77])
-        } else if (0.31..0.37).contains(&d) {
-            Some([236, 238, 241])
-        } else {
-            None
-        }
-    })
+    icon_data(RECORDER_ICON)
 }
 
-/// The screenshot window's icon: the corners of a capture frame around an
-/// aqua dot.
+/// The screenshot window's icon: a lens in the logo's glass shape.
 fn screenshot_icon() -> egui::IconData {
-    let brand = theme::BRAND_PRIMARY;
-    drawn_icon(move |x, y| {
-        let (lo, hi, w, arm) = (0.22, 0.78, 0.065, 0.2);
-        let near = |v: f32, edge: f32| (v - edge).abs() < w / 2.0;
-        let along = |v: f32| v < lo + arm - w / 2.0 || v > hi - arm + w / 2.0;
-        let inside = |v: f32| v > lo - w / 2.0 && v < hi + w / 2.0;
-        let corner = inside(x)
-            && inside(y)
-            && (((near(x, lo) || near(x, hi)) && along(y))
-                || ((near(y, lo) || near(y, hi)) && along(x)));
-        if corner {
-            Some([236, 238, 241])
-        } else if (x - 0.5).hypot(y - 0.5) < 0.11 {
-            Some([brand.r(), brand.g(), brand.b()])
-        } else {
-            None
-        }
-    })
+    icon_data(SCREENSHOT_ICON)
 }
 
 /// On a Wayland session, run the windows through XWayland when it is there.
@@ -4124,25 +4055,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn icon_background_matches_the_brand_color() {
-        let rgba = logo_rgba();
-        assert_eq!(rgba.len(), 256 * 256 * 4);
+    fn icons_are_the_logos_on_the_brand_color() {
         let brand = theme::BRAND_PRIMARY;
-        // The background gradient passes through the brand color on the
-        // anti-diagonal; (40, 216) is there, clear of the letter.
-        let off = (216 * 256 + 40) * 4;
-        let px = &rgba[off..off + 4];
-        for (got, want) in px.iter().zip([brand.r(), brand.g(), brand.b()]) {
-            assert!(got.abs_diff(want) <= 3, "icon {px:?} vs brand {brand:?}");
+        let pixel = |rgba: &[u8], x: usize, y: usize| {
+            let off = (y * 256 + x) * 4;
+            [rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]]
+        };
+        for rgba in [logo_rgba(), RECORDER_ICON, SCREENSHOT_ICON] {
+            assert_eq!(rgba.len(), 256 * 256 * 4);
+            // A thin transparent margin around the purple square.
+            assert_eq!(pixel(rgba, 2, 2)[3], 0);
+            let px = pixel(rgba, 20, 20);
+            for (got, want) in px.iter().zip([brand.r(), brand.g(), brand.b()]) {
+                assert!(got.abs_diff(want) <= 3, "icon {px:?} vs brand {brand:?}");
+            }
+            assert_eq!(px[3], 255);
         }
-        assert_eq!(px[3], 255);
-        // The letter is the dark ink: the middle of its top bar.
-        let off = (60 * 256 + 128) * 4;
-        assert!(rgba[off..off + 3].iter().all(|v| *v < 40));
-        // The record light sits where the S's middle stroke would be.
-        let off = (128 * 256 + 128) * 4;
-        let (r, g, b) = (rgba[off], rgba[off + 1], rgba[off + 2]);
-        assert!(r > 200 && g < 100 && b < 100, "center {r},{g},{b}");
+        // The play button is a light lilac, the record light red and the
+        // lens white in a black ring.
+        let [r, g, b, _] = pixel(logo_rgba(), 128, 128);
+        assert!(r > 170 && g > 130 && b > 220, "play {r},{g},{b}");
+        let [r, g, b, _] = pixel(RECORDER_ICON, 128, 128);
+        assert!(r > 200 && g < 120 && b < 120, "record {r},{g},{b}");
+        assert!(pixel(SCREENSHOT_ICON, 128, 128)[..3].iter().all(|v| *v > 240));
+        assert!(pixel(SCREENSHOT_ICON, 110, 128)[..3].iter().all(|v| *v < 20));
     }
 
     #[test]

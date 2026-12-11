@@ -1,7 +1,8 @@
 //! Scroder's dark theme: graphite panels with a faint green cast on a near
-//! black window, darker wells for fields and lists, and a bright aqua
-//! (#00FFC7) for the selected tool, switches, focus and the main action,
-//! with dark text and icons on it. Numbers and timecodes are aqua, the
+//! black window, darker wells for fields and lists, and a deep purple
+//! (#7000D3) for the selected tool, switches, focus and the main action,
+//! with white text and icons on it. Numbers and timecodes are a lighter
+//! purple, which reads better on the dark panels, the
 //! playhead is amber so it stands out over clips, and the text is Inter at
 //! 11 and 12 px.
 //!
@@ -61,10 +62,10 @@ pub struct Palette {
     pub focus: Color32,
 }
 
-/// The aqua of the application icon and the logo in the title bar, the same
+/// The purple of the application icon and the logo in the title bar, the same
 /// as the accent (`scripts/make_icons.py` draws the icon in this color).
 #[cfg_attr(not(test), allow(dead_code))]
-pub const BRAND_PRIMARY: Color32 = Color32::from_rgb(0x00, 0xFF, 0xC7);
+pub const BRAND_PRIMARY: Color32 = Color32::from_rgb(0x70, 0x00, 0xD3);
 
 /// Graphite with a little green in it, so the window feels like Scroder's
 /// own while footage and color tools are still judged against near-neutral
@@ -86,21 +87,22 @@ pub const DARK: Palette = Palette {
     text_soft: Color32::from_rgb(0xC0, 0xC9, 0xC4),
     muted: Color32::from_rgb(0x93, 0x9E, 0x98),
     muted_dim: Color32::from_rgb(0x5F, 0x69, 0x64),
-    // The aqua is light, so fills carry dark text and icons; on the panels
-    // it is bright enough for numbers, timecodes and links as it is.
-    accent: Color32::from_rgb(0x00, 0xFF, 0xC7),
-    accent_hi: Color32::from_rgb(0x00, 0xFF, 0xC7),
-    accent_hover: Color32::from_rgb(0x66, 0xFF, 0xDB),
-    accent_soft: Color32::from_rgb(0x0C, 0x3D, 0x34),
-    accent_tint: Color32::from_rgb(0x0A, 0x27, 0x22),
-    on_accent: Color32::from_rgb(0x04, 0x1F, 0x19),
-    timecode: Color32::from_rgb(0x00, 0xFF, 0xC7),
+    // Fills carry white text and icons. The purple is too dark to read as
+    // text on the panels, so numbers, timecodes and links use a lighter tint
+    // of it.
+    accent: Color32::from_rgb(0x70, 0x00, 0xD3),
+    accent_hi: Color32::from_rgb(0xB3, 0x85, 0xFF),
+    accent_hover: Color32::from_rgb(0x82, 0x1A, 0xE6),
+    accent_soft: Color32::from_rgb(0x2C, 0x16, 0x4D),
+    accent_tint: Color32::from_rgb(0x1E, 0x12, 0x35),
+    on_accent: Color32::WHITE,
+    timecode: Color32::from_rgb(0xB3, 0x85, 0xFF),
     playhead: Color32::from_rgb(0xFF, 0xB8, 0x4D),
-    // Video clips are teal, stills plum and sound slate blue, so none of
-    // them reads as the green of the controls.
+    // Video clips are teal, stills rose and sound slate blue, so none of
+    // them reads as the purple of the controls.
     clip_video: Color32::from_rgb(0x1C, 0x52, 0x55),
     clip_video_head: Color32::from_rgb(0x1C, 0x52, 0x55),
-    clip_image_head: Color32::from_rgb(0x5A, 0x2E, 0x6E),
+    clip_image_head: Color32::from_rgb(0x6E, 0x2E, 0x48),
     clip_audio: Color32::from_rgb(0x2B, 0x46, 0x6E),
     clip_audio_head: Color32::from_rgb(0x2B, 0x46, 0x6E),
     smart: Color32::from_rgb(0x3C, 0xC4, 0x7C),
@@ -116,7 +118,7 @@ pub const DARK: Palette = Palette {
     caution: Color32::from_rgb(0xF0, 0xBE, 0x5A),
     caution_soft: Color32::from_rgb(0x34, 0x2B, 0x16),
     toggle_off: Color32::from_rgb(0x3E, 0x47, 0x43),
-    focus: Color32::from_rgb(0x00, 0xFF, 0xC7),
+    focus: Color32::from_rgb(0x9A, 0x55, 0xFF),
 };
 
 /// Corner radii: controls, and the panels and cards that hold them.
