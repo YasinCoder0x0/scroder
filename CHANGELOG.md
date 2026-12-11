@@ -6,6 +6,8 @@ All notable changes to Scroder are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-11
+
 ### Added
 
 - A start screen, where Scroder opens: New Recording, New Screenshot, New
@@ -176,5 +178,6 @@ The first release.
 - Windows installer and portable zip, a universal macOS disk image, and Linux
   `.deb`, `.rpm`, AppImage and tarball. Every package includes FFmpeg.
 
-[Unreleased]: https://github.com/YasinCoder0x0/scroder/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/YasinCoder0x0/scroder/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/YasinCoder0x0/scroder/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/YasinCoder0x0/scroder/releases/tag/v0.1.0

@@ -32,6 +32,7 @@
   <url type="bugtracker">https://github.com/YasinCoder0x0/scroder/issues</url>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.2.0" date="2026-12-11"/>
     <release version="0.1.0" date="2026-12-09"/>
   </releases>
 </component>
