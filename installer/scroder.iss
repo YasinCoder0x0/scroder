@@ -4,7 +4,7 @@
 
 #define MyAppName "Scroder"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.0"
+  #define MyAppVersion "0.2.1"
 #endif
 #define MyAppPublisher "Yasin Abdulwahab Musa"
 #define MyAppExeName "Scroder.exe"
