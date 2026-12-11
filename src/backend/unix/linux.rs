@@ -413,7 +413,9 @@ pub fn list_windows() -> Vec<WindowSource> {
                 .to_string();
             }
             let title = title.trim().to_string();
-            if title.is_empty() || title == crate::APP_NAME {
+            // Scroder's own windows can be captured, but not its capture
+            // card and selectors.
+            if title.is_empty() || crate::OWN_HELPER_WINDOWS.contains(&title.as_str()) {
                 return None;
             }
 

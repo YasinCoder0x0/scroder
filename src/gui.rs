@@ -446,7 +446,7 @@ fn live_tick(live: &Arc<Mutex<LiveCapture>>, ctx: &egui::Context) {
                     // Scroder stays open when it records its own window.
                     let records_self = l.active_ready.as_ref().is_some_and(|r| {
                         matches!(&r.options.target, CaptureTarget::Window(w)
-                            if backend::is_own_window(w.id))
+                            if is_scroder_window(w))
                     });
                     if l.minimize_on_record && !l.portal_mode && !records_self {
                         l.minimize_pending = Some(Instant::now());
@@ -1640,7 +1640,7 @@ impl App {
     /// The selector confirmed what to capture: capture once it has left the
     /// screen (after the screenshot window's delay, for its screenshots).
     fn capture_after_pick(&mut self, action: PickAction, ctx: &egui::Context) {
-        if action == PickAction::Screenshot && self.picked_for_screenshot() {
+        if action == PickAction::Screenshot && self.picked_for_screenshot(ctx) {
             ctx.request_repaint();
             return;
         }
@@ -2025,7 +2025,7 @@ impl App {
             );
             let half = galley.size().x / 2.0;
             let x = bar.center().x;
-            if x - half > left.cursor().left() + 16.0 && x + half < bar.right() - 380.0 {
+            if x - half > left.cursor().left() + 16.0 && x + half < bar.right() - 450.0 {
                 ui.painter().galley(
                     pos2(x - half, bar.center().y - galley.size().y / 2.0),
                     galley,
@@ -2087,6 +2087,15 @@ impl App {
             self.open_settings();
         }
         if self.page == Page::Edit {
+            // The recorder and the screenshot window, a click away while editing.
+            let shot_tip = crate::kit::tip("New Screenshot", Some("F11"));
+            if crate::kit::icon_button(&mut right, Icon::Screenshot, &shot_tip, false).clicked() {
+                self.open_screenshot_window();
+            }
+            let rec_tip = crate::kit::tip("New Recording", Some("F9"));
+            if crate::kit::icon_button(&mut right, Icon::Record, &rec_tip, false).clicked() {
+                self.open_recorder_card(&ctx);
+            }
             right.add_space(6.0);
             self.editor.title_bar_edit(&mut right);
         }
@@ -3926,6 +3935,11 @@ fn load_prefs() -> Prefs {
     }
 }
 
+/// Whether a window belongs to Scroder (this copy or another one).
+pub(crate) fn is_scroder_window(window: &crate::media::WindowSource) -> bool {
+    backend::is_own_window(window.id) || window.app.eq_ignore_ascii_case(crate::APP_NAME)
+}
+
 fn load_logo_texture(ctx: &egui::Context) -> egui::TextureHandle {
     let image = egui::ColorImage::from_rgba_unmultiplied([256, 256], logo_rgba());
     ctx.load_texture("scroder_logo", image, egui::TextureOptions::LINEAR)
@@ -4063,9 +4077,9 @@ mod tests {
         };
         for rgba in [logo_rgba(), RECORDER_ICON, SCREENSHOT_ICON] {
             assert_eq!(rgba.len(), 256 * 256 * 4);
-            // A thin transparent margin around the purple square.
-            assert_eq!(pixel(rgba, 2, 2)[3], 0);
-            let px = pixel(rgba, 20, 20);
+            // The purple tile has rounded corners and a thin margin.
+            assert_eq!(pixel(rgba, 12, 12)[3], 0);
+            let px = pixel(rgba, 128, 20);
             for (got, want) in px.iter().zip([brand.r(), brand.g(), brand.b()]) {
                 assert!(got.abs_diff(want) <= 3, "icon {px:?} vs brand {brand:?}");
             }

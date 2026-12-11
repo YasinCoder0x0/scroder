@@ -457,7 +457,8 @@ enum Drag {
         orig_timeline_start: f64,
         start: f64,
         end: f64,
-        grab_x: f32,
+        /// Where the pointer took hold, in timeline seconds.
+        grab_t: f64,
     },
     Move {
         id: u64,
@@ -1459,6 +1460,32 @@ impl Editor {
             }
         }
         t
+    }
+
+    /// The free stretch of timeline around a clip on its own tracks: where
+    /// the clip before it ends and where the clip after it starts.
+    fn free_span(&self, index: usize) -> (f64, f64) {
+        let clip = &self.clips[index];
+        let (has_video, has_audio) = (self.clip_has_video(clip), self.clip_has_audio(clip));
+        let (start, end) = (clip.timeline_start, clip.timeline_end());
+        let (mut from, mut to) = (0.0f64, f64::INFINITY);
+        for other in &self.clips {
+            if other.id == clip.id {
+                continue;
+            }
+            let same_lane = (has_video && self.clip_has_video(other) && other.v_track == clip.v_track)
+                || (has_audio && self.clip_has_audio(other) && other.a_track == clip.a_track);
+            if !same_lane {
+                continue;
+            }
+            if other.timeline_end() <= start + 1e-4 {
+                from = from.max(other.timeline_end());
+            }
+            if other.timeline_start >= end - 1e-4 {
+                to = to.min(other.timeline_start);
+            }
+        }
+        (from, to)
     }
 
     fn append_clip(&mut self, source: usize) {
@@ -3972,6 +3999,35 @@ impl Editor {
                 }
             }
         }
+        // Dragging the playhead, a clip or an edge past either end scrolls
+        // the view along.
+        if matches!(
+            self.drag,
+            Some(Drag::Playhead | Drag::Move { .. } | Drag::Trim { .. } | Drag::Zoom { .. })
+        ) {
+            if let Some(pt) = ui.input(|i| i.pointer.interact_pos()) {
+                const EDGE: f32 = 24.0;
+                let past = if pt.x > rect.right() - EDGE {
+                    pt.x - (rect.right() - EDGE)
+                } else if pt.x < x0 + EDGE {
+                    pt.x - (x0 + EDGE)
+                } else {
+                    0.0
+                };
+                if past != 0.0 {
+                    let dt = ui.input(|i| i.stable_dt).min(0.05);
+                    self.scroll += (past.clamp(-80.0, 80.0) * 12.0 * dt / self.pps) as f64;
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+        // While playing, the view turns the page when the playhead leaves it.
+        if self.playing.is_some() && self.drag.is_none() {
+            let view = (area_w / self.pps) as f64;
+            if self.playhead > self.scroll + view || self.playhead < self.scroll {
+                self.scroll = (self.playhead - view * 0.05).max(0.0);
+            }
+        }
         self.timeline_v_scroll = self.timeline_v_scroll.clamp(0.0, max_v_scroll);
         let max_scroll = (total - (area_w * 0.5 / self.pps) as f64).max(0.0);
         self.scroll = self.scroll.clamp(0.0, max_scroll);
@@ -3986,6 +4042,10 @@ impl Editor {
             pos2(rect.right(), rect.top() + RULER_H),
         );
         let lanes_viewport = Rect::from_min_max(pos2(rect.left(), tracks_top), rect.max);
+        // Clips, grid lines and the playhead stay right of the track
+        // headers, and ruler marks stay on the ruler.
+        let clips_view = Rect::from_min_max(pos2(x0, tracks_top), rect.max);
+        let ruler_view = Rect::from_min_max(pos2(x0, rect.top()), ruler.max);
 
         // Lanes from the top: Vn..V1 above the divider, A1..An below it.
         let mut y = tracks_top - self.timeline_v_scroll;
@@ -4272,8 +4332,10 @@ impl Editor {
             }
         }
 
+        let track_painter = painter.with_clip_rect(clips_view);
+        let ruler_painter = painter.with_clip_rect(ruler_view);
         // Time ruler + subtle vertical gridlines across track lanes
-        painter.line_segment(
+        ruler_painter.line_segment(
             [ruler.left_bottom(), ruler.right_bottom()],
             Stroke::new(1.0, p.border),
         );
@@ -4293,7 +4355,7 @@ impl Editor {
             }
             let x = to_x(t);
             let major = (k % 5) == 0;
-            painter.line_segment(
+            ruler_painter.line_segment(
                 [
                     pos2(x, ruler.bottom() - if major { 9.0 } else { 4.0 }),
                     pos2(x, ruler.bottom()),
@@ -4301,14 +4363,14 @@ impl Editor {
                 Stroke::new(1.0, if major { p.muted } else { p.border_hi }),
             );
             if major {
-                lane_painter.line_segment(
+                track_painter.line_segment(
                     [
-                        pos2(x, lanes_viewport.top()),
-                        pos2(x, lanes_viewport.bottom()),
+                        pos2(x, clips_view.top()),
+                        pos2(x, clips_view.bottom()),
                     ],
                     Stroke::new(1.0, p.border_soft.gamma_multiply(0.45)),
                 );
-                painter.text(
+                ruler_painter.text(
                     pos2(x + 4.0, ruler.bottom() - 21.0),
                     Align2::LEFT_TOP,
                     fmt_time(t, step < 1.0),
@@ -4362,11 +4424,11 @@ impl Editor {
             });
 
             let id = ui.scope_id().with(("clip", clip.id));
-            let v_hit = video_rect.intersect(lanes_viewport);
+            let v_hit = video_rect.intersect(clips_view);
             let v_resp = (v_hit.width() > 0.5 && v_hit.height() > 0.5)
                 .then(|| ui.interact(v_hit, id.with("v"), Sense::click_and_drag()));
             let a_resp = audio_rect.and_then(|ar| {
-                let ah = ar.intersect(lanes_viewport);
+                let ah = ar.intersect(clips_view);
                 (ah.width() > 0.5 && ah.height() > 0.5)
                     .then(|| ui.interact(ah, id.with("a"), Sense::click_and_drag()))
             });
@@ -4401,19 +4463,19 @@ impl Editor {
                 for (tag, part_rect) in
                     std::iter::once(("vl", video_rect)).chain(audio_rect.map(|ar| ("al", ar)))
                 {
-                    let part_vis = part_rect.intersect(lanes_viewport);
+                    let part_vis = part_rect.intersect(clips_view);
                     if part_vis.width() < 8.0 || part_vis.height() < 4.0 {
                         continue;
                     }
                     let handle_w = 7.0f32.min(part_rect.width() / 3.0);
                     let l_rect =
                         Rect::from_min_size(part_rect.min, vec2(handle_w, part_rect.height()))
-                            .intersect(lanes_viewport);
+                            .intersect(clips_view);
                     let r_rect = Rect::from_min_size(
                         pos2(part_rect.right() - handle_w, part_rect.top()),
                         vec2(handle_w, part_rect.height()),
                     )
-                    .intersect(lanes_viewport);
+                    .intersect(clips_view);
                     let left_resp = ui.interact(l_rect, id.with((tag, 0)), Sense::drag());
                     let right_resp = ui.interact(r_rect, id.with((tag, 1)), Sense::drag());
                     if left_resp.hovered()
@@ -4432,7 +4494,7 @@ impl Editor {
                                 orig_timeline_start: clip.timeline_start,
                                 start: clip.start,
                                 end: clip.end,
-                                grab_x: pointer.map(|pt| pt.x).unwrap_or(0.0),
+                                grab_t: pointer.map(|pt| to_t(pt.x)).unwrap_or(0.0),
                             });
                         }
                     }
@@ -4481,7 +4543,7 @@ impl Editor {
             let is_image_clip = source.info.as_ref().is_some_and(|info| info.is_image);
 
             // Render Video clip block
-            let v_clip_area = video_rect.intersect(lanes_viewport);
+            let v_clip_area = video_rect.intersect(clips_view);
             if v_clip_area.width() > 0.5 && v_clip_area.height() > 0.5 {
                 let clip_painter = painter.with_clip_rect(v_clip_area);
                 let head_h = CLIP_HEAD_H.min(video_rect.height() * 0.45).max(12.0);
@@ -4580,7 +4642,7 @@ impl Editor {
                     pos2(video_rect.left(), video_rect.bottom() - band_h),
                     video_rect.max,
                 );
-                let zoom_painter = painter.with_clip_rect(band.intersect(lanes_viewport));
+                let zoom_painter = painter.with_clip_rect(band.intersect(clips_view));
                 zoom_painter.rect_filled(band, CornerRadius::ZERO, Color32::from_black_alpha(110));
                 let speed = clip.speed.max(0.01);
                 for (zi, z) in zooms.iter().enumerate() {
@@ -4608,7 +4670,7 @@ impl Editor {
                     if razor || clip_locked {
                         continue;
                     }
-                    let hit = block.intersect(lanes_viewport);
+                    let hit = block.intersect(clips_view);
                     if hit.width() < 1.0 {
                         continue;
                     }
@@ -4654,7 +4716,7 @@ impl Editor {
 
             // Render Audio clip block when clip has audio
             if let Some(a_rect) = audio_rect {
-                let a_clip_area = a_rect.intersect(lanes_viewport);
+                let a_clip_area = a_rect.intersect(clips_view);
                 if a_clip_area.width() > 0.5 && a_clip_area.height() > 0.5 {
                     let audio_painter = painter.with_clip_rect(a_clip_area);
                     let track_muted = !self.track_audio_audible(clip.a_track);
@@ -4782,9 +4844,9 @@ impl Editor {
             }
 
             // Transitions, fades, speed and keyframes on the clip body.
-            let v_area = video_rect.intersect(lanes_viewport);
+            let v_area = video_rect.intersect(clips_view);
             if clip.video_on && v_area.width() > 1.0 && v_area.height() > 4.0 {
-                let overlay = lane_painter.with_clip_rect(v_area);
+                let overlay = track_painter.with_clip_rect(v_area);
                 let body = Rect::from_min_max(
                     pos2(
                         video_rect.left(),
@@ -4895,7 +4957,7 @@ impl Editor {
                     );
                 }
             } else if !clip.video_on && v_area.width() > 1.0 && v_area.height() > 1.0 {
-                lane_painter.rect_filled(
+                track_painter.rect_filled(
                     v_area,
                     CornerRadius::same(2),
                     Color32::from_black_alpha(150),
@@ -4909,9 +4971,9 @@ impl Editor {
                 Stroke::new(1.0, Color32::from_black_alpha(120))
             };
             for r in std::iter::once(video_rect).chain(audio_rect) {
-                let cr = r.intersect(lanes_viewport);
+                let cr = r.intersect(clips_view);
                 if cr.width() > 0.5 && cr.height() > 0.5 {
-                    lane_painter.rect_stroke(cr, CornerRadius::same(2), border, StrokeKind::Inside);
+                    track_painter.rect_stroke(cr, CornerRadius::same(2), border, StrokeKind::Inside);
                 }
             }
             if !razor
@@ -4926,7 +4988,7 @@ impl Editor {
                     Rect::from_min_size(pos2(video_rect.left() + 2.0, h_top), vec2(2.5, h_h)),
                     Rect::from_min_size(pos2(video_rect.right() - 4.5, h_top), vec2(2.5, h_h)),
                 ] {
-                    lane_painter.rect_filled(
+                    track_painter.rect_filled(
                         r,
                         CornerRadius::same(1),
                         Color32::from_white_alpha(200),
@@ -4965,8 +5027,8 @@ impl Editor {
                     })
                 });
                 if let Some((index, at_end, area)) = target {
-                    let area = area.intersect(lanes_viewport);
-                    lane_painter.rect_stroke(
+                    let area = area.intersect(clips_view);
+                    track_painter.rect_stroke(
                         area,
                         CornerRadius::same(3),
                         Stroke::new(2.0, p.accent_hi),
@@ -4979,7 +5041,7 @@ impl Editor {
                         } else {
                             Rect::from_min_max(area.min, pos2(area.left() + w, area.bottom()))
                         };
-                        lane_painter.rect_filled(
+                        track_painter.rect_filled(
                             edge,
                             CornerRadius::same(3),
                             p.accent.gamma_multiply(0.45),
@@ -5010,7 +5072,7 @@ impl Editor {
                 }
                 let lane = if is_audio { a_lanes[idx] } else { v_lanes[idx] };
                 let lane_area =
-                    Rect::from_min_max(pos2(x0, lane.top()), lane.max).intersect(lanes_viewport);
+                    Rect::from_min_max(pos2(x0, lane.top()), lane.max).intersect(clips_view);
                 if lane_area.height() < 4.0 {
                     continue;
                 }
@@ -5019,18 +5081,18 @@ impl Editor {
                 } else {
                     format!("V{} LOCKED", idx + 1)
                 };
-                lane_painter.rect_filled(
+                track_painter.rect_filled(
                     lane_area,
                     CornerRadius::same(2),
                     Color32::from_black_alpha(65),
                 );
-                lane_painter.rect_stroke(
+                track_painter.rect_stroke(
                     lane_area,
                     CornerRadius::same(2),
                     Stroke::new(1.0, p.caution.gamma_multiply(0.45)),
                     StrokeKind::Inside,
                 );
-                lane_painter.text(
+                track_painter.text(
                     pos2(lane_area.right() - 10.0, lane_area.top() + 6.0),
                     Align2::RIGHT_TOP,
                     label,
@@ -5043,11 +5105,11 @@ impl Editor {
         // Razor cut guide line under pointer
         if razor {
             if let Some(pos) = hover_pos {
-                if pos.x >= x0 && lanes_viewport.contains(pos) {
-                    lane_painter.line_segment(
+                if pos.x >= x0 && clips_view.contains(pos) {
+                    track_painter.line_segment(
                         [
-                            pos2(pos.x, lanes_viewport.top()),
-                            pos2(pos.x, lanes_viewport.bottom()),
+                            pos2(pos.x, clips_view.top()),
+                            pos2(pos.x, clips_view.bottom()),
                         ],
                         Stroke::new(1.5, p.danger),
                     );
@@ -5119,7 +5181,7 @@ impl Editor {
         // itself); a click on the tracks selects or deselects clips.
         let playhead_x = to_x(self.playhead);
         let on_ruler = |pos: egui::Pos2| pos.y <= ruler.bottom() && pos.x >= x0;
-        let on_playhead = |pos: egui::Pos2| (pos.x - playhead_x).abs() <= 4.0;
+        let on_playhead = |pos: egui::Pos2| pos.x >= x0 && (pos.x - playhead_x).abs() <= 4.0;
         if self.drag.is_none()
             && response.drag_started()
             && pointer.is_some_and(|pos| on_ruler(pos) || on_playhead(pos))
@@ -5159,7 +5221,7 @@ impl Editor {
                 orig_timeline_start,
                 start,
                 end,
-                grab_x,
+                grab_t,
             }) => {
                 if let (Some(index), Some(pos)) = (self.index_of(id), pointer) {
                     let duration = self.sources[self.clips[index].source]
@@ -5174,12 +5236,14 @@ impl Editor {
                         .is_some_and(|i| i.is_image);
                     // Pointer movement is timeline time; source points move
                     // `speed` times as far.
-                    let dt = ((pos.x - grab_x) / pps) as f64 * speed;
+                    let dt = (to_t(pos.x) - grab_t) * speed;
+                    // A trim stops at the clips before and after it on its tracks.
+                    let (free_from, free_to) = self.free_span(index);
                     if left {
                         let lowest = if is_image { f64::MIN } else { 0.0 };
                         let new_start = (start + dt)
                             .clamp(lowest, end - MIN_CLIP)
-                            .max(start - orig_timeline_start * speed);
+                            .max(start - (orig_timeline_start - free_from).max(0.0) * speed);
                         let delta = (new_start - start) / speed;
                         self.clips[index].start = new_start;
                         self.clips[index].timeline_start = (orig_timeline_start + delta).max(0.0);
@@ -5189,8 +5253,11 @@ impl Editor {
                             self.clips[index].start = 0.0;
                         }
                     } else {
-                        let longest = if is_image { f64::MAX } else { duration };
-                        self.clips[index].end = (end + dt).clamp(start + MIN_CLIP, longest);
+                        let mut longest = if is_image { f64::MAX } else { duration };
+                        if free_to.is_finite() {
+                            longest = longest.min(start + (free_to - orig_timeline_start) * speed);
+                        }
+                        self.clips[index].end = (end + dt).clamp(start + MIN_CLIP, longest.max(start + MIN_CLIP));
                     }
                     self.frame_key = None;
                 }
@@ -5296,7 +5363,7 @@ impl Editor {
             if marker.duration > 0.0 {
                 let mx2 = to_x(marker.t + marker.duration);
                 if mx2 >= x0 && mx <= rect.right() {
-                    painter.rect_filled(
+                    ruler_painter.rect_filled(
                         Rect::from_min_max(
                             pos2(mx.max(x0), ruler.top() + 1.0),
                             pos2(mx2.min(rect.right()), ruler.top() + 7.0),
@@ -5307,7 +5374,7 @@ impl Editor {
                 }
             }
             if mx >= x0 && mx <= rect.right() {
-                painter.add(egui::Shape::convex_polygon(
+                ruler_painter.add(egui::Shape::convex_polygon(
                     vec![
                         pos2(mx - 4.0, ruler.top() + 1.0),
                         pos2(mx + 4.0, ruler.top() + 1.0),
@@ -5319,7 +5386,7 @@ impl Editor {
                     Stroke::NONE,
                 ));
                 if !marker.name.is_empty() && self.pps > 20.0 {
-                    painter.text(
+                    ruler_painter.text(
                         pos2(mx + 6.0, ruler.top() + 1.0),
                         Align2::LEFT_TOP,
                         &marker.name,
@@ -5335,15 +5402,15 @@ impl Editor {
             let b = self.out_point.unwrap_or(total);
             let (xa, xb) = (to_x(a).max(x0), to_x(b).min(rect.right()));
             if xb > xa {
-                painter.rect_filled(
+                ruler_painter.rect_filled(
                     Rect::from_min_max(pos2(xa, ruler.bottom() - 5.0), pos2(xb, ruler.bottom())),
                     CornerRadius::ZERO,
                     p.muted.gamma_multiply(0.6),
                 );
-                lane_painter.rect_filled(
+                track_painter.rect_filled(
                     Rect::from_min_max(
-                        pos2(xa, lanes_viewport.top()),
-                        pos2(xb, lanes_viewport.bottom()),
+                        pos2(xa, clips_view.top()),
+                        pos2(xb, clips_view.bottom()),
                     ),
                     CornerRadius::ZERO,
                     Color32::from_white_alpha(8),
@@ -5354,18 +5421,20 @@ impl Editor {
         // The playhead, across the ruler and every track.
         let x = to_x(self.playhead);
         if x >= x0 - 1.0 && x <= rect.right() {
-            lane_painter.line_segment(
+            track_painter.line_segment(
                 [
-                    pos2(x, lanes_viewport.top()),
-                    pos2(x, lanes_viewport.bottom()),
+                    pos2(x, clips_view.top()),
+                    pos2(x, clips_view.bottom()),
                 ],
                 Stroke::new(1.5, p.playhead),
             );
-            painter.line_segment(
+            ruler_painter.line_segment(
                 [pos2(x, ruler.top() + 5.0), pos2(x, ruler.bottom())],
                 Stroke::new(1.5, p.playhead),
             );
-            painter.add(egui::Shape::convex_polygon(
+            painter
+                .with_clip_rect(ruler_view.expand2(vec2(6.0, 0.0)))
+                .add(egui::Shape::convex_polygon(
                 vec![
                     pos2(x - 5.5, ruler.top()),
                     pos2(x + 5.5, ruler.top()),
@@ -5379,7 +5448,7 @@ impl Editor {
         }
 
         if self.clips.is_empty() {
-            lane_painter.text(
+            track_painter.text(
                 pos2(x0 + 14.0, v_lanes[0].center().y),
                 Align2::LEFT_CENTER,
                 "Drop media or click + in the Project panel · Use +V / +A to add tracks",
@@ -6399,6 +6468,98 @@ mod tests {
         ed.video_tracks[1].active = false;
         assert_eq!(ed.locate(1.5).map(|(i, _)| ed.clips[i].id), Some(1));
         assert!((ed.total() - 5.0).abs() < 1e-9);
+    }
+
+    /// A clip that starts before the part of the timeline in view is cut at
+    /// the track headers and never drawn over them.
+    #[test]
+    fn clips_stay_clear_of_the_track_headers() {
+        // The editor and a whole egui pass need more than a test thread's stack.
+        std::thread::Builder::new()
+            .stack_size(32 << 20)
+            .spawn(draw_a_clip_scrolled_past_its_start)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn draw_a_clip_scrolled_past_its_start() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut ed = Editor::new(&ctx);
+        ed.sources.push(Source {
+            name: "clip.mp4".into(),
+            path: PathBuf::from("clip.mp4"),
+            info: Some(MediaInfo {
+                duration: 20.0,
+                width: 1280,
+                height: 720,
+                fps: 30.0,
+                has_audio: true,
+                is_image: false,
+                has_video: true,
+            }),
+            error: None,
+            thumbs: Vec::new(),
+            wave: vec![0.5; 400],
+            add_when_ready: false,
+            generated: None,
+            generated_size: (0, 0),
+            events: None,
+            auto_screen: None,
+        });
+        ed.clips = vec![Clip::new(1, 0, 0.0, 20.0, 0.0)];
+        ed.selected = Some(1);
+        ed.fit_pending = false;
+        ed.pps = 50.0;
+        ed.scroll = 5.0;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 320.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| ed.timeline_canvas(ui));
+        output.textures_delta.clear();
+        let p = pal();
+        let clip_colors = [p.clip_video, p.clip_video_head, p.clip_audio];
+        let mut clip_shapes = 0;
+        for clipped in &output.shapes {
+            if let egui::Shape::Rect(shape) = &clipped.shape {
+                if !clip_colors.contains(&shape.fill) {
+                    continue;
+                }
+                let visible = shape.rect.intersect(clipped.clip_rect);
+                if visible.width() <= 0.0 || visible.height() <= 0.0 {
+                    continue;
+                }
+                clip_shapes += 1;
+                assert!(
+                    visible.left() >= HEADER_W - 0.5,
+                    "clip paint at x {} reaches into the headers",
+                    visible.left()
+                );
+            }
+        }
+        assert!(clip_shapes > 0, "the clip was drawn");
+        assert!((ed.scroll - 5.0).abs() < 1e-9, "the view stayed where it was");
+    }
+
+    #[test]
+    fn trims_stop_at_the_neighbouring_clips() {
+        let mut ed = Editor::new(&egui::Context::default());
+        ed.clips = vec![
+            Clip::new(1, 0, 0.0, 2.0, 0.0),
+            Clip::new(2, 0, 0.0, 2.0, 3.0),
+            Clip::new(3, 0, 0.0, 2.0, 7.0),
+        ];
+        assert_eq!(ed.free_span(1), (2.0, 7.0));
+        assert_eq!(ed.free_span(0), (0.0, 3.0));
+        let (from, to) = ed.free_span(2);
+        assert_eq!(from, 5.0);
+        assert!(to.is_infinite());
+        // A clip on another track does not bound it.
+        ed.clips[2].v_track = 1;
+        ed.clips[2].a_track = 1;
+        assert!(ed.free_span(1).1.is_infinite());
     }
 
     #[test]

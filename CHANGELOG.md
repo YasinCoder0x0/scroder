@@ -6,6 +6,29 @@ All notable changes to Scroder are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Record and screenshot buttons in the editor's title bar, next to Settings.
+- Scroder's own main window can be recorded and captured on every system, and
+  turning off **Hide while capturing** (formerly Hide while recording) keeps
+  Scroder on screen for screenshots of an area or display too.
+
+### Changed
+
+- The logos have rounded corners.
+- A trim stops at the next clip on the same track instead of running over it.
+- Dragging the playhead, a clip or a trim handle past either end of the
+  timeline scrolls it, and during playback the timeline turns the page when
+  the playhead leaves the view.
+
+### Fixed
+
+- On Windows, Scroder opened with a terminal window, and closing the terminal
+  closed Scroder.
+- Clips that started before the part of the timeline in view were drawn over
+  the track headers and took their clicks, and ruler marks spilled into the
+  corner above them.
+
 ## [0.2.0] - 2026-12-11
 
 ### Added

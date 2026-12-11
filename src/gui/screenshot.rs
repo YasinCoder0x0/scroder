@@ -118,8 +118,9 @@ impl App {
         let root_minimized = ctx.input_for(egui::ViewportId::ROOT, |i| {
             i.viewport().minimized.unwrap_or(false)
         });
-        self.shot.restore_root = !root_minimized;
-        if !root_minimized {
+        // "Hide while capturing" off leaves Scroder in the picture.
+        self.shot.restore_root = !root_minimized && self.minimize_on_record;
+        if self.shot.restore_root {
             ctx.send_viewport_cmd_to(
                 egui::ViewportId::ROOT,
                 egui::ViewportCommand::Minimized(true),
@@ -143,12 +144,25 @@ impl App {
 
     /// The area or window selector confirmed a screenshot: count down from
     /// now. Returns false when the screenshot window did not ask for it.
-    pub(super) fn picked_for_screenshot(&mut self) -> bool {
+    pub(super) fn picked_for_screenshot(&mut self, ctx: &egui::Context) -> bool {
         if self.shot.phase != ShotPhase::Picking {
             return false;
         }
+        // A screenshot of Scroder's own window brings it back first.
+        let own_window = matches!(self.current_target(),
+            Some(crate::media::CaptureTarget::Window(w)) if super::is_scroder_window(&w));
+        let mut settle = Duration::from_millis(300);
+        if own_window && self.shot.restore_root {
+            self.shot.restore_root = false;
+            ctx.send_viewport_cmd_to(
+                egui::ViewportId::ROOT,
+                egui::ViewportCommand::Minimized(false),
+            );
+            // Long enough for the window to finish opening.
+            settle = Duration::from_millis(600);
+        }
         // Give the selector time to leave the screen first.
-        let delay = Duration::from_millis(300) + Duration::from_secs(self.shot.delay as u64);
+        let delay = settle + Duration::from_secs(self.shot.delay as u64);
         self.shot.phase = ShotPhase::Waiting(Instant::now() + delay);
         true
     }

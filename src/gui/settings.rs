@@ -381,9 +381,9 @@ impl App {
         form_switch(
             ui,
             "opt-minimize",
-            "Hide while recording",
+            "Hide while capturing",
             &mut self.minimize_on_record,
-            "Minimize the Scroder window while a recording runs",
+            "Minimize the Scroder window while a recording or screenshot is taken. Turn it off to capture Scroder itself",
         );
     }
 

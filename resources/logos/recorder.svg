@@ -1,6 +1,6 @@
 <svg width="1504" height="1504" viewBox="0 0 1504 1504" fill="none" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
 <g clip-path="url(#clip0_425_287)">
-<path d="M51 51H1454V1454H51V51Z" fill="#7000D3"/>
+<path d="M51 691C51 466.979 51 354.969 94.5974 269.404C132.947 194.139 194.139 132.947 269.404 94.5974C354.969 51 466.979 51 691 51H814C1038.02 51 1150.03 51 1235.6 94.5974C1310.86 132.947 1372.05 194.139 1410.4 269.404C1454 354.969 1454 466.979 1454 691V814C1454 1038.02 1454 1150.03 1410.4 1235.6C1372.05 1310.86 1310.86 1372.05 1235.6 1410.4C1150.03 1454 1038.02 1454 814 1454H691C466.979 1454 354.969 1454 269.404 1410.4C194.139 1372.05 132.947 1310.86 94.5974 1235.6C51 1150.03 51 1038.02 51 814V691Z" fill="#7000D3"/>
 <foreignObject x="268.5" y="263.76" width="973.5" height="1004.48"><div xmlns="http://www.w3.org/1999/xhtml" style="backdrop-filter:blur(20px);clip-path:url(#bgblur_1_425_287_clip_path);height:100%;width:100%"></div></foreignObject><g filter="url(#filter0_i_425_287)" data-figma-bg-blur-radius="40">
 <use xlink:href="#stroke0_425_287" fill="url(#paint0_linear_425_287)" fill-opacity="0.4"/>
 <mask id="stroke1_425_287" fill="white">

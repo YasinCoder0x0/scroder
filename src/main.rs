@@ -1,3 +1,8 @@
+// A GUI program on Windows: no console window opens with Scroder, and closing
+// a terminal it was started from does not close it. The command-line modes
+// attach to the parent's console instead (see `attach_console`).
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod backend;
 mod editor;
 mod gui;
@@ -201,9 +206,7 @@ fn main() {
     }
 
     let gui_mode = !args.wants_headless();
-    if gui_mode {
-        hide_own_console();
-    } else {
+    if !gui_mode {
         attach_console();
     }
 
@@ -234,25 +237,6 @@ fn attach_console() {
 
 #[cfg(not(windows))]
 fn attach_console() {}
-
-#[cfg(windows)]
-fn hide_own_console() {
-    use windows::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
-    use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
-    unsafe {
-        let hwnd = GetConsoleWindow();
-        if hwnd.0.is_null() {
-            return;
-        }
-        let mut pids = [0u32; 2];
-        if GetConsoleProcessList(&mut pids) == 1 {
-            let _ = ShowWindow(hwnd, SW_HIDE);
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn hide_own_console() {}
 
 #[cfg(windows)]
 fn show_error_dialog(message: &str) {

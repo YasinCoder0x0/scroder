@@ -292,12 +292,16 @@ pub fn list_displays() -> Vec<DisplaySource> {
 }
 
 pub fn list_windows() -> Vec<WindowSource> {
-    let own_pid_app = crate::APP_NAME;
     let displays = list_displays();
     window_infos(ON_SCREEN_ONLY | EXCLUDE_DESKTOP, 0)
         .into_iter()
         .filter(|w| w.bounds.size.width > 40.0 && w.bounds.size.height > 40.0)
-        .filter(|w| w.app != own_pid_app)
+        // Scroder's own windows can be captured, but not its capture card
+        // and selectors.
+        .filter(|w| {
+            !(w.app.eq_ignore_ascii_case(crate::APP_NAME)
+                && crate::OWN_HELPER_WINDOWS.contains(&w.title.trim()))
+        })
         .map(|w| {
             let scale = display_for(&displays, &w.bounds)
                 .map(|d| d.scale)
