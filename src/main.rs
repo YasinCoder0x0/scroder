@@ -3,6 +3,7 @@ mod editor;
 mod gui;
 mod history;
 mod hotkey;
+mod icon_glyphs;
 mod icons;
 mod kit;
 mod media;
@@ -24,11 +25,22 @@ pub const COPYRIGHT_HOLDER: &str = "Yasin Abdulwahab Musa (Yasin Coder)";
 
 /// Titles of Scroder's own helper windows, which are never offered as
 /// windows to capture.
-pub const RECORDING_BAR_TITLE: &str = "Scroder recording controls";
+pub const RECORDING_BAR_TITLE: &str = "Scroder Recorder";
+pub const SCREENSHOT_WINDOW_TITLE: &str = "Scroder Screenshot";
 pub const REGION_PICKER_TITLE: &str = "Select an area";
 pub const WINDOW_PICKER_TITLE: &str = "Choose a window";
-pub const OWN_HELPER_WINDOWS: [&str; 3] =
-    [RECORDING_BAR_TITLE, REGION_PICKER_TITLE, WINDOW_PICKER_TITLE];
+pub const OWN_HELPER_WINDOWS: [&str; 4] = [
+    RECORDING_BAR_TITLE,
+    SCREENSHOT_WINDOW_TITLE,
+    REGION_PICKER_TITLE,
+    WINDOW_PICKER_TITLE,
+];
+
+/// Taskbar identities (Windows AppUserModelIDs) that give the recorder card
+/// and the screenshot window buttons of their own, apart from the main
+/// window's.
+pub const RECORDER_APP_ID: &str = "YasinCoder.Scroder.Recorder";
+pub const SCREENSHOT_APP_ID: &str = "YasinCoder.Scroder.Screenshot";
 
 #[derive(Default)]
 struct Args {

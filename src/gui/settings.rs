@@ -1,5 +1,6 @@
 //! The Settings window: every preference in one place, grouped into
-//! sections, so the Recorder and Editor tabs stay free for the work itself.
+//! sections, so the recorder, the screenshot window and the editor stay free
+//! for the work itself.
 
 use egui::{
     pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Margin, Rect, RichText,
@@ -581,7 +582,7 @@ impl App {
             RichText::new(
                 "Scroder is free software released under the MIT license. It includes \
                  open source components under their own licenses: FFmpeg (LGPL/GPL), the \
-                 Inter font (SIL Open Font License), the Phosphor icons (MIT) and Rust \
+                 Inter font (SIL Open Font License), the Lucide (ISC) and craft-libs (MIT or \n                 Apache 2.0) icons and Rust \
                  libraries (MIT, Apache 2.0 and similar). Their notices are in LICENSE.txt and THIRD-PARTY-LICENSES.txt next \
                  to the app.",
             )

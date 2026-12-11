@@ -374,12 +374,6 @@ unsafe fn icon_pixels(
     })
 }
 
-/// Whether the window is minimized right now.
-pub fn is_window_minimized(id: u64) -> bool {
-    let hwnd = HWND(id as usize as *mut std::ffi::c_void);
-    unsafe { IsWindow(Some(hwnd)).as_bool() && IsIconic(hwnd).as_bool() }
-}
-
 /// Restores a minimized window and waits until it is back on screen, so it
 /// can be captured. Does nothing for other targets.
 fn restore_if_minimized(target: &CaptureTarget) {
@@ -498,6 +492,7 @@ impl ActiveRecording {
     }
 
     /// Peak audio level in percent, when audio is being recorded.
+    #[allow(dead_code)]
     pub fn audio_level(&self) -> Option<u32> {
         self.audio_enabled
             .then(|| self.audio_level.load(Ordering::Relaxed))
@@ -875,11 +870,79 @@ pub fn exclude_from_capture(title: &str) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{
         FindWindowW, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
     };
+    // Debug builds: `SCRODER_CAPTURE_OWN_WINDOWS=1` keeps them in captures,
+    // for interface snapshots.
+    if cfg!(debug_assertions) && std::env::var_os("SCRODER_CAPTURE_OWN_WINDOWS").is_some() {
+        return true;
+    }
     unsafe {
         match FindWindowW(None, &HSTRING::from(title)) {
             Ok(hwnd) => SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok(),
             Err(_) => false,
         }
+    }
+}
+
+/// Gives one of Scroder's windows its own taskbar button, apart from the main
+/// window's, by setting its AppUserModelID. Pinning is turned off for it:
+/// the button stands for a window of Scroder, not a program to start.
+/// Returns true once applied.
+pub fn set_taskbar_identity(title: &str, app_id: &str) -> bool {
+    use std::mem::ManuallyDrop;
+    use windows::core::{HSTRING, PWSTR};
+    use windows::Win32::Storage::EnhancedStorage::{
+        PKEY_AppUserModel_ID, PKEY_AppUserModel_PreventPinning,
+    };
+    use windows::Win32::System::Com::StructuredStorage::{
+        PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
+    };
+    use windows::Win32::System::Variant::{VT_BOOL, VT_LPWSTR};
+    use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
+
+    unsafe {
+        let Ok(hwnd) = FindWindowW(None, &HSTRING::from(title)) else {
+            return false;
+        };
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != std::process::id() {
+            return false;
+        }
+        let Ok(store) = SHGetPropertyStoreForWindow::<IPropertyStore>(hwnd) else {
+            return false;
+        };
+        // The values borrow Rust memory, so they are never cleared through
+        // `PropVariantClear` (ManuallyDrop).
+        let mut wide: Vec<u16> = app_id.encode_utf16().chain(Some(0)).collect();
+        let value = |vt, inner: PROPVARIANT_0_0_0| {
+            ManuallyDrop::new(PROPVARIANT {
+                Anonymous: PROPVARIANT_0 {
+                    Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
+                        vt,
+                        wReserved1: 0,
+                        wReserved2: 0,
+                        wReserved3: 0,
+                        Anonymous: inner,
+                    }),
+                },
+            })
+        };
+        let id = value(
+            VT_LPWSTR,
+            PROPVARIANT_0_0_0 {
+                pwszVal: PWSTR(wide.as_mut_ptr()),
+            },
+        );
+        let no_pin = value(
+            VT_BOOL,
+            PROPVARIANT_0_0_0 {
+                boolVal: windows::Win32::Foundation::VARIANT_TRUE,
+            },
+        );
+        let ok = store.SetValue(&PKEY_AppUserModel_PreventPinning, &*no_pin).is_ok()
+            && store.SetValue(&PKEY_AppUserModel_ID, &*id).is_ok();
+        ok && store.Commit().is_ok()
     }
 }
 

@@ -80,6 +80,8 @@ pub(super) struct CardInfo {
     /// Whether recording or taking a screenshot first opens the area or
     /// window selector.
     pub picks: bool,
+    /// How many displays there are to choose from in Screen mode.
+    pub displays: usize,
 }
 
 impl Default for CardInfo {
@@ -91,6 +93,7 @@ impl Default for CardInfo {
             microphone: false,
             camera: None,
             picks: false,
+            displays: 1,
         }
     }
 }
@@ -104,7 +107,7 @@ impl App {
         }
     }
 
-    fn mode_available(&self, mode: CaptureMode) -> bool {
+    pub(super) fn mode_available(&self, mode: CaptureMode) -> bool {
         match mode {
             CaptureMode::Screen => true,
             CaptureMode::Window => self.caps.window_capture,
@@ -144,6 +147,14 @@ impl App {
         let had_requests = !requests.is_empty();
         for request in requests {
             match request {
+                CardRequest::Mode(CaptureMode::Screen)
+                    if self.capture_mode() == CaptureMode::Screen
+                        && self.monitors.len() > 1
+                        && !self.is_busy() =>
+                {
+                    // Choosing Screen again moves on to the next display.
+                    self.selected_monitor = (self.selected_monitor + 1) % self.monitors.len();
+                }
                 CardRequest::Mode(mode) => self.set_capture_mode(mode, ctx),
                 CardRequest::Capture(action) => self.pending_pick = Some(action),
                 CardRequest::SystemAudio if self.caps.system_audio => {
@@ -164,6 +175,7 @@ impl App {
             microphone: self.microphone,
             camera: (!self.webcam_devices.is_empty()).then_some(self.webcam_enabled),
             picks: self.capture_needs_picker(),
+            displays: if self.caps.portal_source { 1 } else { self.monitors.len() },
         };
 
         // Keep the waiting card's recording options in step with the setup.
@@ -190,7 +202,7 @@ impl App {
 // ---------------------------------------------------------------------------
 
 /// The card's size in each state.
-pub(super) const CARD_SIZE: Vec2 = vec2(800.0, 158.0);
+pub(super) const CARD_SIZE: Vec2 = vec2(680.0, 158.0);
 const HEADER_H: f32 = 36.0;
 const RECORD_RED: Color32 = Color32::from_rgb(229, 72, 77);
 const RECORD_RED_HI: Color32 = Color32::from_rgb(242, 94, 99);
@@ -224,7 +236,6 @@ pub(super) struct CardActions {
     pub restart: bool,
     pub pause: bool,
     pub stop: bool,
-    pub shot: bool,
     pub cancel_countdown: bool,
     pub minimize: bool,
     pub close: bool,
@@ -475,7 +486,7 @@ pub(super) fn card(
     ui.painter().text(
         pos2(logo_rect.right() + 8.0, header.center().y),
         Align2::LEFT_CENTER,
-        "Scroder Capture",
+        "Scroder Recorder",
         FontId::new(13.5, theme::bold()),
         p.text,
     );
@@ -490,7 +501,7 @@ pub(super) fn card(
     let title_w = ui
         .painter()
         .layout_no_wrap(
-            "Scroder Capture".into(),
+            "Scroder Recorder".into(),
             FontId::new(13.5, theme::bold()),
             p.text,
         )
@@ -584,9 +595,12 @@ CornerRadius::same(crate::theme::RADIUS),
                 let r =
                     Rect::from_min_size(pos2(body.left() + i as f32 * (tile.x + 6.0), top), tile);
                 let tip = match mode {
-                    CaptureMode::Screen => "Capture a whole display",
-                    CaptureMode::Window => "Capture one window",
-                    CaptureMode::Region => "Draw an area to capture",
+                    CaptureMode::Screen if info.displays > 1 && info.mode == CaptureMode::Screen => {
+                        "Record a whole display: click again to switch display"
+                    }
+                    CaptureMode::Screen => "Record a whole display",
+                    CaptureMode::Window => "Record one window",
+                    CaptureMode::Region => "Draw an area to record",
                 };
                 if card_tile(
                     ui,
@@ -645,24 +659,10 @@ CornerRadius::same(crate::theme::RADIUS),
 
             // Actions
             let rec = pos2(body.right() - 40.0, body.center().y - 8.0);
+            divider(ui, rec.x - 58.0, body);
             if record_button(ui, rec, 32.0) {
                 acts.start = true;
             }
-            let shot = pos2(rec.x - 88.0, rec.y);
-            if round_button(
-                ui,
-                shot,
-                26.0,
-                p.surface_elevated,
-                p.surface_hover,
-                Icon::Screenshot,
-                p.text,
-                "Screenshot",
-                "Take a screenshot of the selected area (F11)",
-            ) {
-                acts.shot = true;
-            }
-            divider(ui, shot.x - 46.0, body);
         }
         CardView::Recording {
             elapsed,
@@ -772,20 +772,6 @@ CornerRadius::same(crate::theme::RADIUS),
                 "Discard this take and start again",
             ) {
                 acts.restart = true;
-            }
-            x -= 62.0;
-            if round_button(
-                ui,
-                pos2(x, stop.y),
-                22.0,
-                p.surface_elevated,
-                p.surface_hover,
-                Icon::Screenshot,
-                p.text,
-                "Screenshot",
-                "Take a screenshot (F11)",
-            ) {
-                acts.shot = true;
             }
             divider(ui, x - 40.0, body);
         }

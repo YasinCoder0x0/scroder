@@ -1,9 +1,10 @@
-//! Scroder dark theme: layered graphite surfaces separated by space rather
-//! than lines, one green accent kept for the main action, the active tool or
-//! toggle and keyboard focus, and Inter typography.
+//! Scroder's dark theme, after the FilmCraft editor's: neutral grey panels
+//! (#1d1d1d) standing apart on a black window, dark wells for fields and
+//! lists, one blue accent for the selected tool, switches, focus and the main
+//! action, blue numbers and timecodes, and Inter at 11 and 12 px.
 //!
-//! Spacing follows a 4 px grid: controls are 28 px tall with 4 px corners,
-//! panels have 6 px corners and sit 4 px apart.
+//! Spacing follows a 4 px grid: controls are 24 px tall with 4 px corners,
+//! and panels have 4 px corners and sit 4 px apart.
 
 use std::sync::Arc;
 
@@ -44,15 +45,12 @@ pub struct Palette {
     pub clip_caption: Color32,
     pub wave: Color32,
     pub danger: Color32,
-    pub danger_hi: Color32,
     pub danger_soft: Color32,
     pub danger_border: Color32,
     pub danger_text: Color32,
     pub success: Color32,
-    pub success_hi: Color32,
     pub success_soft: Color32,
     pub success_text: Color32,
-    pub on_success: Color32,
     pub caution: Color32,
     pub caution_soft: Color32,
     pub toggle_off: Color32,
@@ -64,73 +62,71 @@ pub struct Palette {
 #[cfg_attr(not(test), allow(dead_code))]
 pub const BRAND_PRIMARY: Color32 = Color32::from_rgb(66, 160, 70);
 
-/// Graphite chrome in four steps (app, panel, raised control, hover), so
-/// layers read apart without outlines. The tint stays small enough to keep
-/// footage, color tools and meters perceptually accurate.
+/// FilmCraft's dark look: grey panels on black, wells darker than the panel,
+/// neutral greys that keep footage and color tools perceptually accurate,
+/// and a blue accent.
 pub const DARK: Palette = Palette {
-    bg: Color32::from_rgb(0x0E, 0x0F, 0x11),
-    panel_top: Color32::from_rgb(0x16, 0x18, 0x1B),
-    panel_header: Color32::from_rgb(0x16, 0x18, 0x1B),
-    surface: Color32::from_rgb(0x16, 0x18, 0x1B),
-    surface_elevated: Color32::from_rgb(0x1E, 0x21, 0x25),
-    surface_hover: Color32::from_rgb(0x26, 0x2A, 0x2F),
-    surface_active: Color32::from_rgb(0x30, 0x35, 0x3B),
-    input_bg: Color32::from_rgb(0x1E, 0x21, 0x25),
-    stage_bg: Color32::from_rgb(0x08, 0x09, 0x0A),
-    border: Color32::from_rgb(0x26, 0x2A, 0x2F),
-    border_soft: Color32::from_rgb(0x1E, 0x21, 0x25),
-    border_hi: Color32::from_rgb(0x3A, 0x3F, 0x46),
-    text: Color32::from_rgb(0xF2, 0xF3, 0xF5),
-    text_soft: Color32::from_rgb(0xCC, 0xD0, 0xD5),
-    muted: Color32::from_rgb(0xA0, 0xA6, 0xAE),
-    muted_dim: Color32::from_rgb(0x5C, 0x62, 0x6B),
-    // Fills carry white text and icons, so the green is deep enough for
-    // 4.5:1 contrast; the brighter shade is for green text and icons on the
-    // dark surfaces.
-    accent: Color32::from_rgb(0x17, 0x86, 0x3F),
-    accent_hi: Color32::from_rgb(0x3D, 0xDC, 0x6E),
-    accent_hover: Color32::from_rgb(0x1C, 0x96, 0x48),
-    accent_soft: Color32::from_rgb(0x1B, 0x3D, 0x27),
-    accent_tint: Color32::from_rgb(0x15, 0x2A, 0x1D),
+    bg: Color32::from_rgb(0x00, 0x00, 0x00),
+    panel_top: Color32::from_rgb(0x1D, 0x1D, 0x1D),
+    panel_header: Color32::from_rgb(0x1D, 0x1D, 0x1D),
+    surface: Color32::from_rgb(0x1D, 0x1D, 0x1D),
+    surface_elevated: Color32::from_rgb(0x26, 0x26, 0x26),
+    surface_hover: Color32::from_rgb(0x2C, 0x2C, 0x2C),
+    surface_active: Color32::from_rgb(0x4B, 0x4B, 0x4B),
+    input_bg: Color32::from_rgb(0x0E, 0x0E, 0x0E),
+    stage_bg: Color32::from_rgb(0x1D, 0x1D, 0x1D),
+    border: Color32::from_rgb(0x30, 0x30, 0x30),
+    border_soft: Color32::from_rgb(0x26, 0x26, 0x26),
+    border_hi: Color32::from_rgb(0x50, 0x50, 0x50),
+    text: Color32::from_rgb(0xD1, 0xD1, 0xD1),
+    text_soft: Color32::from_rgb(0xBB, 0xBB, 0xBB),
+    muted: Color32::from_rgb(0xA6, 0xA6, 0xA6),
+    muted_dim: Color32::from_rgb(0x6E, 0x6E, 0x6E),
+    // Fills carry white text and icons; the lighter blue is for numbers,
+    // timecodes and links on the grey.
+    accent: Color32::from_rgb(0x2F, 0x6B, 0xDF),
+    accent_hi: Color32::from_rgb(0x5C, 0x9F, 0xFF),
+    accent_hover: Color32::from_rgb(0x3D, 0x78, 0xE8),
+    accent_soft: Color32::from_rgb(0x20, 0x2B, 0x40),
+    accent_tint: Color32::from_rgb(0x18, 0x20, 0x2E),
     on_accent: Color32::WHITE,
-    timecode: Color32::from_rgb(0xF2, 0xF3, 0xF5),
-    playhead: Color32::WHITE,
-    clip_video: Color32::from_rgb(0x3E, 0x5C, 0x9A),
-    clip_video_head: Color32::from_rgb(0x7F, 0x9C, 0xD6),
-    clip_image_head: Color32::from_rgb(0xA4, 0x8E, 0xDE),
-    clip_audio: Color32::from_rgb(0x2B, 0x7A, 0x78),
-    clip_audio_head: Color32::from_rgb(0x4F, 0xA8, 0xA5),
-    clip_caption: Color32::from_rgb(0x8A, 0x6B, 0xC1),
-    wave: Color32::from_rgb(0xBD, 0xF2, 0xEC),
-    danger: Color32::from_rgb(0xFF, 0x5A, 0x52),
-    danger_hi: Color32::from_rgb(0xFF, 0x76, 0x6F),
-    danger_soft: Color32::from_rgb(0x3A, 0x1A, 0x19),
-    danger_border: Color32::from_rgb(0x6E, 0x2C, 0x29),
+    timecode: Color32::from_rgb(0x5C, 0x9F, 0xFF),
+    playhead: Color32::from_rgb(0x5C, 0x9F, 0xFF),
+    // Clips take their label's color: Iris for video, Caribbean for audio,
+    // Lavender for stills and Rose for titles and captions.
+    clip_video: Color32::from_rgb(0x1E, 0x4E, 0x69),
+    clip_video_head: Color32::from_rgb(0x1E, 0x4E, 0x69),
+    clip_image_head: Color32::from_rgb(0x6B, 0x1C, 0x82),
+    clip_audio: Color32::from_rgb(0x4D, 0x69, 0x34),
+    clip_audio_head: Color32::from_rgb(0x4D, 0x69, 0x34),
+    clip_caption: Color32::from_rgb(0x80, 0x18, 0x36),
+    wave: Color32::from_rgb(0xC7, 0xE9, 0xFA),
+    danger: Color32::from_rgb(0xF0, 0x60, 0x60),
+    danger_soft: Color32::from_rgb(0x3A, 0x1A, 0x1A),
+    danger_border: Color32::from_rgb(0x6E, 0x2C, 0x2C),
     danger_text: Color32::from_rgb(0xFF, 0x9C, 0x96),
-    success: Color32::from_rgb(0x17, 0x86, 0x3F),
-    success_hi: Color32::from_rgb(0x1C, 0x96, 0x48),
-    success_soft: Color32::from_rgb(0x1B, 0x3D, 0x27),
-    success_text: Color32::from_rgb(0x7D, 0xEA, 0x9E),
-    on_success: Color32::WHITE,
-    caution: Color32::from_rgb(0xEC, 0xB4, 0x44),
+    success: Color32::from_rgb(0x3B, 0x8F, 0x3A),
+    success_soft: Color32::from_rgb(0x1E, 0x33, 0x1D),
+    success_text: Color32::from_rgb(0x85, 0xDC, 0x6A),
+    caution: Color32::from_rgb(0xF0, 0xBE, 0x5A),
     caution_soft: Color32::from_rgb(0x34, 0x2B, 0x16),
-    toggle_off: Color32::from_rgb(0x30, 0x35, 0x3B),
-    focus: Color32::from_rgb(0x3D, 0xDC, 0x6E),
+    toggle_off: Color32::from_rgb(0x4B, 0x4B, 0x4B),
+    focus: Color32::from_rgb(0x57, 0x94, 0xEC),
 };
 
 /// Corner radii: controls, and the panels and cards that hold them.
 pub const RADIUS: u8 = 4;
-pub const RADIUS_PANEL: u8 = 6;
+pub const RADIUS_PANEL: u8 = 4;
 
 /// Height of buttons, fields and other controls.
-pub const CONTROL_H: f32 = 28.0;
+pub const CONTROL_H: f32 = 24.0;
 /// Space between panels and between controls in a row.
 pub const GAP: f32 = 4.0;
 
 /// Type sizes: small labels, body text, panel titles.
-pub const TEXT_SMALL: f32 = 12.0;
-pub const TEXT_BODY: f32 = 13.0;
-pub const TEXT_TITLE: f32 = 15.0;
+pub const TEXT_SMALL: f32 = 11.0;
+pub const TEXT_BODY: f32 = 12.0;
+pub const TEXT_TITLE: f32 = 13.0;
 
 /// Interface icons.
 pub const ICON: f32 = 16.0;
@@ -222,23 +218,14 @@ pub(crate) fn fonts() -> FontDefinitions {
 
     // Icons (see `icons.rs`).
     fonts.font_data.insert(
-        "phosphor-bold".into(),
+        "scroder-icons".into(),
         Arc::new(FontData::from_static(include_bytes!(
-            "../resources/fonts/Phosphor-Bold.ttf"
-        ))),
-    );
-    fonts.font_data.insert(
-        "phosphor-fill".into(),
-        Arc::new(FontData::from_static(include_bytes!(
-            "../resources/fonts/Phosphor-Fill.ttf"
+            "../resources/fonts/ScroderIcons.ttf"
         ))),
     );
     fonts
         .families
-        .insert(crate::icons::bold(), vec!["phosphor-bold".to_string()]);
-    fonts
-        .families
-        .insert(crate::icons::filled(), vec!["phosphor-fill".to_string()]);
+        .insert(crate::icons::family(), vec!["scroder-icons".to_string()]);
     fonts
 }
 
@@ -249,7 +236,7 @@ pub fn install(ctx: &egui::Context) {
     ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(egui::SystemTheme::Dark));
     ctx.all_styles_mut(|style| {
         style.spacing.item_spacing = egui::Vec2::new(GAP, GAP);
-        style.spacing.button_padding = egui::Vec2::new(10.0, 6.0);
+        style.spacing.button_padding = egui::Vec2::new(8.0, 4.0);
         style.spacing.interact_size = egui::Vec2::new(36.0, CONTROL_H);
         style.animation_time = MOTION_SECS;
         style.spacing.slider_width = 160.0;

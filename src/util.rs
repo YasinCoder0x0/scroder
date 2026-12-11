@@ -170,16 +170,6 @@ pub fn human_size(bytes: u64) -> String {
     }
 }
 
-/// "12.4 Mbps"
-pub fn human_bitrate(bits_per_second: u64) -> String {
-    let mbps = bits_per_second as f64 / 1_000_000.0;
-    if mbps >= 10.0 {
-        format!("{mbps:.0} Mbps")
-    } else {
-        format!("{mbps:.1} Mbps")
-    }
-}
-
 /// Writes an RGBA image as a PNG file.
 pub fn write_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> std::io::Result<()> {
     let file = std::io::BufWriter::new(std::fs::File::create(path)?);

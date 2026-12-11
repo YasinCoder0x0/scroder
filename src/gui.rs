@@ -26,7 +26,8 @@ use crate::util;
 
 const HISTORY_PREVIEW: usize = 6;
 mod capture_ui;
-mod recorder_page;
+mod home;
+mod screenshot;
 mod settings;
 mod region_picker;
 mod window_picker;
@@ -36,11 +37,11 @@ use region_picker::{PickAction, PickOutcome, RegionPicker};
 use window_picker::WindowPicker;
 use settings::SettingsSection;
 
-use crate::RECORDING_BAR_TITLE;
+use crate::{RECORDER_APP_ID, RECORDING_BAR_TITLE};
 const PANEL_GAP: f32 = 4.0;
 const PANEL_TAB_H: f32 = 28.0;
 /// Height of the title bar.
-const HEADER_H: f32 = 42.0;
+const HEADER_H: f32 = 38.0;
 /// Height shared by buttons, inputs and dropdowns that sit side by side.
 pub(crate) const CONTROL_H: f32 = 28.0;
 
@@ -78,16 +79,6 @@ impl Quality {
         }
     }
 
-    fn short(self) -> &'static str {
-        match self {
-            Quality::Low => "Low",
-            Quality::Balanced => "Balanced",
-            Quality::High => "High",
-            Quality::Ultra => "Ultra",
-            Quality::Maximum => "Maximum",
-        }
-    }
-
     fn bpp(self) -> f32 {
         match self {
             Quality::Low => 0.08,
@@ -120,7 +111,8 @@ impl Quality {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
-    Record,
+    /// The start screen.
+    Home,
     Edit,
 }
 
@@ -192,6 +184,8 @@ struct LiveCapture {
     minimize_on_record: bool,
     root_minimized: bool,
     bar_excluded: bool,
+    /// The card has its own taskbar button (Windows).
+    bar_grouped: bool,
     minimize_pending: Option<Instant>,
     bar_saved: Option<(PathBuf, f64)>,
     quit_after_stop: bool,
@@ -225,6 +219,7 @@ impl Default for LiveCapture {
             minimize_on_record: true,
             root_minimized: false,
             bar_excluded: false,
+            bar_grouped: false,
             minimize_pending: None,
             bar_saved: None,
             quit_after_stop: false,
@@ -658,6 +653,12 @@ struct Prefs {
     webcam_size: u8,
     webcam_corner: u8,
     webcam_mirror: bool,
+    #[serde(default)]
+    recent_projects: Vec<String>,
+    #[serde(default)]
+    screenshot_delay: u8,
+    #[serde(default)]
+    screenshot_copy: bool,
 }
 
 impl Default for Prefs {
@@ -690,6 +691,9 @@ impl Default for Prefs {
             webcam_size: 22,
             webcam_corner: 3,
             webcam_mirror: true,
+            recent_projects: Vec::new(),
+            screenshot_delay: 0,
+            screenshot_copy: false,
         }
     }
 }
@@ -761,12 +765,6 @@ pub struct App {
     window_title: String,
 
     logo_texture: egui::TextureHandle,
-    preview_tex: Option<egui::TextureHandle>,
-    preview_rx: Option<Receiver<Result<PreviewFrame, String>>>,
-    preview_due: Instant,
-    preview_key: String,
-    /// The chosen window is minimized, so it has no picture to show.
-    preview_minimized: bool,
     titlebar_themed: bool,
     hotkeys: Option<HotkeyListener>,
     hotkey_error: Option<String>,
@@ -775,6 +773,14 @@ pub struct App {
     snapshot: Option<crate::snapshot::Snapshot>,
     /// When the waiting capture card's options were last refreshed.
     card_refresh: Instant,
+    /// Project files saved or opened lately, newest first.
+    recent_projects: Vec<String>,
+    /// The project file last added to `recent_projects`.
+    tracked_project: Option<PathBuf>,
+    /// A new or other project waiting for the save question.
+    project_switch: Option<home::ProjectSwitch>,
+    /// The screenshot window.
+    shot: screenshot::ShotWindow,
 }
 
 impl App {
@@ -787,8 +793,12 @@ impl App {
 
         let mut app = Self {
             card_refresh: Instant::now(),
+            recent_projects: prefs.recent_projects.clone(),
+            tracked_project: None,
+            project_switch: None,
+            shot: screenshot::ShotWindow::new(prefs.screenshot_delay, prefs.screenshot_copy),
             snapshot: crate::snapshot::Snapshot::from_env(),
-            page: Page::Record,
+            page: Page::Home,
             editor: Editor::new(&cc.egui_ctx),
             monitors: Vec::new(),
             windows: Vec::new(),
@@ -856,11 +866,6 @@ impl App {
             saved_prefs: None,
             window_title: crate::APP_NAME.to_string(),
             logo_texture,
-            preview_tex: None,
-            preview_rx: None,
-            preview_due: Instant::now(),
-            preview_key: String::new(),
-            preview_minimized: false,
             titlebar_themed: false,
             hotkeys: None,
             hotkey_error: None,
@@ -1010,6 +1015,7 @@ impl App {
             || !matches!(self.task, Task::Idle)
             || self.picker_open()
             || self.pending_region_capture.is_some()
+            || self.shot.busy()
         {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -1178,10 +1184,7 @@ impl App {
     }
 
     fn open_recorder_card(&mut self, ctx: &egui::Context) {
-        if self.page == Page::Edit {
-            self.editor.stop();
-            self.page = Page::Record;
-        }
+        self.editor.stop();
         if self.setup_needed() {
             self.error = Some("Resolve the missing dependency before recording.".into());
             return;
@@ -1217,10 +1220,7 @@ impl App {
     }
 
     fn start_now(&mut self) {
-        if self.page == Page::Edit {
-            self.editor.stop();
-            self.page = Page::Record;
-        }
+        self.editor.stop();
         if self.setup_needed() {
             self.error = Some("Resolve the missing dependency before recording.".into());
             return;
@@ -1486,6 +1486,7 @@ impl App {
             return;
         };
         let Some(chosen) = picker.chosen else {
+            self.screenshot_pick_cancelled(ctx);
             ctx.request_repaint();
             return;
         };
@@ -1499,10 +1500,7 @@ impl App {
         };
         self.mode = TargetMode::Window;
         self.region_enabled = false;
-        // Give the chooser's window time to leave the screen first.
-        let delay = Duration::from_millis(300);
-        self.pending_region_capture = Some((Instant::now() + delay, picker.action));
-        ctx.request_repaint_after(delay);
+        self.capture_after_pick(picker.action, ctx);
     }
 
     /// On XWayland, the display under Scroder's main window (or the primary
@@ -1597,15 +1595,28 @@ impl App {
             self.region_enabled = false;
         }
         if let (PickOutcome::Capture(action), Some(_)) = (picker.outcome, region) {
-            // Give the selector's window time to leave the screen first.
-            let delay = Duration::from_millis(300);
-            self.pending_region_capture = Some((Instant::now() + delay, action));
-            ctx.request_repaint_after(delay);
+            self.capture_after_pick(action, ctx);
+        } else {
+            self.screenshot_pick_cancelled(ctx);
         }
         ctx.request_repaint();
     }
 
-    fn handle_hotkey(&mut self, action: HotkeyAction) {
+    /// The selector confirmed what to capture: capture once it has left the
+    /// screen (after the screenshot window's delay, for its screenshots).
+    fn capture_after_pick(&mut self, action: PickAction, ctx: &egui::Context) {
+        if action == PickAction::Screenshot && self.picked_for_screenshot() {
+            ctx.request_repaint();
+            return;
+        }
+        // The selector was switched from a screenshot to a recording.
+        self.screenshot_pick_cancelled(ctx);
+        let delay = Duration::from_millis(300);
+        self.pending_region_capture = Some((Instant::now() + delay, action));
+        ctx.request_repaint_after(delay);
+    }
+
+    fn handle_hotkey(&mut self, action: HotkeyAction, ctx: &egui::Context) {
         match action {
             HotkeyAction::ToggleRecord => {
                 let (has_rec, has_cd, has_ready, busy) = {
@@ -1630,7 +1641,12 @@ impl App {
                 }
             }
             HotkeyAction::TogglePause => self.toggle_pause(),
-            HotkeyAction::Screenshot => self.take_screenshot(),
+            // While recording, a frame of the recording's target right away;
+            // otherwise as the screenshot window would.
+            HotkeyAction::Screenshot if self.live.lock().recording.is_some() => {
+                self.take_screenshot()
+            }
+            HotkeyAction::Screenshot => self.begin_screenshot(ctx),
         }
     }
 
@@ -1664,7 +1680,7 @@ impl App {
         }
 
         for action in actions {
-            self.handle_hotkey(action);
+            self.handle_hotkey(action, ctx);
         }
 
         if self.live.lock().ready.is_some() && !self.setup_needed() {
@@ -1710,7 +1726,6 @@ impl App {
                             HistoryEntry::new(&path, "video", duration),
                         );
                     }
-                    self.saved = Some(path.clone());
                     {
                         let mut l = self.live.lock();
                         l.root_minimized = false;
@@ -1753,10 +1768,18 @@ impl App {
                             HistoryEntry::new(&path, "screenshot", 0.0),
                         );
                     }
-                    self.saved = Some(path);
+                    if self.screenshot_window_capturing() {
+                        self.finish_screenshot(ctx, Some(path));
+                    } else {
+                        self.saved = Some(path);
+                    }
                 }
                 LiveOutcome::ScreenshotError(err) => {
-                    self.error = Some(format!("Screenshot failed: {err}"));
+                    if self.screenshot_window_capturing() {
+                        self.screenshot_failed(ctx, format!("Screenshot failed: {err}"));
+                    } else {
+                        self.error = Some(format!("Screenshot failed: {err}"));
+                    }
                 }
                 LiveOutcome::Notice(msg) => {
                     self.error = Some(msg);
@@ -1831,6 +1854,9 @@ impl App {
             webcam_size: self.webcam_size,
             webcam_corner: self.webcam_corner.index(),
             webcam_mirror: self.webcam_mirror,
+            recent_projects: self.recent_projects.clone(),
+            screenshot_delay: self.shot.delay,
+            screenshot_copy: self.shot.copy,
         }
     }
 
@@ -1945,14 +1971,31 @@ impl App {
                 .corner_radius(CornerRadius::same(4)),
         );
         if self.page == Page::Edit {
-            // The editor's File and View menus and the project name, kept
-            // clear of the centred workspace switch.
-            let room = (bar.center().x - 106.0 - 12.0 - left.cursor().left()).max(0.0);
+            // The start screen, then the editor's File and View menus and
+            // the project name, kept clear of the buttons on the right.
+            if crate::kit::icon_button(&mut left, Icon::Home, "Start screen", false).clicked() {
+                self.editor.stop();
+                self.page = Page::Home;
+            }
             left.scope(|ui| {
-                ui.set_max_width(room);
-                ui.add_space(2.0);
                 self.editor.title_bar_left(ui);
             });
+            // The project's title, centred in the bar while it has room.
+            let title = self.editor.title_bar_title();
+            let galley = ui.painter().layout_no_wrap(
+                title,
+                egui::FontId::proportional(theme::TEXT_TITLE),
+                p.text,
+            );
+            let half = galley.size().x / 2.0;
+            let x = bar.center().x;
+            if x - half > left.cursor().left() + 16.0 && x + half < bar.right() - 380.0 {
+                ui.painter().galley(
+                    pos2(x - half, bar.center().y - galley.size().y / 2.0),
+                    galley,
+                    p.text,
+                );
+            }
         } else {
             left.label(
                 RichText::new(crate::APP_NAME)
@@ -1964,28 +2007,6 @@ impl App {
         if let Some((elapsed, paused)) = recording {
             left.add_space(4.0);
             rec_badge(&mut left, elapsed, paused);
-        }
-
-        // The workspace switch, centered on the window.
-        let switch = Rect::from_center_size(bar.center(), vec2(212.0, 28.0));
-        let mut middle = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(switch)
-                .layout(egui::Layout::left_to_right(Align::Center)),
-        );
-        let before = self.page;
-        segmented_sized(
-            &mut middle,
-            "page",
-            &mut self.page,
-            &[
-                (Page::Record, Some(Icon::Record), "Recorder"),
-                (Page::Edit, Some(Icon::Edit), "Editor"),
-            ],
-            switch.size(),
-        );
-        if before == Page::Edit && self.page != Page::Edit {
-            self.editor.stop();
         }
 
         // Settings and window controls.
@@ -2020,14 +2041,11 @@ impl App {
             right.add_space(10.0);
         }
         right.spacing_mut().item_spacing.x = theme::GAP;
-        if self.page == Page::Edit {
-            self.editor.title_bar_export(&mut right);
-        }
         let settings_tip = crate::kit::tip("Settings", Some(&crate::editor::cmd(",")));
         let settings = if self.page == Page::Edit {
-            crate::kit::icon_button(&mut right, Icon::Sliders, &settings_tip, false)
+            crate::kit::icon_button(&mut right, Icon::Settings, &settings_tip, false)
         } else {
-            icon_button_sized(&mut right, Icon::Sliders, &settings_tip, 30.0)
+            icon_button_sized(&mut right, Icon::Settings, &settings_tip, 30.0)
         };
         if settings.clicked() {
             self.open_settings();
@@ -2038,815 +2056,13 @@ impl App {
         }
     }
 
-    fn status_bar(&self, ui: &mut egui::Ui) {
-        let p = pal();
-        let frame = egui::Frame::new()
-            .fill(p.panel_header)
-            .inner_margin(Margin::symmetric(10, 4))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let (has_rec, paused, working) = {
-                        let l = self.live.lock();
-                        (
-                            l.recording.is_some(),
-                            l.recording.as_ref().is_some_and(|r| r.is_paused()),
-                            l.is_busy() || l.countdown.is_some(),
-                        )
-                    };
-                    let (label, color) = if self.setup_needed() {
-                        ("Setup required", p.caution)
-                    } else if has_rec && paused {
-                        ("Paused", p.caution)
-                    } else if has_rec {
-                        ("Recording", p.danger)
-                    } else if self.error.is_some() {
-                        ("Attention", p.danger)
-                    } else if working || !matches!(self.task, Task::Idle) {
-                        ("Working", p.accent_hi)
-                    } else {
-                        ("Standby", p.success)
-                    };
-
-                    status_dot(ui, color);
-                    ui.label(RichText::new(label).size(11.5).color(p.text_soft));
-
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        let hint = if self.page == Page::Edit {
-                            "Space Play/Pause  ·  V Select  ·  C Razor  ·  S Split  ·  J/K/L Shuttle"
-                        } else if self.hotkeys_active() {
-                            "F9 Record/Stop  ·  F10 Pause  ·  F11 Screenshot"
-                        } else {
-                            "F9 Record/Stop  ·  F10 Pause  ·  F11 Screenshot  (window focused)"
-                        };
-                        ui.label(RichText::new(hint).size(11.0).color(p.muted_dim));
-                    });
-                });
-            });
-
-        let rect = frame.response.rect;
-        ui.painter().line_segment(
-            [rect.left_top(), rect.right_top()],
-            Stroke::new(1.0, p.border_soft),
-        );
-    }
-
     // -----------------------------------------------------------------
     // Preview & Studio Stage (Left Column)
     // -----------------------------------------------------------------
 
-    fn drive_preview(&mut self, ctx: &egui::Context) {
-        if let Some(rx) = &self.preview_rx {
-            match rx.try_recv() {
-                Ok(Ok(frame)) => {
-                    let image = egui::ColorImage::from_rgba_unmultiplied(
-                        [frame.width as usize, frame.height as usize],
-                        &frame.rgba,
-                    );
-                    match &mut self.preview_tex {
-                        Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
-                        None => {
-                            self.preview_tex = Some(ctx.load_texture(
-                                "source-preview",
-                                image,
-                                egui::TextureOptions::LINEAR,
-                            ))
-                        }
-                    }
-                    self.preview_rx = None;
-                }
-                Ok(Err(_)) | Err(TryRecvError::Disconnected) => self.preview_rx = None,
-                Err(TryRecvError::Empty) => {}
-            }
-            return;
-        }
-        // Drop the "minimized" placeholder as soon as the window is back,
-        // even while the preview isn't refreshed.
-        if self.preview_minimized
-            && !matches!(self.current_target(),
-                Some(CaptureTarget::Window(w)) if backend::is_window_minimized(w.id))
-        {
-            self.preview_minimized = false;
-            self.preview_key.clear();
-        }
-        if self.live.lock().is_busy()
-            || !matches!(self.task, Task::Idle)
-            || self.caps.portal_source
-            || self.setup_needed()
-            || self.region_picker.lock().is_some()
-            || !ctx.input(|i| i.focused)
-        {
-            return;
-        }
-        let now = Instant::now();
-        let Some(target) = self.current_target() else {
-            // Nothing to show yet (every window minimized, or no display
-            // found): look again every couple of seconds.
-            self.preview_tex = None;
-            if now >= self.preview_due {
-                self.refresh_sources();
-                self.preview_key.clear();
-                self.preview_due = now + Duration::from_secs(2);
-            }
-            ctx.request_repaint_after(self.preview_due.saturating_duration_since(now));
-            return;
-        };
-        // A minimized window only hands over a sliver of its title bar: show
-        // a placeholder instead, and look again shortly.
-        let minimized = matches!(&target, CaptureTarget::Window(w) if backend::is_window_minimized(w.id));
-        if minimized != self.preview_minimized {
-            self.preview_minimized = minimized;
-            self.preview_tex = None;
-            self.preview_key.clear();
-            self.preview_due = now;
-        }
-        if minimized {
-            self.preview_due = now + Duration::from_secs(1);
-            ctx.request_repaint_after(Duration::from_secs(1));
-            return;
-        }
-        let key = target.label();
-        if key == self.preview_key && now < self.preview_due {
-            ctx.request_repaint_after(self.preview_due - now);
-            return;
-        }
-        if key != self.preview_key {
-            self.preview_tex = None;
-        }
-        self.preview_key = key;
-        self.preview_due = now + Duration::from_secs(3);
-        let (tx, rx) = mpsc::channel();
-        let wake = ctx.clone();
-        std::thread::Builder::new()
-            .name("scroder-thumbnail".into())
-            .spawn(move || {
-                let result = backend::grab(&target)
-                    .map(|frame| downscale(&frame, 640))
-                    .map_err(|err| format!("{err:#}"));
-                let _ = tx.send(result);
-                wake.request_repaint();
-            })
-            .ok();
-        self.preview_rx = Some(rx);
-    }
-
-    fn studio_stage_panel(&mut self, ui: &mut egui::Ui, monitor_h: f32) {
-        let p = pal();
-        let dims = self.output_dimensions();
-        let quality_tag = match self.quality.crf() {
-            Some(crf) => format!("{} (CRF {crf})", self.quality.short()),
-            None => format!("~{}", util::human_bitrate(self.estimated_bitrate() as u64)),
-        };
-        let ratio_tag = if self.aspect_ratio == AspectRatio::Auto {
-            String::new()
-        } else {
-            format!(" · {}", self.aspect_ratio.short())
-        };
-        let meta = match dims {
-            Some((w, h)) => format!(
-                "{w}×{h}{ratio_tag} · {} fps · {} · {quality_tag}",
-                self.fps,
-                self.codec.label()
-            ),
-            None => format!(
-                "{} fps{} · {} · {quality_tag}",
-                self.fps,
-                ratio_tag,
-                self.codec.label()
-            ),
-        };
-
-        studio_panel(ui, |ui| {
-            studio_tab_bar(ui, "Preview", Some(&meta));
-            egui::Frame::new()
-                .inner_margin(Margin::same(8))
-                .show(ui, |ui| {
-                    // Monitor canvas
-                    let (stage, _) = ui.allocate_exact_size(
-                        vec2(ui.available_width(), monitor_h),
-                        Sense::hover(),
-                    );
-                    let painter = ui.painter_at(stage);
-                    painter.rect(
-                        stage,
-                        CornerRadius::same(2),
-                        p.stage_bg,
-                        Stroke::new(1.0, p.border_soft),
-                        StrokeKind::Inside,
-                    );
-
-                    let area = stage.shrink(6.0);
-                    match (&self.preview_tex, self.caps.portal_source) {
-                        (Some(texture), false) => {
-                            let image = texture.size_vec2();
-                            let scale = (area.width() / image.x).min(area.height() / image.y);
-                            let shown = Rect::from_center_size(area.center(), image * scale);
-                            painter.image(
-                                texture.id(),
-                                shown,
-                                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                                Color32::WHITE,
-                            );
-                            if self.region_active() {
-                                if let Some(target) = self.current_target() {
-                                    if let Some(r) = self
-                                        .current_region()
-                                        .normalized(target.width(), target.height())
-                                    {
-                                        let sx = shown.width() / target.width().max(1) as f32;
-                                        let sy = shown.height() / target.height().max(1) as f32;
-                                        let region = Rect::from_min_size(
-                                            shown.min + vec2(r.x as f32 * sx, r.y as f32 * sy),
-                                            vec2(r.width as f32 * sx, r.height as f32 * sy),
-                                        );
-                                        painter.rect_filled(
-                                            shown,
-                                            0.0,
-                                            Color32::from_black_alpha(110),
-                                        );
-                                        painter.image(
-                                            texture.id(),
-                                            region,
-                                            Rect::from_min_max(
-                                                pos2(
-                                                    (region.min.x - shown.min.x) / shown.width(),
-                                                    (region.min.y - shown.min.y) / shown.height(),
-                                                ),
-                                                pos2(
-                                                    (region.max.x - shown.min.x) / shown.width(),
-                                                    (region.max.y - shown.min.y) / shown.height(),
-                                                ),
-                                            ),
-                                            Color32::WHITE,
-                                        );
-                                        painter.rect_stroke(
-                                            region,
-                                            CornerRadius::ZERO,
-                                            Stroke::new(1.5, p.accent_hi),
-                                            StrokeKind::Outside,
-                                        );
-                                    }
-                                }
-                            } else if let Some((rw, rh)) = self.aspect_ratio.ratio() {
-                                if self.aspect_crop {
-                                    if let Some(r) = Region::centered_aspect(
-                                        image.x as u32,
-                                        image.y as u32,
-                                        rw,
-                                        rh,
-                                    ) {
-                                        let sx = shown.width() / image.x.max(1.0);
-                                        let sy = shown.height() / image.y.max(1.0);
-                                        let frame = Rect::from_min_size(
-                                            shown.min + vec2(r.x as f32 * sx, r.y as f32 * sy),
-                                            vec2(r.width as f32 * sx, r.height as f32 * sy),
-                                        );
-                                        painter.rect_filled(
-                                            shown,
-                                            0.0,
-                                            Color32::from_black_alpha(125),
-                                        );
-                                        painter.image(
-                                            texture.id(),
-                                            frame,
-                                            Rect::from_min_max(
-                                                pos2(
-                                                    (frame.min.x - shown.min.x) / shown.width(),
-                                                    (frame.min.y - shown.min.y) / shown.height(),
-                                                ),
-                                                pos2(
-                                                    (frame.max.x - shown.min.x) / shown.width(),
-                                                    (frame.max.y - shown.min.y) / shown.height(),
-                                                ),
-                                            ),
-                                            Color32::WHITE,
-                                        );
-                                        painter.rect_stroke(
-                                            frame,
-                                            CornerRadius::ZERO,
-                                            Stroke::new(1.5, p.accent_hi),
-                                            StrokeKind::Outside,
-                                        );
-                                    }
-                                } else {
-                                    let target_ar = rw as f32 / rh as f32;
-                                    let frame_size = if area.width() / area.height().max(1.0) >= target_ar {
-                                        vec2(area.height() * target_ar, area.height())
-                                    } else {
-                                        vec2(area.width(), area.width() / target_ar)
-                                    };
-                                    let frame = Rect::from_center_size(area.center(), frame_size);
-                                    painter.rect_stroke(
-                                        frame,
-                                        CornerRadius::ZERO,
-                                        Stroke::new(1.2, p.accent_hi),
-                                        StrokeKind::Outside,
-                                    );
-                                }
-                            }
-                        }
-                        (_, true) => {
-                            let is_win = self.mode == TargetMode::Window;
-                            let saved = backend::has_saved_portal_source(is_win);
-                            let portal_dims = self.portal_screen;
-                            let (rw, rh) = dims
-                                .or(portal_dims)
-                                .map(|(w, h)| (w.max(1) as f32, h.max(1) as f32))
-                                .unwrap_or_else(|| {
-                                    self.aspect_ratio
-                                        .ratio()
-                                        .map(|(rw, rh)| (rw as f32, rh as f32))
-                                        .unwrap_or((16.0, 9.0))
-                                });
-                            let scale = (area.width() / rw).min(area.height() / rh);
-                            let frame_rect =
-                                Rect::from_center_size(area.center(), vec2(rw * scale, rh * scale));
-                            painter.rect(
-                                frame_rect,
-                                CornerRadius::same(3),
-                                p.panel_header,
-                                Stroke::new(1.0, p.border),
-                                StrokeKind::Inside,
-                            );
-                            if !is_win && self.region_active() {
-                                if let Some((bw, bh)) = portal_dims {
-                                    if let Some(r) = self.current_region().normalized(bw, bh) {
-                                        let sx = frame_rect.width() / bw.max(1) as f32;
-                                        let sy = frame_rect.height() / bh.max(1) as f32;
-                                        let reg = Rect::from_min_size(
-                                            frame_rect.min + vec2(r.x as f32 * sx, r.y as f32 * sy),
-                                            vec2(r.width as f32 * sx, r.height as f32 * sy),
-                                        );
-                                        painter.rect_filled(
-                                            reg,
-                                            CornerRadius::ZERO,
-                                            p.accent_soft.gamma_multiply(0.5),
-                                        );
-                                        painter.rect_stroke(
-                                            reg,
-                                            CornerRadius::ZERO,
-                                            Stroke::new(1.5, p.accent_hi),
-                                            StrokeKind::Outside,
-                                        );
-                                    }
-                                }
-                            }
-                            icons::paint(
-                                &painter,
-                                Rect::from_center_size(
-                                    frame_rect.center() - vec2(0.0, 14.0),
-                                    Vec2::splat(28.0),
-                                ),
-                                if is_win { Icon::Window } else { Icon::Monitor },
-                                p.accent_hi,
-                            );
-                            painter.text(
-                                frame_rect.center() + vec2(0.0, 14.0),
-                                Align2::CENTER_CENTER,
-                                if is_win {
-                                    "Wayland Window Capture"
-                                } else {
-                                    "Wayland Display Capture"
-                                },
-                                FontId::new(12.5, theme::bold()),
-                                p.text,
-                            );
-                            painter.text(
-                                frame_rect.center() + vec2(0.0, 32.0),
-                                Align2::CENTER_CENTER,
-                                if saved {
-                                    "Previous portal selection active"
-                                } else {
-                                    "System picker opens on start"
-                                },
-                                FontId::proportional(11.0),
-                                if saved { p.timecode } else { p.muted },
-                            );
-                        }
-                        _ => {
-                            let lift = if self.preview_minimized { 22.0 } else { 0.0 };
-                            icons::paint(
-                                &painter,
-                                Rect::from_center_size(
-                                    area.center() - vec2(0.0, lift),
-                                    Vec2::splat(40.0),
-                                ),
-                                if self.mode == TargetMode::Window {
-                                    Icon::Window
-                                } else {
-                                    Icon::Monitor
-                                },
-                                p.muted_dim,
-                            );
-                            if self.preview_minimized {
-                                painter.text(
-                                    area.center() + vec2(0.0, 14.0),
-                                    egui::Align2::CENTER_TOP,
-                                    "This window is minimized",
-                                    FontId::new(14.0, theme::bold()),
-                                    p.text_soft,
-                                );
-                                painter.text(
-                                    area.center() + vec2(0.0, 36.0),
-                                    egui::Align2::CENTER_TOP,
-                                    "Scroder restores it when you start",
-                                    FontId::proportional(12.5),
-                                    p.muted,
-                                );
-                            }
-                        }
-                    }
-
-                    ui.add_space(6.0);
-                    self.source_row(ui);
-                });
-        });
-    }
-
     // -----------------------------------------------------------------
     // Right Control & Library Dock
     // -----------------------------------------------------------------
-
-    fn controls_panel(&mut self, ui: &mut egui::Ui) {
-        let p = pal();
-        let shortcuts = self.hotkeys_active() || !self.caps.global_hotkeys;
-        let (has_rec, countdown, starting, stopping, shooting) = {
-            let l = self.live.lock();
-            (
-                l.recording.is_some(),
-                l.countdown.as_ref().map(|(s, _, _)| *s),
-                l.starting_rx.is_some(),
-                l.stopping_rx.is_some(),
-                l.screenshot_rx.is_some(),
-            )
-        };
-
-        studio_panel(ui, |ui| {
-            studio_tab_bar(ui, "Record", None);
-            egui::Frame::new()
-                .inner_margin(Margin::same(10))
-                .show(ui, |ui| {
-                    if !self.caps.missing.is_empty() {
-                        let mut recheck = false;
-                        egui::Frame::new()
-                            .fill(p.caution_soft)
-                            .corner_radius(CornerRadius::same(theme::RADIUS))
-                            .stroke(Stroke::new(1.0, p.caution.gamma_multiply(0.45)))
-                            .inner_margin(Margin::same(10))
-                            .show(ui, |ui| {
-                                for (i, missing) in self.caps.missing.iter().enumerate() {
-                                    if i > 0 {
-                                        ui.add_space(8.0);
-                                    }
-                                    ui.label(
-                                        RichText::new(&missing.title)
-                                            .size(12.5)
-                                            .family(theme::bold())
-                                            .color(p.caution),
-                                    );
-                                    ui.label(
-                                        RichText::new(&missing.detail)
-                                            .size(11.5)
-                                            .color(p.text_soft),
-                                    );
-                                    if let Some(command) = &missing.install_command {
-                                        ui.add_space(4.0);
-                                        command_box(ui, command);
-                                    }
-                                }
-                                ui.add_space(8.0);
-                                if wide_button(
-                                    ui,
-                                    Some(Icon::Refresh),
-                                    "Check dependencies",
-                                    ButtonKind::Secondary,
-                                    28.0,
-                                )
-                                .clicked()
-                                {
-                                    recheck = true;
-                                }
-                            });
-                        if recheck {
-                            self.recheck_setup(ui.ctx());
-                        }
-                        ui.add_space(8.0);
-                    }
-
-                    if has_rec {
-                        self.recording_view(ui, shortcuts);
-                    } else if let Some(secs_left) = countdown {
-                        ui.vertical_centered(|ui| {
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new("STARTING IN")
-                                    .size(10.5)
-                                    .family(theme::bold())
-                                    .color(p.caution),
-                            );
-                            ui.label(
-                                RichText::new(secs_left.to_string())
-                                    .font(FontId::monospace(42.0))
-                                    .family(theme::bold())
-                                    .color(p.text),
-                            );
-                            ui.add_space(6.0);
-                        });
-                        if wide_button(
-                            ui,
-                            Some(Icon::Close),
-                            "Cancel (Esc)",
-                            ButtonKind::Secondary,
-                            32.0,
-                        )
-                        .clicked()
-                        {
-                            self.live.lock().countdown = None;
-                        }
-                    } else if starting || stopping || shooting || !matches!(self.task, Task::Idle) {
-                        let (label, detail) = if starting && self.caps.portal_source {
-                            (
-                                "Waiting for Screen Share",
-                                "Confirm target in the system portal dialog",
-                            )
-                        } else if starting {
-                            ("Starting Capture", "Initializing encoder and audio")
-                        } else if stopping {
-                            ("Finalizing MP4", "Muxing streams to disk")
-                        } else if shooting {
-                            ("Capturing Frame", "Writing PNG screenshot")
-                        } else if matches!(self.task, Task::PickingFolder(..)) {
-                            ("Select Folder", "Waiting for folder dialog")
-                        } else if matches!(self.task, Task::PickingPortalSource { window: true, .. }) {
-                            ("Select Window", "Choose window in system dialog")
-                        } else if matches!(self.task, Task::PickingPortalSource { window: false, .. }) {
-                            ("Select Screen", "Choose screen in system dialog")
-                        } else {
-                            ("Working", "Please wait")
-                        };
-                        ui.horizontal(|ui| {
-                            ui.add(theme::spinner(20.0, p.accent_hi));
-                            ui.add_space(6.0);
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    RichText::new(label)
-                                        .size(12.5)
-                                        .family(theme::bold())
-                                        .color(p.text),
-                                );
-                                ui.label(RichText::new(detail).size(11.5).color(p.muted));
-                            });
-                        });
-                    } else {
-                        self.idle_view(ui, shortcuts);
-                    }
-
-                    if self.saved.is_some() || self.error.is_some() {
-                        ui.add_space(8.0);
-                        self.notifications(ui);
-                    }
-                });
-        });
-    }
-
-    fn idle_view(&mut self, ui: &mut egui::Ui, shortcuts: bool) {
-        let blocked = self.setup_needed();
-
-        let mut open_card = false;
-        let mut shot = false;
-        let card_ready = self.live.lock().ready.is_some();
-        ui.add_enabled_ui(!blocked, |ui| {
-            let rec_label = if card_ready {
-                "Show Card"
-            } else {
-                "New Recording"
-            };
-            let height = 42.0;
-            let gap = 8.0;
-            let shot_w = ((ui.available_width() - gap) * 0.4).max(110.0);
-            let rec_w = (ui.available_width() - gap - shot_w).max(120.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                ui.allocate_ui_with_layout(
-                    vec2(rec_w, height),
-                    egui::Layout::left_to_right(Align::Center),
-                    |ui| {
-                        if studio_record_action(ui, rec_label, height)
-                            .on_hover_text(
-                                "Open the capture card to choose what to record and start (F9)",
-                            )
-                            .clicked()
-                        {
-                            open_card = true;
-                        }
-                    },
-                );
-                let tip = if shortcuts {
-                    "Take a screenshot (F11)"
-                } else {
-                    "Take a screenshot"
-                };
-                if button_sized(
-                    ui,
-                    Some(Icon::Screenshot),
-                    "Screenshot",
-                    ButtonKind::Secondary,
-                    shot_w,
-                    height,
-                )
-                .on_hover_text(tip)
-                .clicked()
-                {
-                    shot = true;
-                }
-            });
-        });
-        ui.add_space(4.0);
-        ui.add_enabled_ui(!blocked, |ui| self.input_chips(ui));
-        if open_card {
-            self.open_recorder_card(ui.ctx());
-        } else if shot {
-            self.take_screenshot();
-        }
-    }
-
-    /// One-click switches for what goes into the next recording.
-    fn input_chips(&mut self, ui: &mut egui::Ui) {
-        let sys_available = self.caps.system_audio;
-        let sys_tip = self
-            .caps
-            .system_audio_note
-            .clone()
-            .unwrap_or_else(|| "Record the sound playing on this computer".into());
-        let cam_available = !self.webcam_devices.is_empty();
-        let gap = 6.0;
-        let w = ((ui.available_width() - 3.0 * gap) / 4.0).floor();
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            let mut sys_on = self.system_audio && sys_available;
-            if input_chip(ui, Icon::Speaker, "System", &mut sys_on, sys_available, w)
-                .on_hover_text(&sys_tip)
-                .changed()
-            {
-                self.system_audio = sys_on;
-            }
-            input_chip(ui, Icon::Microphone, "Mic", &mut self.microphone, true, w)
-                .on_hover_text("Record your microphone");
-            let mut cam_on = self.webcam_enabled && cam_available;
-            if input_chip(ui, Icon::Camera, "Camera", &mut cam_on, cam_available, w)
-                .on_hover_text(if cam_available {
-                    "Show your webcam in a corner of the recording"
-                } else {
-                    "No camera found"
-                })
-                .changed()
-            {
-                self.webcam_enabled = cam_on;
-            }
-            input_chip(ui, Icon::Cursor, "Cursor", &mut self.capture_cursor, true, w)
-                .on_hover_text("Include the mouse pointer in recordings");
-        });
-    }
-
-    fn recording_view(&mut self, ui: &mut egui::Ui, shortcuts: bool) {
-        let p = pal();
-        let (elapsed, size, paused, level, warning, display_fps) = {
-            let l = self.live.lock();
-            let Some(recording) = &l.recording else {
-                return;
-            };
-            (
-                recording.elapsed(),
-                util::human_size(recording.file_size()),
-                recording.is_paused(),
-                recording.audio_level(),
-                recording.error(),
-                l.display_fps,
-            )
-        };
-        let audio_on = (self.system_audio && self.caps.system_audio) || self.microphone;
-
-        ui.horizontal(|ui| {
-            status_dot(ui, if paused { p.caution } else { p.danger });
-            ui.label(
-                RichText::new(if paused { "PAUSED" } else { "RECORDING" })
-                    .size(11.0)
-                    .family(theme::bold())
-                    .color(if paused { p.caution } else { p.danger }),
-            );
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new(fmt_duration(elapsed))
-                        .font(FontId::monospace(20.0))
-                        .family(theme::bold())
-                        .color(if paused { p.muted } else { p.timecode }),
-                );
-            });
-        });
-
-        ui.add_space(6.0);
-        egui::Frame::new()
-            .fill(p.input_bg)
-            .stroke(Stroke::new(1.0, p.border_soft))
-            .corner_radius(CornerRadius::same(theme::RADIUS))
-            .inner_margin(Margin::symmetric(8, 6))
-            .show(ui, |ui| {
-                ui.columns(if self.max_duration_secs > 0 { 3 } else { 2 }, |columns| {
-                    stat(&mut columns[0], "FPS", &format!("{:.0}", display_fps));
-                    stat(&mut columns[1], "SIZE", &size);
-                    if self.max_duration_secs > 0 {
-                        let left = self.max_duration_secs.saturating_sub(elapsed.as_secs());
-                        stat(
-                            &mut columns[2],
-                            "LEFT",
-                            &fmt_duration(Duration::from_secs(left)),
-                        );
-                    }
-                });
-
-                if let (Some(level), true) = (level, audio_on) {
-                    ui.add_space(6.0);
-                    let level = (level as f32 / 100.0).clamp(0.0, 1.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Audio").size(11.0).color(p.muted));
-                        let meter_w = (ui.available_width() - 40.0).max(60.0);
-                        level_meter(ui, level, meter_w);
-                        ui.label(
-                            RichText::new(format!("{:.0}%", level * 100.0))
-                                .font(FontId::monospace(10.5))
-                                .color(p.muted_dim),
-                        );
-                    });
-                }
-            });
-
-        if let Some(message) = warning {
-            ui.add_space(6.0);
-            info_note(ui, Icon::Alert, &message, p.caution);
-        }
-
-        ui.add_space(8.0);
-        let mut pause_clicked = false;
-        let mut stop_clicked = false;
-        let mut screenshot_clicked = false;
-
-        ui.horizontal(|ui| {
-            let half = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
-            let pause_kind = if paused {
-                ButtonKind::Success
-            } else {
-                ButtonKind::Secondary
-            };
-            if button_sized(
-                ui,
-                Some(if paused { Icon::Play } else { Icon::Pause }),
-                if paused { "Resume" } else { "Pause" },
-                pause_kind,
-                half,
-                34.0,
-            )
-            .on_hover_text_if(shortcuts, "F10")
-            .clicked()
-            {
-                pause_clicked = true;
-            }
-            if button_sized(
-                ui,
-                Some(Icon::Stop),
-                "Stop & Save",
-                ButtonKind::Danger,
-                half,
-                34.0,
-            )
-            .on_hover_text_if(shortcuts, "F9")
-            .clicked()
-            {
-                stop_clicked = true;
-            }
-        });
-
-        ui.add_space(6.0);
-        if wide_button(
-            ui,
-            Some(Icon::Screenshot),
-            "Take Screenshot",
-            ButtonKind::Secondary,
-            28.0,
-        )
-        .on_hover_text_if(shortcuts, "F11")
-        .clicked()
-        {
-            screenshot_clicked = true;
-        }
-
-        if pause_clicked {
-            self.toggle_pause();
-        }
-        if stop_clicked {
-            self.begin_stop();
-        } else if screenshot_clicked {
-            self.take_screenshot();
-        }
-    }
 
     fn recent_panel(&mut self, ui: &mut egui::Ui, min_height: f32) {
         let p = pal();
@@ -3491,6 +2707,7 @@ impl App {
             let show = l.bar_should_show();
             if !show {
                 l.bar_excluded = false;
+                l.bar_grouped = false;
                 l.minimize_pending = None;
             }
             show
@@ -3520,7 +2737,8 @@ impl App {
             .with_min_inner_size(size)
             .with_always_on_top()
             .with_taskbar(true)
-            .with_icon(window_icon())
+            .with_app_id("scroder-recorder")
+            .with_icon(recorder_icon())
             .with_position(position)
             .with_inner_size(size);
 
@@ -3534,6 +2752,10 @@ impl App {
                 let mut l = live.lock();
                 if !l.bar_excluded {
                     l.bar_excluded = backend::exclude_from_capture(RECORDING_BAR_TITLE);
+                }
+                if !l.bar_grouped {
+                    l.bar_grouped =
+                        backend::set_taskbar_identity(RECORDING_BAR_TITLE, RECORDER_APP_ID);
                 }
                 if let Some(since) = l.minimize_pending {
                     let ready_to_min = if cfg!(windows) {
@@ -3754,13 +2976,6 @@ impl App {
             if acts.stop {
                 live_stop(&live);
             }
-            if acts.shot {
-                if region_mode && !recording_now {
-                    pick(PickAction::Screenshot);
-                } else {
-                    live_screenshot(&live, None);
-                }
-            }
             if acts.cancel_countdown {
                 live.lock().countdown = None;
             }
@@ -3904,7 +3119,7 @@ impl App {
         }
     }
 
-    fn handle_editor_events(&mut self, events: Vec<EditorEvent>) {
+    fn handle_editor_events(&mut self, events: Vec<EditorEvent>, ctx: &egui::Context) {
         for event in events {
             match event {
                 EditorEvent::Exported(path, duration) => {
@@ -3913,6 +3128,18 @@ impl App {
                         HistoryEntry::new(&path, "video", duration),
                     );
                 }
+                EditorEvent::ShowHome => {
+                    self.editor.stop();
+                    self.page = Page::Home;
+                }
+                EditorEvent::NewProject => {
+                    self.request_project_switch(home::ProjectSwitch::New, ctx)
+                }
+                EditorEvent::OpenProject => {
+                    self.request_project_switch(home::ProjectSwitch::Open(None), ctx)
+                }
+                EditorEvent::NewRecording => self.open_recorder_card(ctx),
+                EditorEvent::NewScreenshot => self.open_screenshot_window(),
             }
         }
     }
@@ -3976,6 +3203,8 @@ impl eframe::App for App {
             }
         }
         self.poll_tasks(ctx);
+        self.drive_screenshot(ctx);
+        self.track_recent_project();
         self.update_window_title(ctx);
         self.autosave_prefs();
 
@@ -3993,6 +3222,10 @@ impl eframe::App for App {
 impl App {
     fn page_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        // The screenshot window first: a capture it starts opens its
+        // selector in this same pass, before Scroder's windows leave the
+        // screen.
+        self.screenshot_window(&ctx);
         self.drive_region_picker(&ctx);
         self.sync_capture_card(&ctx);
         self.recording_bar(&ctx);
@@ -4017,18 +3250,6 @@ impl App {
                 self.header(ui);
             });
 
-        // The editor reports its state in place (the title bar and short
-        // notices), so the status bar is only shown on the Recorder page.
-        if self.page != Page::Edit {
-            egui::Panel::bottom("app_status")
-                .exact_size(24.0)
-                .frame(egui::Frame::NONE)
-                .show_separator_line(false)
-                .show(ui, |ui| {
-                    self.status_bar(ui);
-                });
-        }
-
         self.handle_dropped_files(&ctx);
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
             self.open_settings();
@@ -4038,53 +3259,42 @@ impl App {
 
         if self.page == Page::Edit {
             let events = self.editor.ui(ui);
-            self.handle_editor_events(events);
-            self.quit_dialog(&ctx);
-            return;
+            self.handle_editor_events(events, &ctx);
+            self.floating_error(&ctx);
+        } else {
+            if !ctx.egui_wants_keyboard_input() {
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::N)) {
+                    self.request_project_switch(home::ProjectSwitch::New, &ctx);
+                }
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O)) {
+                    self.request_project_switch(home::ProjectSwitch::Open(None), &ctx);
+                }
+            }
+            self.home_ui(ui);
         }
 
-        self.drive_preview(&ctx);
-
-        let gap = PANEL_GAP as i8;
-        let side_w = if ctx.content_rect().width() < 1100.0 {
-            336.0
-        } else {
-            364.0
-        };
-
-        egui::Panel::right("control_panel")
-            .resizable(true)
-            .default_size(side_w)
-            .min_size(290.0)
-            .max_size(520.0)
-            .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin::same(gap)))
-            .show_separator_line(true)
-            .show(ui, |ui| {
-                let column_h = ui.available_height();
-                egui::ScrollArea::vertical()
-                    .id_salt("control_scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = PANEL_GAP;
-                        let top = ui.cursor().top();
-                        self.controls_panel(ui);
-                        // The library takes the rest of the column.
-                        let used = ui.cursor().top() - top;
-                        self.recent_panel(ui, (column_h - used - 2.0).max(160.0));
-                    });
-            });
-
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin::same(gap)))
-            .show(ui, |ui| {
-                let locked = self.is_busy();
-                // The preview takes the whole column; the panel header and the
-                // source line under it take the rest.
-                let monitor_h = (ui.available_height() - 98.0).max(160.0);
-                ui.add_enabled_ui(!locked, |ui| self.studio_stage_panel(ui, monitor_h));
-            });
-
+        self.project_switch_dialog(&ctx);
         self.quit_dialog(&ctx);
+    }
+
+    /// A problem reported while the editor fills the window, shown over it
+    /// at the top right.
+    fn floating_error(&mut self, ctx: &egui::Context) {
+        if self.error.is_none() {
+            return;
+        }
+        let width = 380.0;
+        let pos = pos2(
+            ctx.content_rect().right() - width - 12.0,
+            ctx.content_rect().top() + HEADER_H + 10.0,
+        );
+        egui::Area::new(egui::Id::NULL.with("floating-error"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                ui.set_width(width);
+                self.error_banner(ui);
+            });
     }
 }
 
@@ -4097,7 +3307,6 @@ pub(crate) enum ButtonKind {
     Primary,
     Secondary,
     Danger,
-    Success,
 }
 
 fn studio_panel<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
@@ -4111,46 +3320,6 @@ fn studio_panel<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R
             add(ui)
         })
         .inner
-}
-
-/// A panel header: the title, and optional details on the right.
-fn studio_tab_bar(ui: &mut egui::Ui, title: &str, right_meta: Option<&str>) {
-    let p = pal();
-    let frame = egui::Frame::new()
-        .fill(p.panel_top)
-        .corner_radius(CornerRadius {
-            nw: theme::RADIUS_PANEL,
-            ne: theme::RADIUS_PANEL,
-            sw: 0,
-            se: 0,
-        })
-        .inner_margin(Margin::symmetric(12, 6))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.set_height(PANEL_TAB_H - 6.0);
-            ui.horizontal_centered(|ui| {
-                ui.label(
-                    RichText::new(title)
-                        .size(12.5)
-                        .family(theme::bold())
-                        .color(p.text),
-                );
-                if let Some(meta) = right_meta {
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(meta)
-                                .font(FontId::monospace(10.5))
-                                .color(p.muted),
-                        );
-                    });
-                }
-            });
-        });
-    let rect = frame.response.rect;
-    ui.painter().line_segment(
-        [rect.left_bottom(), rect.right_bottom()],
-        Stroke::new(1.0, p.border_soft),
-    );
 }
 
 fn panel_header_with_action(
@@ -4186,64 +3355,6 @@ fn panel_header_with_action(
         [rect.left_bottom(), rect.right_bottom()],
         Stroke::new(1.0, p.border_soft),
     );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn studio_record_action(ui: &mut egui::Ui, label: &str, height: f32) -> egui::Response {
-    let p = pal();
-    let (rect, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
-    let enabled = ui.is_enabled();
-    let hovered = response.hovered() && enabled;
-    let fill = if !enabled {
-        p.surface_elevated
-    } else if hovered {
-        p.danger_hi
-    } else {
-        p.danger
-    };
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(theme::RADIUS_PANEL), fill);
-    let fg = if enabled { Color32::WHITE } else { p.muted_dim };
-    // Fit the label into narrow columns: a smaller size first, then
-    // without the record ring.
-    let ring = 9.0;
-    let room = rect.width() - 24.0;
-    let mut size = 14.0;
-    let mut galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), FontId::new(size, theme::bold()), fg);
-    while size > 12.0 && ring * 2.0 + 10.0 + galley.size().x > room {
-        size -= 0.5;
-        galley = ui
-            .painter()
-            .layout_no_wrap(label.to_string(), FontId::new(size, theme::bold()), fg);
-    }
-    let show_ring = ring * 2.0 + 10.0 + galley.size().x <= room;
-    let total_w = if show_ring {
-        ring * 2.0 + 10.0 + galley.size().x
-    } else {
-        galley.size().x
-    };
-    let start_x = rect.center().x - total_w / 2.0;
-    let text_x = if show_ring {
-        let dot = pos2(start_x + ring, rect.center().y);
-        ui.painter()
-            .circle_stroke(dot, ring, Stroke::new(1.5, fg.gamma_multiply(0.85)));
-        ui.painter().circle_filled(dot, ring * 0.5, fg);
-        start_x + ring * 2.0 + 10.0
-    } else {
-        start_x
-    };
-    ui.painter().galley(
-        pos2(text_x, rect.center().y - galley.size().y / 2.0),
-        galley,
-        fg,
-    );
-    if hovered {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    response
 }
 
 pub(crate) fn info_note(ui: &mut egui::Ui, icon: Icon, text: &str, color: Color32) {
@@ -4427,83 +3538,6 @@ pub(crate) fn keycap(ui: &mut egui::Ui, key: &str) {
         .galley(rect.center() - galley.size() / 2.0, galley, p.text_soft);
 }
 
-/// A compact on/off chip: an icon and a short label, tinted when on.
-fn input_chip(
-    ui: &mut egui::Ui,
-    icon: Icon,
-    label: &str,
-    value: &mut bool,
-    available: bool,
-    width: f32,
-) -> egui::Response {
-    let p = pal();
-    let enabled = available && ui.is_enabled();
-    let (rect, mut response) = ui.allocate_exact_size(
-        vec2(width, 32.0),
-        if enabled { Sense::click() } else { Sense::hover() },
-    );
-    if response.clicked() {
-        *value = !*value;
-        response.mark_changed();
-    }
-    let on = *value && available;
-    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, on, label));
-    let hovered = response.hovered() && enabled;
-    let (fill, stroke, fg, icon_color) = if !enabled {
-        (p.input_bg, p.border_soft, p.muted_dim, p.muted_dim)
-    } else if on {
-        (
-            if hovered { p.accent_soft } else { p.accent_tint },
-            p.accent.gamma_multiply(0.55),
-            p.text,
-            p.accent_hi,
-        )
-    } else {
-        (
-            if hovered { p.surface_hover } else { p.input_bg },
-            if hovered { p.border_hi } else { p.border },
-            p.muted,
-            p.muted,
-        )
-    };
-    ui.painter().rect(
-        rect,
-        CornerRadius::same(theme::RADIUS),
-        fill,
-        Stroke::new(1.0, stroke),
-        StrokeKind::Inside,
-    );
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), FontId::proportional(11.5), fg);
-    let total = 14.0 + 5.0 + galley.size().x;
-    let x = rect.center().x - total / 2.0;
-    icons::paint(
-        ui.painter(),
-        Rect::from_center_size(pos2(x + 7.0, rect.center().y), Vec2::splat(14.0)),
-        icon,
-        icon_color,
-    );
-    ui.painter().galley(
-        pos2(x + 19.0, rect.center().y - galley.size().y / 2.0),
-        galley,
-        fg,
-    );
-    if !available {
-        // A diagonal stroke through the icon marks an input that cannot be used.
-        let c = pos2(x + 7.0, rect.center().y);
-        ui.painter().line_segment(
-            [c + vec2(-7.0, 7.0), c + vec2(7.0, -7.0)],
-            Stroke::new(1.5, p.muted_dim),
-        );
-    }
-    focus_ring(ui, &response, rect, theme::RADIUS);
-    if hovered {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    response
-}
-
 /// The red "REC 0:42" (or amber "PAUSED") badge shown in the title bar.
 fn rec_badge(ui: &mut egui::Ui, elapsed: Duration, paused: bool) {
     let p = pal();
@@ -4532,11 +3566,6 @@ CornerRadius::same(crate::theme::RADIUS),
         galley,
         color,
     );
-}
-
-fn status_dot(ui: &mut egui::Ui, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-    ui.painter().circle_filled(rect.center(), 3.2, color);
 }
 
 fn select_index(
@@ -4617,7 +3646,7 @@ pub(crate) fn segmented_sized<T: PartialEq + Copy>(
         return outer;
     }
     ui.painter()
-        .rect_filled(rect, CornerRadius::same(theme::RADIUS + 2), p.bg);
+        .rect_filled(rect, CornerRadius::same(theme::RADIUS + 2), p.input_bg);
 
     let inner = rect.shrink(2.0);
     let seg_w = inner.width() / options.len() as f32;
@@ -4733,8 +3762,6 @@ fn paint_button(
         (ButtonKind::Primary, true, true) => (p.accent_hover, p.accent_hover, p.on_accent),
         (ButtonKind::Danger, true, false) => (p.surface_elevated, p.surface_elevated, p.danger_text),
         (ButtonKind::Danger, true, true) => (p.danger_soft, p.danger_soft, p.danger_text),
-        (ButtonKind::Success, true, false) => (p.success, p.success, p.on_success),
-        (ButtonKind::Success, true, true) => (p.success_hi, p.success_hi, p.on_success),
         (ButtonKind::Secondary, true, false) => (p.surface_elevated, p.surface_elevated, p.text),
         (ButtonKind::Secondary, true, true) => (p.surface_hover, p.surface_hover, p.text),
     };
@@ -4809,61 +3836,9 @@ fn downscale(frame: &PreviewFrame, max_width: u32) -> PreviewFrame {
     }
 }
 
-fn level_meter(ui: &mut egui::Ui, level: f32, width: f32) {
-    let p = pal();
-    let (rect, _) = ui.allocate_exact_size(vec2(width, 6.0), Sense::hover());
-    let radius = CornerRadius::same(2);
-    ui.painter().rect_filled(rect, radius, p.border_soft);
-
-    let fill = rect.width() * level.clamp(0.0, 1.0);
-    if fill > 0.5 {
-        let color = if level > 0.85 {
-            p.danger
-        } else if level > 0.6 {
-            p.caution
-        } else {
-            p.success
-        };
-        ui.painter().rect_filled(
-            Rect::from_min_size(rect.min, vec2(fill, rect.height())),
-            radius,
-            color,
-        );
-    }
-}
-
-fn stat(ui: &mut egui::Ui, label: &str, value: &str) {
-    let p = pal();
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 1.0;
-        ui.label(RichText::new(label).size(10.5).color(p.muted_dim));
-        ui.label(
-            RichText::new(value)
-                .font(FontId::monospace(13.0))
-                .family(theme::bold())
-                .color(p.text),
-        );
-    });
-}
-
-
 // ---------------------------------------------------------------------------
 // Misc
 // ---------------------------------------------------------------------------
-
-pub(crate) trait HoverIf {
-    fn on_hover_text_if(self, show: bool, text: &str) -> Self;
-}
-
-impl HoverIf for egui::Response {
-    fn on_hover_text_if(self, show: bool, text: &str) -> Self {
-        if show {
-            self.on_hover_text(text)
-        } else {
-            self
-        }
-    }
-}
 
 pub(crate) fn file_name(path: &Path) -> String {
     path.file_name()
@@ -4937,6 +3912,91 @@ fn window_icon() -> egui::IconData {
         width: 256,
         height: 256,
     }
+}
+
+/// Draws a 128 px icon on Scroder's dark tile: `shape` gives the color and
+/// coverage of a point in the unit square (0..1, y down), sampled 4×4 times
+/// per pixel for smooth edges.
+fn drawn_icon(shape: impl Fn(f32, f32) -> Option<[u8; 3]>) -> egui::IconData {
+    const SIZE: usize = 128;
+    const SUB: usize = 4;
+    let tile = [30u8, 33, 38];
+    let mut rgba = vec![0u8; SIZE * SIZE * 4];
+    for py in 0..SIZE {
+        for px in 0..SIZE {
+            let (mut r, mut g, mut b, mut a) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            for sy in 0..SUB {
+                for sx in 0..SUB {
+                    let x = (px as f32 + (sx as f32 + 0.5) / SUB as f32) / SIZE as f32;
+                    let y = (py as f32 + (sy as f32 + 0.5) / SUB as f32) / SIZE as f32;
+                    // The rounded tile.
+                    let (inset, radius) = (0.04, 0.2);
+                    let dx = (x - 0.5).abs() - (0.5 - inset - radius);
+                    let dy = (y - 0.5).abs() - (0.5 - inset - radius);
+                    let outside = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0);
+                    if outside > radius {
+                        continue;
+                    }
+                    let c = shape(x, y).unwrap_or(tile);
+                    r += c[0] as f32;
+                    g += c[1] as f32;
+                    b += c[2] as f32;
+                    a += 255.0;
+                }
+            }
+            let n = (SUB * SUB) as f32;
+            let covered = a / 255.0;
+            let i = (py * SIZE + px) * 4;
+            if covered > 0.0 {
+                rgba[i] = (r / covered).round() as u8;
+                rgba[i + 1] = (g / covered).round() as u8;
+                rgba[i + 2] = (b / covered).round() as u8;
+                rgba[i + 3] = (a / n).round() as u8;
+            }
+        }
+    }
+    egui::IconData {
+        rgba,
+        width: SIZE as u32,
+        height: SIZE as u32,
+    }
+}
+
+/// The recorder card's icon: a red record light in a white ring.
+fn recorder_icon() -> egui::IconData {
+    drawn_icon(|x, y| {
+        let d = (x - 0.5).hypot(y - 0.5);
+        if d < 0.24 {
+            Some([229, 72, 77])
+        } else if (0.31..0.37).contains(&d) {
+            Some([236, 238, 241])
+        } else {
+            None
+        }
+    })
+}
+
+/// The screenshot window's icon: the corners of a capture frame around a
+/// green dot.
+fn screenshot_icon() -> egui::IconData {
+    let green = theme::BRAND_PRIMARY;
+    drawn_icon(move |x, y| {
+        let (lo, hi, w, arm) = (0.22, 0.78, 0.065, 0.2);
+        let near = |v: f32, edge: f32| (v - edge).abs() < w / 2.0;
+        let along = |v: f32| v < lo + arm - w / 2.0 || v > hi - arm + w / 2.0;
+        let inside = |v: f32| v > lo - w / 2.0 && v < hi + w / 2.0;
+        let corner = inside(x)
+            && inside(y)
+            && (((near(x, lo) || near(x, hi)) && along(y))
+                || ((near(y, lo) || near(y, hi)) && along(x)));
+        if corner {
+            Some([236, 238, 241])
+        } else if (x - 0.5).hypot(y - 0.5) < 0.11 {
+            Some([green.r(), green.g(), green.b()])
+        } else {
+            None
+        }
+    })
 }
 
 /// On a Wayland session, run the windows through XWayland when it is there.

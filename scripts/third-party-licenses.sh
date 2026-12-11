@@ -1,7 +1,7 @@
 #!/bin/sh
 # Writes THIRD-PARTY-LICENSES.txt: the license notices of every Rust library
-# compiled into Scroder, followed by the Inter font and Phosphor icon
-# licenses. The packaging
+# compiled into Scroder, followed by the Inter font and icon licenses. The
+# packaging
 # scripts ship it next to the app. Run it from any folder:
 #
 #   sh scripts/third-party-licenses.sh

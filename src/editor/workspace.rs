@@ -8,8 +8,7 @@ use egui::{pos2, vec2, CornerRadius, CursorIcon, FontId, Rect, RichText, Sense, 
 use serde::{Deserialize, Serialize};
 
 use super::title::{self, Generated};
-use super::{Editor, ExportState, InspectorTab, ProjectTab};
-use crate::gui::{button_sized, ButtonKind};
+use super::{Editor, EditorEvent, ExportState, InspectorTab, ProjectTab};
 use crate::icons::Icon;
 use crate::kit;
 use crate::theme::{self, pal, GAP, RADIUS_PANEL};
@@ -34,6 +33,11 @@ pub(super) struct Layout {
     timeline_h: f32,
     left_open: bool,
     right_open: bool,
+    /// The panel last pressed, outlined in blue as FilmCraft marks the
+    /// panel its shortcuts go to: 0 media, 1 program, 2 inspector,
+    /// 3 timeline.
+    #[serde(skip)]
+    focus: u8,
 }
 
 impl Default for Layout {
@@ -44,6 +48,7 @@ impl Default for Layout {
             timeline_h: 0.0,
             left_open: true,
             right_open: true,
+            focus: 3,
         }
     }
 }
@@ -192,6 +197,21 @@ impl Editor {
         }
         panel(ui, rects.timeline, |ui| self.timeline_panel(ui));
 
+        let panels = [rects.left, Some(rects.center), rects.right, Some(rects.timeline)];
+        if let Some(pos) = ui.input(|i| i.pointer.press_origin().filter(|_| i.pointer.any_pressed())) {
+            if let Some(i) = panels.iter().position(|r| r.is_some_and(|r| r.contains(pos))) {
+                self.layout.focus = i as u8;
+            }
+        }
+        if let Some(rect) = panels[self.layout.focus as usize] {
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(RADIUS_PANEL),
+                egui::Stroke::new(1.0, pal().focus),
+                egui::StrokeKind::Inside,
+            );
+        }
+
         let mut changed = false;
         if let Some(rect) = rects.split_left {
             let r = splitter(ui, "split-left", rect, false);
@@ -271,10 +291,30 @@ impl Editor {
         painter.galley(rect.min + vec2(14.0, 8.0), galley, p.text);
     }
 
-    /// The left of the title bar: the File and View menus and the project.
+    /// The left of the title bar, after Home: the Import, Edit and Export
+    /// pages, as FilmCraft heads its window, then the File and View menus.
     pub fn title_bar_left(&mut self, ui: &mut Ui) {
-        let p = pal();
         let ctx = ui.ctx().clone();
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let height = ui.available_height();
+        let has_clips = !self.clips.is_empty();
+        let id = ui.scope_id();
+        if kit::text_tab(ui, id.with("mode-import"), "Import", false, theme::TEXT_TITLE, height)
+            .on_hover_text("Import media into the project")
+            .clicked()
+        {
+            self.import_dialog(&ctx);
+        }
+        kit::text_tab(ui, id.with("mode-edit"), "Edit", true, theme::TEXT_TITLE, height);
+        let export = ui
+            .add_enabled_ui(has_clips && !self.is_exporting(), |ui| {
+                kit::text_tab(ui, id.with("mode-export"), "Export", false, theme::TEXT_TITLE, height)
+            })
+            .inner;
+        if export.on_hover_text(kit::tip("Export", Some(&cmd("M")))).clicked() {
+            self.open_export();
+        }
+        ui.add_space(12.0);
         ui.spacing_mut().item_spacing.x = 2.0;
         ui.menu_button(RichText::new("File").size(theme::TEXT_BODY), |ui| {
             ui.set_min_width(230.0);
@@ -284,34 +324,50 @@ impl Editor {
             ui.set_min_width(230.0);
             self.view_menu(ui);
         });
-        ui.add_space(10.0);
-        ui.spacing_mut().item_spacing.x = 8.0;
+    }
+
+    /// The title centred in the title bar: the project's name, and
+    /// "Edited" while it has unsaved changes.
+    pub fn title_bar_title(&self) -> String {
         let name = self.project_name();
-        let saved = if self.clips.is_empty() {
-            None
-        } else if self.dirty || self.project_path.is_none() {
-            Some("Not saved")
+        if !self.clips.is_empty() && (self.dirty || self.project_path.is_none()) {
+            format!("{name} - Edited")
         } else {
-            Some("Saved")
-        };
-        ui.label(
-            RichText::new(name)
-                .size(theme::TEXT_BODY)
-                .family(theme::bold())
-                .color(p.text),
-        );
-        let (w, h) = self.project_size();
-        let mut info = format!("{w}×{h} · {} fps", self.export_fps);
-        if let Some(saved) = saved {
-            info = format!("{saved} · {info}");
-        }
-        if ui.available_width() > 200.0 {
-            ui.label(RichText::new(info).size(theme::TEXT_SMALL).color(p.muted));
+            name
         }
     }
 
     fn file_menu(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         let has_clips = !self.clips.is_empty();
+        if ui
+            .add(egui::Button::new("New Project").shortcut_text(cmd("N")))
+            .clicked()
+        {
+            self.requests.push(EditorEvent::NewProject);
+        }
+        if ui
+            .add(egui::Button::new("Open Project…").shortcut_text(cmd("O")))
+            .clicked()
+        {
+            self.requests.push(EditorEvent::OpenProject);
+        }
+        if ui.button("Start Screen").clicked() {
+            self.requests.push(EditorEvent::ShowHome);
+        }
+        ui.separator();
+        if ui
+            .add(egui::Button::new("New Recording…").shortcut_text("F9"))
+            .clicked()
+        {
+            self.requests.push(EditorEvent::NewRecording);
+        }
+        if ui
+            .add(egui::Button::new("New Screenshot…").shortcut_text("F11"))
+            .clicked()
+        {
+            self.requests.push(EditorEvent::NewScreenshot);
+        }
+        ui.separator();
         if ui.button("Import Media…").clicked() {
             self.import_dialog(ctx);
         }
@@ -326,12 +382,6 @@ impl Editor {
             self.add_generated(Generated::Color([20, 24, 32]));
         }
         ui.separator();
-        if ui
-            .add(egui::Button::new("Open Project…").shortcut_text(cmd("O")))
-            .clicked()
-        {
-            self.open_project_dialog(ctx);
-        }
         if ui
             .add_enabled(has_clips, egui::Button::new("Save Project").shortcut_text(cmd("S")))
             .clicked()
@@ -443,20 +493,6 @@ impl Editor {
             }
         });
     }
-
-    /// The Export button, at the right of the title bar.
-    pub fn title_bar_export(&mut self, ui: &mut Ui) {
-        let enabled = !self.clips.is_empty() && !self.is_exporting();
-        ui.add_enabled_ui(enabled, |ui| {
-            if button_sized(ui, Some(Icon::Export), "Export", ButtonKind::Primary, 92.0, theme::CONTROL_H)
-                .on_hover_text(kit::tip("Export", Some(&cmd("M"))))
-                .clicked()
-            {
-                self.open_export();
-            }
-        });
-    }
-
 }
 
 #[cfg(test)]

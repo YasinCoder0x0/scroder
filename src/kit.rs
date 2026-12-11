@@ -2,7 +2,7 @@
 //! compact value fields, section headers and panel frames.
 
 use egui::{
-    pos2, vec2, Color32, CornerRadius, CursorIcon, FontId, Rect, Response,
+    pos2, vec2, CornerRadius, CursorIcon, FontId, Rect, Response,
     Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 
@@ -87,39 +87,16 @@ pub fn icon_button_sized(
     response.on_hover_text(tooltip)
 }
 
-/// A row of text tabs sharing the available width; returns true when the
-/// choice changed.
+/// A row of text tabs, as FilmCraft's panels head their pages: each label
+/// at its own width, the shown one in the text color and underlined, the
+/// others muted. Returns true when the choice changed.
 pub fn tab_strip(ui: &mut Ui, id: &str, current: &mut usize, labels: &[&str]) -> bool {
-    let p = pal();
     let mut changed = false;
-    let count = labels.len().max(1) as f32;
-    let tab_w = ((ui.available_width() - theme::GAP * (count - 1.0)) / count).max(24.0);
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = theme::GAP;
+        ui.spacing_mut().item_spacing.x = 2.0;
         for (i, label) in labels.iter().enumerate() {
             let selected = *current == i;
-            let font = FontId::new(TEXT_BODY, if selected { theme::bold() } else { egui::FontFamily::Proportional });
-            let galley = ui.painter().layout_no_wrap((*label).to_string(), font, p.text);
-            let size = vec2(tab_w, CONTROL_H);
-            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-            let response = ui.interact(rect, ui.scope_id().with((id, i)), Sense::click());
-            response.widget_info(|| {
-                egui::WidgetInfo::selected(egui::Role::Tab, true, selected, *label)
-            });
-            let hovered = response.hovered();
-            if selected {
-                ui.painter().rect_filled(rect, CornerRadius::same(RADIUS), p.surface_hover);
-            } else if hovered {
-                ui.painter().rect_filled(rect, CornerRadius::same(RADIUS), p.surface_elevated);
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            }
-            let fg = if selected || hovered { p.text } else { p.muted };
-            ui.painter().galley(
-                pos2(rect.center().x - galley.size().x / 2.0, rect.center().y - galley.size().y / 2.0),
-                galley,
-                fg,
-            );
-            focus_ring(ui, &response, rect);
+            let response = text_tab(ui, ui.scope_id().with((id, i)), label, selected, TEXT_BODY, CONTROL_H);
             if response.clicked() && !selected {
                 *current = i;
                 changed = true;
@@ -129,18 +106,75 @@ pub fn tab_strip(ui: &mut Ui, id: &str, current: &mut usize, labels: &[&str]) ->
     changed
 }
 
-/// A thin upright divider between groups of buttons in a toolbar.
-pub fn divider(ui: &mut Ui) {
-    let (rect, _) = ui.allocate_exact_size(vec2(9.0, 20.0), Sense::hover());
-    ui.painter().line_segment(
-        [rect.center_top(), rect.center_bottom()],
-        Stroke::new(1.0, pal().surface_hover),
+/// One underlined text tab; see [`tab_strip`].
+pub fn text_tab(ui: &mut Ui, id: egui::Id, label: &str, selected: bool, size: f32, height: f32) -> Response {
+    let p = pal();
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), FontId::proportional(size), p.text);
+    let (rect, _) = ui.allocate_exact_size(vec2(galley.size().x + 16.0, height), Sense::hover());
+    let response = ui.interact(rect, id, Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, ui.is_enabled(), selected, label));
+    let hovered = response.hovered() && ui.is_enabled();
+    if hovered {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let fg = if !ui.is_enabled() {
+        p.muted_dim
+    } else if selected || hovered {
+        p.text
+    } else {
+        p.muted
+    };
+    let text_pos = pos2(rect.left() + 8.0, rect.center().y - galley.size().y / 2.0);
+    if selected {
+        let y = (text_pos.y + galley.size().y + 2.0).min(rect.bottom() - 1.0);
+        ui.painter().line_segment(
+            [pos2(text_pos.x, y), pos2(text_pos.x + galley.size().x, y)],
+            Stroke::new(1.0, p.text),
+        );
+    }
+    ui.painter().galley(text_pos, galley, fg);
+    focus_ring(ui, &response, rect);
+    response
+}
+
+/// Height of a panel's title row.
+pub const PANEL_HEAD: f32 = 30.0;
+
+/// A panel's title row in `rect`, as FilmCraft heads its panels: the name
+/// underlined in the text color, then the panel menu's glyph. Returns the
+/// glyph's response, to open the panel menu from.
+pub fn panel_heading(ui: &mut Ui, rect: Rect, title: &str) -> Response {
+    let p = pal();
+    let galley = ui
+        .painter()
+        .layout_no_wrap(title.to_string(), FontId::proportional(TEXT_BODY), p.text);
+    let pos = pos2(rect.left() + 10.0, rect.center().y - galley.size().y / 2.0);
+    let w = galley.size().x;
+    let y = pos.y + galley.size().y + 2.0;
+    ui.painter()
+        .line_segment([pos2(pos.x, y), pos2(pos.x + w, y)], Stroke::new(1.0, p.text));
+    ui.painter().galley(pos, galley, p.text);
+    let menu = Rect::from_center_size(pos2(pos.x + w + 13.0, rect.center().y), Vec2::splat(20.0));
+    let response = ui.interact(menu, ui.scope_id().with(("panel-menu", title)), Sense::click());
+    let hovered = response.hovered();
+    if hovered {
+        ui.painter().rect_filled(menu, CornerRadius::same(RADIUS), p.surface_hover);
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    icons::paint(
+        ui.painter(),
+        Rect::from_center_size(menu.center(), Vec2::splat(13.0)),
+        Icon::Menu,
+        if hovered { p.text } else { p.muted },
     );
+    response.on_hover_text(format!("{title} panel menu"))
 }
 
 #[allow(clippy::too_many_arguments)]
 /// A compact number that can be dragged or typed: an optional dim prefix
-/// such as "X", the value and its unit, on a raised field.
+/// such as "X", then the value and its unit in blue.
 pub fn value_field<N: egui::emath::Numeric>(
     ui: &mut Ui,
     prefix: &str,
@@ -153,10 +187,15 @@ pub fn value_field<N: egui::emath::Numeric>(
 ) -> Response {
     let p = pal();
     ui.scope(|ui| {
+        // FilmCraft writes a property's value in blue on the panel itself,
+        // with a fill only under the pointer or while it is edited.
+        if ui.is_enabled() {
+            ui.visuals_mut().override_text_color = Some(p.accent_hi);
+        }
         let visuals = &mut ui.visuals_mut().widgets;
-        visuals.inactive.weak_bg_fill = p.surface_elevated;
+        visuals.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
         visuals.hovered.weak_bg_fill = p.surface_hover;
-        visuals.active.weak_bg_fill = p.surface_hover;
+        visuals.active.weak_bg_fill = p.input_bg;
         ui.spacing_mut().interact_size.y = CONTROL_H - 4.0;
         let mut drag = egui::DragValue::new(value)
             .speed(speed)
@@ -172,28 +211,22 @@ pub fn value_field<N: egui::emath::Numeric>(
     .inner
 }
 
-/// The colors of a raised secondary button, for code that paints its own.
-pub fn raised_fill(hovered: bool) -> Color32 {
-    if hovered {
-        pal().surface_hover
-    } else {
-        pal().surface_elevated
-    }
-}
-
-/// A raised button showing the current choice and a chevron; open its menu
+/// A dark field showing the current choice and a chevron; open its menu
 /// with `egui::Popup::menu(&response)`.
 pub fn dropdown_button(ui: &mut Ui, text: &str, tooltip: &str) -> Response {
     let p = pal();
     let font = FontId::proportional(TEXT_SMALL);
     let galley = ui.painter().layout_no_wrap(text.to_string(), font, p.text);
-    let size = vec2(galley.size().x + 30.0, CONTROL_H);
+    let size = vec2((galley.size().x + 30.0).max(56.0), CONTROL_H - 2.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let enabled = ui.is_enabled();
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, enabled, tooltip));
     let hovered = response.hovered() && enabled;
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(RADIUS), raised_fill(hovered));
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius::same(RADIUS),
+        if hovered { p.surface_hover } else { p.input_bg },
+    );
     let fg = if enabled { p.text } else { p.muted_dim };
     ui.painter().galley(
         pos2(rect.left() + 10.0, rect.center().y - galley.size().y / 2.0),
@@ -216,7 +249,7 @@ pub fn dropdown_button(ui: &mut Ui, text: &str, tooltip: &str) -> Response {
 /// An on/off switch; returns its response (`changed()` when flipped).
 pub fn switch(ui: &mut Ui, on: &mut bool, tooltip: &str) -> Response {
     let p = pal();
-    let (rect, mut response) = ui.allocate_exact_size(vec2(32.0, 18.0), Sense::click());
+    let (rect, mut response) = ui.allocate_exact_size(vec2(26.0, 14.0), Sense::click());
     let enabled = ui.is_enabled();
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, *on, tooltip));
     if response.clicked() && enabled {
@@ -234,10 +267,10 @@ pub fn switch(ui: &mut Ui, on: &mut bool, tooltip: &str) -> Response {
     } else {
         p.toggle_off
     };
-    ui.painter().rect_filled(rect, CornerRadius::same(9), track);
-    let x = egui::lerp(rect.left() + 9.0..=rect.right() - 9.0, t);
+    ui.painter().rect_filled(rect, CornerRadius::same(7), track);
+    let x = egui::lerp(rect.left() + 7.0..=rect.right() - 7.0, t);
     let knob = if *on { p.on_accent } else { p.text };
-    ui.painter().circle_filled(pos2(x, rect.center().y), 6.0, if enabled { knob } else { p.muted_dim });
+    ui.painter().circle_filled(pos2(x, rect.center().y), 4.5, if enabled { knob } else { p.muted_dim });
     if hovered {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }

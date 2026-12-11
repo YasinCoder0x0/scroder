@@ -53,6 +53,12 @@ pub fn set_dpi_awareness() {}
 /// The desktop draws the title bar on macOS and Linux.
 pub fn style_title_bar(_title: &str, _rgb: [u8; 3]) {}
 
+/// Separate taskbar buttons come from each window's app id on Linux (see
+/// `ViewportBuilder::with_app_id`); macOS shows one Dock icon per app.
+pub fn set_taskbar_identity(_title: &str, _app_id: &str) -> bool {
+    true
+}
+
 /// Not supported by the macOS/Linux capture paths; the bar is not shown there.
 #[allow(dead_code)]
 pub fn exclude_from_capture(_title: &str) -> bool {
@@ -61,10 +67,6 @@ pub fn exclude_from_capture(_title: &str) -> bool {
 
 /// Whether the window belongs to Scroder itself.
 pub fn is_own_window(_id: u64) -> bool {
-    false
-}
-
-pub fn is_window_minimized(_id: u64) -> bool {
     false
 }
 
@@ -725,6 +727,7 @@ impl ActiveRecording {
     }
 
     /// Live audio levels are not available from the ffmpeg backend.
+    #[allow(dead_code)]
     pub fn audio_level(&self) -> Option<u32> {
         None
     }

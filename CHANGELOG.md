@@ -8,6 +8,18 @@ All notable changes to Scroder are listed here. The format follows
 
 ### Added
 
+- A start screen, where Scroder opens: New Recording, New Screenshot, New
+  Project and Open Project, the recent projects, and the recordings and
+  screenshots. The editor's Home button and File › Start Screen return to it.
+- The recorder and the screenshot window are separate windows with taskbar
+  buttons of their own (Windows and Linux), so each can be closed on its own,
+  and hovering Scroder's taskbar button shows only the main window.
+- A screenshot window: capture a display, a window or an area after an
+  optional 3, 5 or 10 second delay, copy screenshots to the clipboard, choose
+  where they are saved, and open, copy or show the last one.
+- File › New Project (Ctrl+N), New Recording and New Screenshot in the
+  editor.
+
 - `THIRD-PARTY-LICENSES.txt` with the license notices of every Rust library,
   font and icon set in Scroder, included in every package next to `LICENSE.txt`.
 - The complete source code of the bundled FFmpeg programs is attached to each
@@ -23,6 +35,28 @@ All notable changes to Scroder are listed here. The format follows
   does.
 
 ### Changed
+
+- The Recorder tab is gone: recording starts from the start screen or the
+  editor's File menu, and the recorder card is smaller, without screenshot
+  buttons. Choosing Screen again on the card switches to the next display.
+- Screenshots hide Scroder's main window while they are taken.
+- The editor takes the look of the FilmCraft editor: grey panels on a black
+  window with a blue outline on the panel in use, a blue accent, 12 px text,
+  and FilmCraft's icons (Lucide, with its own drawings for the razor, mark
+  in and out, go to in and out, markers and track headers).
+- The title bar has Import, Edit and Export tabs after Home, the menus after
+  them and the project's name in the middle; Export moves from a button to
+  its tab.
+- The Program monitor shows the time in blue with the framing beside it, the
+  quality and the length on the right, a scrub bar with In, Out and the
+  markers, and the transport as plain glyphs.
+- The timeline has a Timeline menu for tracks, editing and zoom, the time
+  and its switches above the track headers, blue V1 and A1 labels for the
+  targeted tracks, M and S switches that light green and yellow, clips in
+  their label colors, and a zoom bar with a grip at each end.
+- The Media panel lists the project's media with a search field and Name,
+  Frame Rate and Duration columns, and the Inspector has Effect Controls,
+  Source, Scopes and Sequence tabs with its values in blue.
 
 - New icons throughout (Phosphor): solid, bright shapes with bold line
   symbols, larger in the capture card, the recorder and the editor toolbars.
@@ -42,6 +76,9 @@ All notable changes to Scroder are listed here. The format follows
 - The capture card always opens, even when no window is selected yet.
 
 ### Fixed
+
+- Opening a project with Ctrl+O replaced the timeline without asking to save
+  unsaved changes.
 
 - In Window mode, New Recording and Screenshot failed with "Select a display
   or window first" when no window was open (or every window was minimized)
