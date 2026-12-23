@@ -41,9 +41,10 @@ jobs:
           - name: Linux
             os: ubuntu-22.04
           # Apple Silicon runner; the Intel half of the universal app is
-          # cross-compiled.
+          # cross-compiled. A fixed version: jobs on macos-latest can wait for
+          # a runner until they are cancelled while it moves to a new macOS.
           - name: macOS
-            os: macos-latest
+            os: macos-15
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
