@@ -427,10 +427,9 @@ pub fn list_cameras() -> Vec<String> {
 
 pub fn camera_input(index: usize) -> Option<Vec<String>> {
     let (device, _) = cameras().into_iter().nth(index)?;
-    Some(
+    let mut input = ffmpeg::input_queue(512);
+    input.extend(
         [
-            "-thread_queue_size",
-            "512",
             "-f",
             "avfoundation",
             "-framerate",
@@ -438,24 +437,15 @@ pub fn camera_input(index: usize) -> Option<Vec<String>> {
             "-i",
             &format!("{device}:none"),
         ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect(),
-    )
+        .map(String::from),
+    );
+    Some(input)
 }
 
 fn avfoundation_audio(device: &str) -> Vec<String> {
-    [
-        "-thread_queue_size",
-        "1024",
-        "-f",
-        "avfoundation",
-        "-i",
-        &format!(":{device}"),
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect()
+    let mut input = ffmpeg::input_queue(1024);
+    input.extend(["-f", "avfoundation", "-i", &format!(":{device}")].map(String::from));
+    input
 }
 
 pub fn audio_inputs(system: bool, microphone: bool) -> (Vec<Vec<String>>, Vec<String>) {

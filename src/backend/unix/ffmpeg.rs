@@ -42,6 +42,61 @@ pub fn x11grab_supports_window_id(ffmpeg: &Path) -> bool {
     supported
 }
 
+/// `-thread_queue_size <packets>` for a live input, where the ffmpeg in use
+/// takes it there: it lets a capture run ahead of the encoder without losing
+/// frames. FFmpeg 9 has the option for outputs only and does not start when
+/// it comes before an input.
+pub fn input_queue(packets: u32) -> Vec<String> {
+    if locate().is_some_and(|ffmpeg| input_queue_supported(&ffmpeg)) {
+        vec!["-thread_queue_size".into(), packets.to_string()]
+    } else {
+        Vec::new()
+    }
+}
+
+fn input_queue_supported(ffmpeg: &Path) -> bool {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+
+    use parking_lot::Mutex;
+
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(value) = cache.lock().get(ffmpeg) {
+        return *value;
+    }
+    // One tiny gray frame, read with the option on its input.
+    let supported = Command::new(ffmpeg)
+        .args([
+            "-hide_banner",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-thread_queue_size",
+            "8",
+            "-f",
+            "rawvideo",
+            "-pixel_format",
+            "gray",
+            "-video_size",
+            "2x2",
+            "-i",
+            "/dev/zero",
+            "-frames:v",
+            "1",
+            "-f",
+            "null",
+            "-",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    cache.lock().insert(ffmpeg.to_path_buf(), supported);
+    supported
+}
+
 /// Losslessly joins the recorded segments into the final MP4.
 pub fn join_segments(ffmpeg: &Path, parts: &[PathBuf], output: &Path, codec: Codec) -> Result<()> {
     let dir = parts[0].parent().unwrap_or_else(|| Path::new("."));

@@ -710,10 +710,9 @@ fn default_monitor_source() -> String {
 }
 
 fn pulse_input(device: &str) -> Vec<String> {
-    ["-thread_queue_size", "1024", "-f", "pulse", "-i", device]
-        .iter()
-        .map(|s| s.to_string())
-        .collect()
+    let mut input = ffmpeg::input_queue(1024);
+    input.extend(["-f", "pulse", "-i", device].map(String::from));
+    input
 }
 
 pub fn audio_inputs(system: bool, microphone: bool) -> (Vec<Vec<String>>, Vec<String>) {
@@ -738,12 +737,9 @@ pub fn audio_inputs(system: bool, microphone: bool) -> (Vec<Vec<String>>, Vec<St
             );
         }
         if microphone {
-            inputs.push(
-                ["-thread_queue_size", "1024", "-f", "alsa", "-i", "default"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-            );
+            let mut input = ffmpeg::input_queue(1024);
+            input.extend(["-f", "alsa", "-i", "default"].map(String::from));
+            inputs.push(input);
         }
     } else {
         warnings.push("This FFmpeg build cannot capture audio; recording video only.".into());
@@ -793,10 +789,9 @@ pub fn list_cameras() -> Vec<String> {
 
 pub fn camera_input(index: usize) -> Option<Vec<String>> {
     let (path, _) = camera_devices().into_iter().nth(index)?;
-    Some(
+    let mut input = ffmpeg::input_queue(512);
+    input.extend(
         [
-            "-thread_queue_size",
-            "512",
             "-f",
             "v4l2",
             "-framerate",
@@ -804,10 +799,9 @@ pub fn camera_input(index: usize) -> Option<Vec<String>> {
             "-i",
             &path.to_string_lossy(),
         ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect(),
-    )
+        .map(String::from),
+    );
+    Some(input)
 }
 
 // ---------------------------------------------------------------------------

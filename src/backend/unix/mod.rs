@@ -209,9 +209,8 @@ impl Plan {
                 width,
                 height,
             } => {
+                args.extend(ffmpeg::input_queue(1024));
                 args.extend(strings(&[
-                    "-thread_queue_size",
-                    "1024",
                     "-f",
                     "x11grab",
                     "-framerate",
@@ -225,9 +224,8 @@ impl Plan {
                 ]));
             }
             VideoInput::X11Window { display, window_id } => {
+                args.extend(ffmpeg::input_queue(1024));
                 args.extend(strings(&[
-                    "-thread_queue_size",
-                    "1024",
                     "-f",
                     "x11grab",
                     "-framerate",
@@ -241,9 +239,8 @@ impl Plan {
                 ]));
             }
             VideoInput::AvFoundation { device_index } => {
+                args.extend(ffmpeg::input_queue(1024));
                 args.extend(strings(&[
-                    "-thread_queue_size",
-                    "1024",
                     "-f",
                     "avfoundation",
                     "-capture_cursor",
@@ -255,14 +252,8 @@ impl Plan {
                 ]));
             }
             VideoInput::PipeWire { .. } => {
-                args.extend(strings(&[
-                    "-thread_queue_size",
-                    "256",
-                    "-f",
-                    "yuv4mpegpipe",
-                    "-i",
-                    "pipe:0",
-                ]));
+                args.extend(ffmpeg::input_queue(256));
+                args.extend(strings(&["-f", "yuv4mpegpipe", "-i", "pipe:0"]));
             }
         }
 
@@ -1073,6 +1064,59 @@ mod tests {
         assert!(graph.contains("[3:v]scale=-2:158,hflip[cam]"), "{graph}");
         assert!(graph.contains("x=main_w-overlay_w-14:y=14"), "{graph}");
         assert!(args.contains(&"[aout]".to_string()));
+    }
+
+    /// Records a few frames through the screen-sharing pipe, with a sound
+    /// input, using the recorder's own command: FFmpeg 9 refused the options
+    /// older versions take before a live input. Needs FFmpeg with libx264 on
+    /// PATH (or SCRODER_FFMPEG).
+    #[test]
+    #[ignore = "needs ffmpeg"]
+    fn records_through_the_pipe_with_this_ffmpeg() {
+        use std::io::Write;
+
+        let mut plan = plan(0, false);
+        plan.ffmpeg = ffmpeg::locate().expect("ffmpeg");
+        plan.video = VideoInput::PipeWire { node_id: 0 };
+        let mut sound = ffmpeg::input_queue(1024);
+        sound.extend(strings(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=48000:cl=stereo:d=0.5",
+        ]));
+        plan.audio = vec![sound];
+
+        let dir = std::env::temp_dir().join(format!("scroder-record-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let output = dir.join("segment.mkv");
+        let mut command = plan.segment_command(&output);
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pipe = child.stdin.take().unwrap();
+        let (width, height) = (64, 48);
+        let mut video =
+            format!("YUV4MPEG2 W{width} H{height} F30:1 Ip A1:1 C420jpeg\n").into_bytes();
+        for frame in 0..15u8 {
+            video.extend_from_slice(b"FRAME\n");
+            video.extend(std::iter::repeat(frame * 16).take(width * height));
+            video.extend(std::iter::repeat(128).take(width * height / 2));
+        }
+        // FFmpeg stops early when it refuses its options; the error is below.
+        let _ = pipe.write_all(&video);
+        drop(pipe);
+        let result = child.wait_with_output().unwrap();
+        let size = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            result.status.success() && size > 0,
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
     }
 
     #[test]
