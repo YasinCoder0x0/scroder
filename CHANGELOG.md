@@ -6,6 +6,60 @@ All notable changes to Scroder are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-23
+
+### Added
+
+- The Source tab shows the waveform of a sound file, and says "No preview"
+  for a file that could not be read instead of loading forever.
+
+### Changed
+
+- With Region chosen, the recorder card reads "Area · chosen when you start".
+- The caption dialogs open in the project's folder, or else the projects or
+  recordings folder.
+- Copying a clip on the timeline also puts its name on the clipboard.
+- Screenshots in the recordings list have a purple icon instead of a green
+  one.
+
+### Fixed
+
+- The cursor, clicks and shortcuts recorded beside a video ran behind the
+  picture by the time FFmpeg took to start, so zooms, click ripples and the
+  editable cursor came late, and the first moments of a recording were
+  missing from them.
+- A recording could open on Scroder's main window still leaving the screen.
+- F9, F10 and F11, Scroder's own shortcuts for record, pause and screenshot,
+  showed up among the shortcuts on screen.
+- On Linux with X11 and no compositor, the window chooser's tiles showed the
+  chooser itself instead of each window.
+- On Linux with X11, Scroder did not recognize its own windows, so it hid
+  itself when one was chosen for a recording or screenshot.
+- While picking an area, the size tag could sit under the hint at the top of
+  the screen.
+- After a capture, the screenshot window came back behind the main window
+  and in another place.
+- Videos filmed upright on a phone were stretched or squeezed.
+- Unsaved edits were backed up for recovery only while the editor was being
+  redrawn, so the last edits before leaving it alone could be lost in a
+  crash.
+- Changing the sequence's shape, framing, size or frame rate did not redraw
+  the Program monitor or mark the project as changed, and an opened project
+  showed no picture once its media had been read.
+- Clicking an effect in the Effects tab did not apply it to the selected
+  clip; only dragging did.
+- When one caption was hidden behind another, the captions after it came on
+  late.
+- Blur, Pixelate and other effects measured in pixels looked different in the
+  Program monitor than in the export.
+- Ripple edits (Shift+Delete, Q, W and speed changes) on a clip without
+  sound, such as a title, also moved the later clips with sound on its audio
+  track, and likewise for a clip without a picture.
+- A clip or zoom block being moved or trimmed lagged a few pixels behind the
+  pointer.
+- Ctrl+V did not paste a copied clip when the clipboard held an image, such
+  as after a screenshot, or nothing at all.
+
 ## [0.2.1] - 2026-12-11
 
 ### Added
@@ -203,7 +257,8 @@ The first release.
 - Windows installer and portable zip, a universal macOS disk image, and Linux
   `.deb`, `.rpm`, AppImage and tarball. Every package includes FFmpeg.
 
-[Unreleased]: https://github.com/YasinCoder0x0/scroder/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/YasinCoder0x0/scroder/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/YasinCoder0x0/scroder/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/YasinCoder0x0/scroder/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/YasinCoder0x0/scroder/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/YasinCoder0x0/scroder/releases/tag/v0.1.0
