@@ -306,6 +306,22 @@ impl RegionPicker {
         let dragging = self.drag.is_some();
         let painter = ui.painter().clone();
         let sel = self.sel.filter(|s| s.width() > 0.0 && s.height() > 0.0);
+
+        // The hint at the top of the screen; laid out first so the size tag
+        // can keep clear of it.
+        let finish = match self.action {
+            PickAction::Screenshot => "Enter to capture",
+            PickAction::Record => "Enter to start recording",
+        };
+        let hint = format!(
+            "Drag to select an area  ·  Drag inside it to move it  ·  Drag the handles to resize  \
+             ·  {finish}  ·  Esc to cancel"
+        );
+        let galley = painter.layout_no_wrap(hint, FontId::proportional(13.0), Color32::WHITE);
+        let pill = Rect::from_center_size(
+            pos2(screen.center().x, screen.min.y + 36.0),
+            galley.size() + vec2(28.0, 14.0),
+        );
         match sel {
             Some(sel) => {
                 // Dim around the area; the area itself stays clear.
@@ -318,7 +334,7 @@ impl RegionPicker {
                     painter.rect_filled(band, 0.0, DIM);
                 }
                 paint_frame(&painter, sel, !matches!(self.drag, Some(Drag::New { .. })));
-                self.size_tag(&painter, sel, screen);
+                self.size_tag(&painter, sel, screen, pill);
             }
             None => {
                 painter.rect_filled(screen, 0.0, DIM);
@@ -330,19 +346,6 @@ impl RegionPicker {
         let opacity = if dragging { 0.35 } else { 1.0 };
         let mut faded = painter.clone();
         faded.set_opacity(opacity);
-        let finish = match self.action {
-            PickAction::Screenshot => "Enter to capture",
-            PickAction::Record => "Enter to start recording",
-        };
-        let hint = format!(
-            "Drag to select an area  ·  Drag inside it to move it  ·  Drag the handles to resize  \
-             ·  {finish}  ·  Esc to cancel"
-        );
-        let galley = faded.layout_no_wrap(hint, FontId::proportional(13.0), Color32::WHITE);
-        let pill = Rect::from_center_size(
-            pos2(screen.center().x, screen.min.y + 36.0),
-            galley.size() + vec2(28.0, 14.0),
-        );
         faded.rect_filled(pill, CornerRadius::same(crate::theme::RADIUS_PANEL), Color32::from_black_alpha(200));
         faded.galley(pill.center() - galley.size() / 2.0, galley, Color32::WHITE);
 
@@ -387,8 +390,9 @@ impl RegionPicker {
         }
     }
 
-    /// The area's size in pixels, next to its top-left corner.
-    fn size_tag(&self, painter: &egui::Painter, sel: Rect, screen: Rect) {
+    /// The area's size in pixels, next to its top-left corner and clear of
+    /// the `hint` at the top of the screen.
+    fn size_tag(&self, painter: &egui::Painter, sel: Rect, screen: Rect, hint: Rect) {
         let px = self.to_pixels(sel, screen);
         let label = if self.aspect_ratio != AspectRatio::Auto {
             format!(
@@ -402,16 +406,22 @@ impl RegionPicker {
         };
         let galley = painter.layout_no_wrap(label, FontId::monospace(12.0), Color32::WHITE);
         let size = galley.size() + vec2(14.0, 8.0);
-        // Above the area when there is room, otherwise just inside it.
-        let y = if sel.min.y - size.y - 10.0 >= screen.min.y {
-            sel.min.y - size.y - 10.0
-        } else {
-            sel.min.y + CORNER_R + 8.0
-        };
         let x = sel
             .min
             .x
             .clamp(screen.min.x + 4.0, (screen.max.x - size.x - 4.0).max(0.0));
+        let clear = |y: f32| !Rect::from_min_size(pos2(x, y), size).intersects(hint.expand(4.0));
+        // Above the area when there is room, otherwise just inside it, and
+        // below the hint when the hint is in the way.
+        let above = sel.min.y - size.y - 10.0;
+        let inside = sel.min.y + CORNER_R + 8.0;
+        let y = if above >= screen.min.y && clear(above) {
+            above
+        } else if clear(inside) {
+            inside
+        } else {
+            hint.max.y + 8.0
+        };
         let tag = Rect::from_min_size(pos2(x, y), size);
         painter.rect_filled(tag, CornerRadius::same(6), Color32::from_black_alpha(210));
         painter.galley(tag.min + vec2(7.0, 4.0), galley, Color32::WHITE);

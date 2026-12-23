@@ -566,9 +566,9 @@ impl Effect {
             .unwrap_or(0.0)
     }
 
-    /// Filter chain at `scale` (output pixels per sequence pixel), so
-    /// pixel-sized effects look the same in a small preview.
-    fn filters(&self, scale: f64) -> Option<String> {
+    /// Filter chain for the clip's own frame, in its pixels: a preview
+    /// shrinks the picture only afterwards, so it looks like the export.
+    fn filters(&self) -> Option<String> {
         if !self.enabled {
             return None;
         }
@@ -579,12 +579,12 @@ impl Effect {
                 if a <= 0.0 {
                     return None;
                 }
-                format!("gblur=sigma={}", num((a * 0.4 * scale).max(0.1)))
+                format!("gblur=sigma={}", num((a * 0.4).max(0.1)))
             }
             EffectKind::Sharpen => format!("unsharp=5:5:{}", num(a / 100.0 * 2.5)),
             EffectKind::Vignette => format!("vignette=angle={}", num(0.2 + a / 100.0 * 0.9)),
             EffectKind::Pixelate => {
-                let block = (a * scale).round().max(2.0) as u32;
+                let block = a.round().max(2.0) as u32;
                 format!(
                     "scale=iw/{block}:ih/{block}:flags=neighbor,scale=iw*{block}:ih*{block}:flags=neighbor"
                 )
@@ -596,7 +596,7 @@ impl Effect {
             }
             EffectKind::Glow => format!(
                 "split[gl0][gl1];[gl1]gblur=sigma={}[gl2];[gl0][gl2]blend=all_mode=screen:all_opacity={}",
-                num((b * 0.5 * scale).max(0.5)),
+                num((b * 0.5).max(0.5)),
                 num((a / 100.0).clamp(0.0, 1.0))
             ),
             EffectKind::ChromaKey => {
@@ -1035,7 +1035,7 @@ pub fn video_chain(fx: &VideoFx, geo: &ClipGeometry, local: &str) -> (Vec<String
     }
     fx.color.filters(&mut chain);
     for effect in &fx.effects {
-        if let Some(filters) = effect.filters(geo.scale) {
+        if let Some(filters) = effect.filters() {
             chain.push(filters);
         }
     }
@@ -1289,6 +1289,29 @@ mod tests {
         assert!(text.contains("colorchannelmixer=aa=0.5"));
         assert!(text.contains("fade=t=out:st=3:d=1:alpha=1"));
         assert_eq!(x, "(W-w)/2+100");
+    }
+
+    #[test]
+    fn effects_look_the_same_in_a_small_preview() {
+        let mut fx = VideoFx::default();
+        fx.effects.push(Effect::new(EffectKind::Pixelate));
+        fx.effects.push(Effect::new(EffectKind::GaussianBlur));
+        let chain = |canvas: (u32, u32), scale| {
+            let geo = ClipGeometry {
+                canvas,
+                scale,
+                fill: false,
+                source: (1920, 1080),
+                len: 4.0,
+            };
+            video_chain(&fx, &geo, "t").0
+        };
+        let export = chain((1920, 1080), 1.0);
+        let preview = chain((480, 270), 0.25);
+        // The effects work on the source frame, before it is fitted.
+        assert_eq!(export[..2], preview[..2]);
+        assert!(export[0].contains("scale=iw/16:ih/16"));
+        assert!(preview.join(",").contains("scale=480:270"));
     }
 
     #[test]

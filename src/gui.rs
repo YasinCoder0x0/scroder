@@ -45,6 +45,9 @@ const PANEL_TAB_H: f32 = 28.0;
 const HEADER_H: f32 = 38.0;
 /// Height shared by buttons, inputs and dropdowns that sit side by side.
 pub(crate) const CONTROL_H: f32 = 28.0;
+/// Time the main window gets to leave the screen before a recording starts,
+/// so that the video does not open on it.
+const HIDE_BEFORE_RECORDING: Duration = Duration::from_millis(350);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TargetMode {
@@ -171,6 +174,10 @@ struct LiveCapture {
     /// Records the cursor, clicks and keys beside the video.
     tracker: Option<track::Tracker>,
     countdown: Option<(u8, Instant, RecordingOptions)>,
+    /// A recording that starts once the main window has left the screen.
+    launch: Option<(Instant, RecordingOptions)>,
+    /// The main window is to be minimized on the next tick.
+    hide_root: bool,
     starting_rx: Option<Receiver<Result<(ActiveRecording, Option<track::Tracker>), String>>>,
     stopping_rx: Option<Receiver<Result<PathBuf, String>>>,
     restarting_rx: Option<Receiver<()>>,
@@ -185,6 +192,8 @@ struct LiveCapture {
     audio_mic: bool,
     portal_mode: bool,
     minimize_on_record: bool,
+    /// F9, F10 and F11 are global shortcuts (see `track::TrackSpec`).
+    own_shortcuts: bool,
     root_minimized: bool,
     bar_excluded: bool,
     /// The card has its own taskbar button (Windows).
@@ -207,6 +216,8 @@ impl Default for LiveCapture {
             recording: None,
             tracker: None,
             countdown: None,
+            launch: None,
+            hide_root: false,
             starting_rx: None,
             stopping_rx: None,
             restarting_rx: None,
@@ -221,6 +232,7 @@ impl Default for LiveCapture {
             audio_mic: false,
             portal_mode: false,
             minimize_on_record: true,
+            own_shortcuts: false,
             root_minimized: false,
             bar_excluded: false,
             bar_grouped: false,
@@ -237,6 +249,7 @@ impl Default for LiveCapture {
 impl LiveCapture {
     fn is_busy(&self) -> bool {
         self.recording.is_some()
+            || self.launch.is_some()
             || self.starting_rx.is_some()
             || self.stopping_rx.is_some()
             || self.restarting_rx.is_some()
@@ -246,9 +259,18 @@ impl LiveCapture {
     fn is_active_session(&self) -> bool {
         self.recording.is_some()
             || self.countdown.is_some()
+            || self.launch.is_some()
             || self.starting_rx.is_some()
             || self.stopping_rx.is_some()
             || self.restarting_rx.is_some()
+    }
+
+    /// Whether the main window leaves the screen while `target` is recorded.
+    /// Scroder stays open when it records its own window, and on Wayland the
+    /// screen-sharing dialog decides what is recorded.
+    fn hides_root_for(&self, target: &CaptureTarget) -> bool {
+        let records_self = matches!(target, CaptureTarget::Window(w) if is_scroder_window(w));
+        self.minimize_on_record && !self.portal_mode && !records_self
     }
 
     fn bar_should_show(&self) -> bool {
@@ -312,15 +334,33 @@ fn live_restart(live: &Arc<Mutex<LiveCapture>>) {
 }
 
 fn live_start_options(live: &Arc<Mutex<LiveCapture>>, options: RecordingOptions) {
+    let own_shortcuts = {
+        let mut l = live.lock();
+        if !l.root_minimized && l.hides_root_for(&options.target) {
+            // The main window leaves first; `live_tick` starts the recording
+            // once it is off the screen.
+            l.root_minimized = true;
+            l.hide_root = true;
+            l.launch = Some((Instant::now() + HIDE_BEFORE_RECORDING, options));
+            return;
+        }
+        l.own_shortcuts
+    };
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
         .name("scroder-start".to_string())
         .spawn(move || {
-            let spec = track::TrackSpec::for_options(&options);
+            let tracker = track::TrackSpec::for_options(&options).and_then(|spec| {
+                track::Tracker::start(track::TrackSpec {
+                    own_shortcuts,
+                    ..spec
+                })
+            });
             let result = backend::start(options)
                 .map(|recording| {
-                    let tracker =
-                        spec.and_then(|spec| track::Tracker::start(spec, recording.elapsed()));
+                    if let Some(tracker) = &tracker {
+                        tracker.align(recording.elapsed());
+                    }
                     (recording, tracker)
                 })
                 .map_err(|e| format!("{e:#}"));
@@ -376,7 +416,11 @@ fn live_toggle_pause(live: &Arc<Mutex<LiveCapture>>) {
 fn live_screenshot(live: &Arc<Mutex<LiveCapture>>, fallback_dir: Option<&str>) {
     let (target, region, dir) = {
         let l = live.lock();
-        if l.screenshot_rx.is_some() || l.starting_rx.is_some() || l.stopping_rx.is_some() {
+        if l.screenshot_rx.is_some()
+            || l.launch.is_some()
+            || l.starting_rx.is_some()
+            || l.stopping_rx.is_some()
+        {
             return;
         }
         let Some(spec) = &l.shot_spec else {
@@ -416,9 +460,18 @@ fn live_tick(live: &Arc<Mutex<LiveCapture>>, ctx: &egui::Context) {
     let mut stop_reason: Option<Option<String>> = None;
     let mut saved_for_history: Option<(PathBuf, String, f64)> = None;
     let mut restore_root = false;
+    let hide_root;
 
     {
         let mut l = live.lock();
+
+        hide_root = std::mem::take(&mut l.hide_root);
+        if l.launch
+            .as_ref()
+            .is_some_and(|(at, _)| Instant::now() >= *at)
+        {
+            start_opts = l.launch.take().map(|(_, options)| options);
+        }
 
         if let Some((secs_left, deadline, _)) = l.countdown.as_ref() {
             if Instant::now() >= *deadline {
@@ -443,12 +496,13 @@ fn live_tick(live: &Arc<Mutex<LiveCapture>>, ctx: &egui::Context) {
                     l.fps_frames = 0;
                     l.display_fps = 0.0;
                     l.bar_saved = None;
-                    // Scroder stays open when it records its own window.
-                    let records_self = l.active_ready.as_ref().is_some_and(|r| {
-                        matches!(&r.options.target, CaptureTarget::Window(w)
-                            if is_scroder_window(w))
-                    });
-                    if l.minimize_on_record && !l.portal_mode && !records_self {
+                    // Usually the main window left before the recording
+                    // started (see `live_start_options`).
+                    let hides = l
+                        .active_ready
+                        .as_ref()
+                        .is_some_and(|r| l.hides_root_for(&r.options.target));
+                    if hides && !l.root_minimized {
                         l.minimize_pending = Some(Instant::now());
                     }
                 }
@@ -587,6 +641,12 @@ fn live_tick(live: &Arc<Mutex<LiveCapture>>, ctx: &egui::Context) {
 
     if let Some(opts) = start_opts {
         live_start_options(live, opts);
+    }
+    if hide_root || std::mem::take(&mut live.lock().hide_root) {
+        ctx.send_viewport_cmd_to(
+            egui::ViewportId::ROOT,
+            egui::ViewportCommand::Minimized(true),
+        );
     }
     if let Some(reason) = stop_reason {
         if let Some(msg) = reason {
@@ -1204,6 +1264,7 @@ impl App {
         l.audio_mic = self.microphone;
         l.portal_mode = self.caps.portal_source;
         l.minimize_on_record = self.minimize_on_record;
+        l.own_shortcuts = self.hotkeys_active();
         l.bar_saved = None;
         l.root_minimized = false;
         l.quit_after_stop = false;
@@ -1728,6 +1789,7 @@ impl App {
                 l.audio_mic = self.microphone;
                 l.portal_mode = self.caps.portal_source;
                 l.minimize_on_record = self.minimize_on_record;
+                l.own_shortcuts = self.hotkeys_active();
                 let ready = ReadyCard {
                     source,
                     fps: self.fps,
@@ -1947,6 +2009,9 @@ impl App {
     fn source_summary(&self) -> String {
         if self.mode == TargetMode::Window && self.capture_needs_picker() {
             return "Window · chosen when you start".into();
+        }
+        if self.region_active() {
+            return "Area · chosen when you start".into();
         }
         match self.current_target() {
             Some(target) => target.label(),
@@ -2930,7 +2995,7 @@ impl App {
                     l.countdown.as_ref().map(|(s, _, _)| *s),
                     l.restarting_rx.is_some(),
                     l.stopping_rx.is_some(),
-                    l.starting_rx.is_some(),
+                    l.starting_rx.is_some() || l.launch.is_some(),
                     l.portal_mode,
                     l.audio_sys,
                     l.audio_mic,

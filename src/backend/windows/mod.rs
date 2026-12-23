@@ -249,6 +249,13 @@ pub fn is_own_window(id: u64) -> bool {
         .is_ok_and(|pid| pid == std::process::id())
 }
 
+/// Pictures of `windows` taken before the window chooser covers the screen.
+/// None here: Windows Graphics Capture gives each window's own picture, so
+/// the chooser grabs them itself.
+pub fn window_previews(windows: &[WindowSource]) -> Vec<Option<PreviewFrame>> {
+    windows.iter().map(|_| None).collect()
+}
+
 /// The window's own icon, as its title bar and the taskbar show it.
 pub fn window_icon(id: u64) -> Option<PreviewFrame> {
     use windows::Win32::Foundation::{LPARAM, WPARAM};

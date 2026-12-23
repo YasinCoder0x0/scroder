@@ -273,7 +273,11 @@ impl Editor {
                                 );
                             })
                             .response;
-                        if response.clicked() {
+                        // The drag source senses drags only: clicks need a
+                        // widget of their own on top of it.
+                        let click =
+                            ui.interact(response.rect, row_id.with("click"), Sense::click());
+                        if click.clicked() {
                             apply = Some(item);
                         }
                     }

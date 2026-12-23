@@ -36,7 +36,8 @@ pub fn probe(path: &Path) -> Result<MediaInfo> {
             "-v",
             "error",
             "-show_entries",
-            "stream=codec_type,width,height,avg_frame_rate,r_frame_rate:format=duration",
+            "stream=codec_type,width,height,avg_frame_rate,r_frame_rate\
+             :stream_side_data=rotation:stream_tags=rotate:format=duration",
             "-of",
             "json",
         ])
@@ -86,15 +87,38 @@ pub fn probe(path: &Path) -> Result<MediaInfo> {
             .filter(|f| *f > 1.0 && *f < 500.0)
             .unwrap_or(30.0)
     };
+    let (width, height) = shown_size(video);
     Ok(MediaInfo {
         duration,
-        width: video["width"].as_u64().unwrap_or(0) as u32,
-        height: video["height"].as_u64().unwrap_or(0) as u32,
+        width,
+        height,
         fps,
         has_audio,
         is_image: image,
         has_video,
     })
+}
+
+/// The size a video stream is shown at. Phones save the picture as the
+/// camera took it, with how far to turn it for showing, and FFmpeg turns it
+/// when decoding: turned a quarter, the picture is as wide as the file's is
+/// tall.
+fn shown_size(video: &serde_json::Value) -> (u32, u32) {
+    let width = video["width"].as_u64().unwrap_or(0) as u32;
+    let height = video["height"].as_u64().unwrap_or(0) as u32;
+    let rotation = video["side_data_list"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|data| data["rotation"].as_f64())
+        // Older FFmpeg gives it as a tag.
+        .or_else(|| video["tags"]["rotate"].as_str()?.parse().ok())
+        .unwrap_or(0.0);
+    if (rotation.rem_euclid(180.0) - 90.0).abs() < 1.0 {
+        (height, width)
+    } else {
+        (width, height)
+    }
 }
 
 /// Duration in seconds of any media file FFmpeg can read (audio-only
@@ -263,4 +287,37 @@ pub fn frame_at(path: &Path, time: f64, width: u32, height: u32) -> Result<Color
         [width as usize, height as usize],
         &out.stdout[..len],
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn turned_videos_have_the_size_they_are_shown_at() {
+        let size = |extra: serde_json::Value| {
+            let mut stream = json!({ "width": 1280, "height": 720 });
+            stream
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            shown_size(&stream)
+        };
+        assert_eq!(size(json!({})), (1280, 720));
+        assert_eq!(
+            size(json!({ "side_data_list": [{ "rotation": 90 }] })),
+            (720, 1280)
+        );
+        assert_eq!(
+            size(json!({ "side_data_list": [{ "rotation": -90 }] })),
+            (720, 1280)
+        );
+        assert_eq!(
+            size(json!({ "side_data_list": [{ "rotation": 180 }] })),
+            (1280, 720)
+        );
+        assert_eq!(size(json!({ "tags": { "rotate": "270" } })), (720, 1280));
+        assert_eq!(shown_size(&serde_json::Value::Null), (0, 0));
+    }
 }

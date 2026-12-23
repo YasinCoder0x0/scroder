@@ -425,11 +425,14 @@ pub fn list_windows() -> Vec<WindowSource> {
                 AtomEnum::WM_CLASS.into(),
                 AtomEnum::STRING.into(),
             );
-            let app = class
-                .split(|b| *b == 0)
-                .filter(|part| !part.is_empty())
-                .nth(1)
-                .map(|part| String::from_utf8_lossy(part).to_string())
+            // The instance name, then the class name; either can be empty
+            // (Scroder's own windows have no instance name).
+            let mut names = class.split(|b| *b == 0);
+            let instance = names.next().unwrap_or_default();
+            let app = [names.next().unwrap_or_default(), instance]
+                .into_iter()
+                .find(|name| !name.is_empty())
+                .map(|name| String::from_utf8_lossy(name).to_string())
                 .unwrap_or_default();
 
             let (_, _, width, height) = window_geometry(&conn, root, window)?;
@@ -454,6 +457,99 @@ fn root_size(conn: &RustConnection, root: Window) -> (u32, u32) {
         .and_then(|c| c.reply().ok())
         .map(|g| (g.width as u32, g.height as u32))
         .unwrap_or((0, 0))
+}
+
+/// Pictures of `windows` as they are now, `None` for those not on the screen.
+/// The window chooser takes them before it covers the screen: without a
+/// compositor X11 keeps no picture of a window apart from the screen's, so a
+/// window grabbed while the chooser is open shows the chooser.
+pub fn window_previews(windows: &[WindowSource]) -> Vec<Option<PreviewFrame>> {
+    use x11rb::protocol::xproto::{ImageFormat, ImageOrder};
+
+    let none = || windows.iter().map(|_| None).collect();
+    if is_wayland() || windows.is_empty() {
+        return none();
+    }
+    let Some((conn, root)) = connect() else {
+        return none();
+    };
+    let setup = conn.setup();
+    if setup.image_byte_order != ImageOrder::LSB_FIRST {
+        return none();
+    }
+    // Read as blue, green, red and a spare byte: the 24 and 32 bit TrueColor
+    // windows of every desktop on a little-endian machine.
+    let readable = |depth: u8| {
+        matches!(depth, 24 | 32)
+            && setup
+                .pixmap_formats
+                .iter()
+                .any(|f| f.depth == depth && f.bits_per_pixel == 32)
+    };
+    let root_depth = setup
+        .roots
+        .iter()
+        .find(|s| s.root == root)
+        .map(|s| s.root_depth)
+        .unwrap_or(0);
+    let (root_w, root_h) = root_size(&conn, root);
+    windows
+        .iter()
+        .map(|window| {
+            if window.minimized {
+                return None;
+            }
+            let id = window.id as Window;
+            let depth = conn.get_geometry(id).ok()?.reply().ok()?.depth;
+            let (x, y, w, h) = window_geometry(&conn, root, id)?;
+            let x0 = x.clamp(0, root_w as i32);
+            let y0 = y.clamp(0, root_h as i32);
+            let x1 = (x + w as i32).clamp(0, root_w as i32);
+            let y1 = (y + h as i32).clamp(0, root_h as i32);
+            let (width, height) = ((x1 - x0) as u32, (y1 - y0) as u32);
+            if width < 2 || height < 2 {
+                return None;
+            }
+            let read = |drawable: Window, depth: u8, left: i32, top: i32| {
+                if !readable(depth) {
+                    return None;
+                }
+                conn.get_image(
+                    ImageFormat::Z_PIXMAP,
+                    drawable,
+                    left as i16,
+                    top as i16,
+                    width as u16,
+                    height as u16,
+                    !0,
+                )
+                .ok()?
+                .reply()
+                .ok()
+            };
+            // The window's own picture, which a compositing window manager
+            // keeps whole where other windows cover it (Scroder's own,
+            // leaving the screen as the chooser opens); otherwise the part
+            // of the screen it is on.
+            let image =
+                read(id, depth, x0 - x, y0 - y).or_else(|| read(root, root_depth, x0, y0))?;
+            let mut rgba = image.data;
+            let len = width as usize * height as usize * 4;
+            if rgba.len() < len {
+                return None;
+            }
+            rgba.truncate(len);
+            for pixel in rgba.chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+                pixel[3] = 255;
+            }
+            Some(PreviewFrame {
+                width,
+                height,
+                rgba,
+            })
+        })
+        .collect()
 }
 
 /// Screen area covered by a window, clamped to the root window and made even.

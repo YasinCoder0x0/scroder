@@ -593,6 +593,8 @@ pub struct Editor {
     notice_since: Option<f64>,
     snapshot_setup_done: bool,
     last_autosave: Instant,
+    /// A hash of the project last written to the recovery file.
+    autosaved: Option<u64>,
     captions: captions::CaptionTrack,
     caption_list: Option<(u64, PathBuf)>,
     caption_job: Option<Receiver<(u64, std::io::Result<PathBuf>)>>,
@@ -666,6 +668,7 @@ impl Editor {
             notice_since: None,
             snapshot_setup_done: false,
             last_autosave: Instant::now(),
+            autosaved: None,
             captions: captions::CaptionTrack::default(),
             caption_list: None,
             caption_job: None,
@@ -884,14 +887,37 @@ impl Editor {
     }
 
     /// Writes unsaved edits to the recovery file every `AUTOSAVE_INTERVAL`.
-    fn autosave(&mut self) {
-        if !self.has_unsaved_edits() || self.last_autosave.elapsed() < AUTOSAVE_INTERVAL {
+    fn autosave(&mut self, ctx: &egui::Context) {
+        if !self.has_unsaved_edits() {
+            return;
+        }
+        let since = self.last_autosave.elapsed();
+        if since < AUTOSAVE_INTERVAL {
+            // A window left alone is not drawn again: come back for the save.
+            ctx.request_repaint_after(AUTOSAVE_INTERVAL - since);
             return;
         }
         self.last_autosave = Instant::now();
         let Some((file, meta)) = recovery_paths() else {
             return;
         };
+        let project = match serde_json::to_vec(&self.project_file()) {
+            Ok(project) => project,
+            Err(err) => {
+                self.notice = Some(format!("Autosave failed: {err}"));
+                return;
+            }
+        };
+        let hash = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            project.hash(&mut hasher);
+            hasher.finish()
+        };
+        // Nothing changed since the last one.
+        if self.autosaved == Some(hash) && file.is_file() {
+            return;
+        }
         let info = RecoveryInfo {
             original: self.project_path.clone(),
             saved_at: util::unix_now(),
@@ -900,14 +926,13 @@ impl Editor {
             if let Some(dir) = file.parent() {
                 std::fs::create_dir_all(dir)?;
             }
-            let project =
-                serde_json::to_vec(&self.project_file()).map_err(std::io::Error::other)?;
             write_atomically(&file, &project)?;
             let info = serde_json::to_vec(&info).map_err(std::io::Error::other)?;
             write_atomically(&meta, &info)
         };
-        if let Err(err) = write() {
-            self.notice = Some(format!("Autosave failed: {err}"));
+        match write() {
+            Ok(()) => self.autosaved = Some(hash),
+            Err(err) => self.notice = Some(format!("Autosave failed: {err}")),
         }
     }
 
@@ -1276,6 +1301,11 @@ impl Editor {
                     source.info = Some(info);
                     if std::mem::take(&mut source.add_when_ready) {
                         self.append_clip(index);
+                    }
+                    // Its clips were left out of the picture until now (an
+                    // opened project draws before its media is read).
+                    if self.clips.iter().any(|c| c.source == index) {
+                        self.frame_key = None;
                     }
                 }
                 Loaded::Info(index, Err(err)) => self.sources[index].error = Some(err),
@@ -2568,6 +2598,7 @@ impl Editor {
             return events;
         }
 
+        let format = self.sequence_format();
         self.handle_keys(&ctx);
         self.drive_playback(&ctx);
 
@@ -2584,8 +2615,35 @@ impl Editor {
 
         self.export_dialog(&ctx);
         self.recovery_dialog(&ctx);
-        self.autosave();
+        if self.sequence_format() != format {
+            self.sequence_format_changed();
+            ctx.request_repaint();
+        }
+        self.autosave(&ctx);
         events
+    }
+
+    /// The sequence's shape, framing, size and frame rate, which the
+    /// Program monitor, the Sequence tab, the export dialog and Simple mode
+    /// all offer and the project keeps.
+    fn sequence_format(&self) -> (AspectRatio, ScaleMode, Resolution, u32) {
+        (
+            self.aspect_ratio,
+            self.scale_mode,
+            self.resolution,
+            self.export_fps,
+        )
+    }
+
+    /// The picture is framed anew (playback goes on in the new frame), and
+    /// the project has changed.
+    fn sequence_format_changed(&mut self) {
+        self.frame_key = None;
+        self.dirty = true;
+        if self.playing.is_some() {
+            let t = self.playhead;
+            self.seek(t);
+        }
     }
 
     fn setup_view(&mut self, ui: &mut egui::Ui) {
@@ -3418,11 +3476,40 @@ impl Editor {
                 Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
                 Color32::WHITE,
             );
+        } else if source.info.as_ref().is_some_and(|i| !i.has_video) && !source.wave.is_empty() {
+            // Sound has no picture: its waveform stands in for one.
+            const STEP: f32 = 3.0;
+            let area = stage_rect.shrink2(vec2(12.0, 18.0));
+            let bars = (area.width() / STEP).floor().max(1.0) as usize;
+            let per_bar = source.wave.len() as f32 / bars as f32;
+            for bar in 0..bars {
+                let i0 = ((bar as f32 * per_bar) as usize).min(source.wave.len() - 1);
+                let i1 = (((bar + 1) as f32 * per_bar) as usize).clamp(i0 + 1, source.wave.len());
+                let peak = source.wave[i0..i1].iter().copied().fold(0.0f32, f32::max);
+                let h = (peak.min(1.0).powf(0.8) * area.height() / 2.0).max(1.0);
+                ui.painter().rect_filled(
+                    Rect::from_center_size(
+                        pos2(area.left() + bar as f32 * STEP + 1.0, area.center().y),
+                        vec2(2.0, h * 2.0),
+                    ),
+                    CornerRadius::ZERO,
+                    p.wave.gamma_multiply(0.85),
+                );
+            }
         } else {
+            // Sound has no picture, and a file that could not be read has
+            // none coming.
+            let note = if source.error.is_some() {
+                "No preview"
+            } else if source.info.as_ref().is_some_and(|i| !i.has_video) {
+                "Audio only"
+            } else {
+                "Loading preview…"
+            };
             ui.painter().text(
                 stage_rect.center(),
                 Align2::CENTER_CENTER,
-                "Loading preview…",
+                note,
                 FontId::proportional(11.5),
                 p.muted_dim,
             );
@@ -6678,7 +6765,7 @@ mod tests {
         ed.add_generated(Generated::Color([9, 9, 9]));
         ed.project_path = Some(PathBuf::from("/projects/demo.srproj"));
         ed.last_autosave = Instant::now() - AUTOSAVE_INTERVAL * 2;
-        ed.autosave();
+        ed.autosave(&ctx);
         let (file, meta) = recovery_paths().unwrap();
         assert!(file.is_file() && meta.is_file());
 

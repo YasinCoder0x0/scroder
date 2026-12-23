@@ -52,18 +52,36 @@ impl CaptionTrack {
         self.cues.sort_by(|a, b| a.start.total_cmp(&b.start));
     }
 
-    /// Identifies the rendered result for `size`.
+    /// Identifies the rendered result for `size`: the captions as they are
+    /// shown.
     pub fn key(&self, size: (u32, u32)) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         size.hash(&mut hasher);
         self.style.hash(&mut hasher);
-        for cue in &self.cues {
-            cue.start.to_bits().hash(&mut hasher);
-            cue.end.to_bits().hash(&mut hasher);
+        for (cue, start, end) in self.shown() {
+            start.to_bits().hash(&mut hasher);
+            end.to_bits().hash(&mut hasher);
             cue.text.hash(&mut hasher);
         }
         hasher.finish()
+    }
+
+    /// The captions as they are shown, one at a time: a cue that starts
+    /// before the one before it ends waits for it, and one hidden behind it
+    /// is left out. Returns each cue with the times it is shown between.
+    fn shown(&self) -> Vec<(&Caption, f64, f64)> {
+        let mut shown = Vec::new();
+        let mut cursor = 0.0f64;
+        for cue in &self.cues {
+            let start = cue.start.max(cursor);
+            if cue.end - start < 1e-3 || cue.text.trim().is_empty() {
+                continue;
+            }
+            shown.push((cue, start, cue.end));
+            cursor = cue.end;
+        }
+        shown
     }
 
     /// Draws every caption at `size` and writes the `ffconcat` list that
@@ -96,11 +114,7 @@ impl CaptionTrack {
                 duration.max(0.001)
             );
         };
-        for cue in &self.cues {
-            if cue.end <= cue.start || cue.text.trim().is_empty() {
-                continue;
-            }
-            let start = cue.start.max(cursor);
+        for (cue, start, end) in self.shown() {
             if start - cursor > 1e-3 {
                 entry(&mut text, &blank, start - cursor);
             }
@@ -110,8 +124,8 @@ impl CaptionTrack {
             })
             .render_to_file(size)?
             .0;
-            entry(&mut text, &image, cue.end - start);
-            cursor = cue.end;
+            entry(&mut text, &image, end - start);
+            cursor = end;
         }
         // A long blank tail keeps the stream alive to the end of any sequence.
         entry(&mut text, &blank, 86_400.0);
@@ -234,12 +248,28 @@ pub fn to_vtt(cues: &[Caption]) -> String {
 }
 
 impl Editor {
+    /// The folder the caption dialogs open in: the project's, or else the
+    /// projects or recordings folder.
+    fn captions_dir(&self) -> Option<PathBuf> {
+        let project = self
+            .project_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
+        project
+            .into_iter()
+            .chain([Self::projects_dir(), crate::util::recordings_dir()])
+            .find(|dir| dir.is_dir())
+    }
+
     pub(super) fn import_captions(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
+        let mut dialog = rfd::FileDialog::new()
             .set_title("Import captions")
-            .add_filter("Captions", &["srt", "vtt"])
-            .pick_file()
-        else {
+            .add_filter("Captions", &["srt", "vtt"]);
+        if let Some(dir) = self.captions_dir() {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(path) = dialog.pick_file() else {
             return;
         };
         match std::fs::read(&path) {
@@ -261,12 +291,14 @@ impl Editor {
 
     fn export_captions(&mut self, vtt: bool) {
         let ext = if vtt { "vtt" } else { "srt" };
-        let Some(mut path) = rfd::FileDialog::new()
+        let mut dialog = rfd::FileDialog::new()
             .set_title("Export captions")
             .add_filter(if vtt { "WebVTT" } else { "SubRip" }, &[ext])
-            .set_file_name(format!("{}.{ext}", self.project_name()))
-            .save_file()
-        else {
+            .set_file_name(format!("{}.{ext}", self.project_name()));
+        if let Some(dir) = self.captions_dir() {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(mut path) = dialog.save_file() else {
             return;
         };
         if path.extension().is_none() {
@@ -577,6 +609,38 @@ mod tests {
         assert_eq!(parse(&to_vtt(&cues)), cues);
         assert!(to_srt(&cues).starts_with("1\n00:00:01,000 --> 00:00:02,500\nHello world\n"));
         assert!(to_vtt(&cues).starts_with("WEBVTT\n\n00:00:01.000 --> 00:00:02.500\n"));
+    }
+
+    #[test]
+    fn a_cue_hidden_behind_another_does_not_delay_the_rest() {
+        let cue = |start, end, text: &str| Caption {
+            start,
+            end,
+            text: text.into(),
+        };
+        let track = CaptionTrack {
+            cues: vec![
+                cue(1.0, 2.5, "First"),
+                cue(1.25, 4.25, "Overlaps it"),
+                cue(3.0, 4.0, "Hidden"),
+                cue(5.0, 5.0, "Empty"),
+                cue(8.0, 9.0, "Later"),
+            ],
+            ..Default::default()
+        };
+        let shown: Vec<(&str, f64, f64)> = track
+            .shown()
+            .into_iter()
+            .map(|(cue, start, end)| (cue.text.as_str(), start, end))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("First", 1.0, 2.5),
+                ("Overlaps it", 2.5, 4.25),
+                ("Later", 8.0, 9.0)
+            ]
+        );
     }
 
     /// Burns captions into frames with FFmpeg and checks where they show.

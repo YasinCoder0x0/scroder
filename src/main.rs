@@ -383,9 +383,11 @@ fn run_headless(args: &Args) -> Result<()> {
         options.output.display()
     );
 
-    let spec = track::TrackSpec::for_options(&options);
+    let tracker = track::TrackSpec::for_options(&options).and_then(track::Tracker::start);
     let recording = backend::start(options)?;
-    let tracker = spec.and_then(|spec| track::Tracker::start(spec, recording.elapsed()));
+    if let Some(tracker) = &tracker {
+        tracker.align(recording.elapsed());
+    }
     if args.seconds > 0 {
         println!(
             "Recording started. Stopping automatically in {}s...",
@@ -395,7 +397,6 @@ fn run_headless(args: &Args) -> Result<()> {
         println!("Recording started. Press Enter to stop...");
     }
 
-    let start = Instant::now();
     let mut last_report = Instant::now();
 
     // Spawn a thread to wait for Enter key if seconds == 0
@@ -421,7 +422,7 @@ fn run_headless(args: &Args) -> Result<()> {
             break;
         }
 
-        if args.seconds > 0 && start.elapsed() >= Duration::from_secs(args.seconds) {
+        if args.seconds > 0 && recording.elapsed() >= Duration::from_secs(args.seconds) {
             break;
         }
 

@@ -12,7 +12,7 @@
 //! Command key) and keys such as Enter, Tab, Esc and the arrows are named.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -191,6 +191,44 @@ impl EventLog {
         self.moves.is_empty() && self.clicks.is_empty()
     }
 
+    /// Counts the times from `start` seconds into the log, for a log that
+    /// began before the video. What happened before the video's first frame
+    /// is left out, except where the cursor was, its shape and the program
+    /// in front, which hold from the first frame.
+    fn start_at(&mut self, start: f32) {
+        for m in &mut self.moves {
+            m[0] -= start;
+        }
+        for s in &mut self.shapes {
+            s.0 -= start;
+        }
+        for a in &mut self.apps {
+            a.0 -= start;
+        }
+        for c in &mut self.clicks {
+            c.t -= start;
+            c.up -= start;
+        }
+        for k in &mut self.keys {
+            k.t -= start;
+        }
+        for t in &mut self.typing {
+            *t -= start;
+        }
+        self.clicks.retain(|c| c.t >= 0.0);
+        self.keys.retain(|k| k.t >= 0.0);
+        self.typing.retain(|t| *t >= 0.0);
+        if hold_from_start(&mut self.moves, |m| m[0]) {
+            self.moves[0][0] = 0.0;
+        }
+        if hold_from_start(&mut self.shapes, |s| s.0) {
+            self.shapes[0].0 = 0.0;
+        }
+        if hold_from_start(&mut self.apps, |a| a.0) {
+            self.apps[0].0 = 0.0;
+        }
+    }
+
     /// The cursor position at `t`, between the samples around it.
     pub fn cursor_at(&self, t: f64) -> Option<(f32, f32)> {
         let t = t as f32;
@@ -245,6 +283,9 @@ pub struct TrackSpec {
     pub draw_cursor: bool,
     /// Physical pixels per point of the recorded display.
     pub screen_scale: f32,
+    /// F9, F10 and F11 are Scroder's global shortcuts (record, pause,
+    /// screenshot), so pressing them is not part of what is recorded.
+    pub own_shortcuts: bool,
 }
 
 impl TrackSpec {
@@ -274,24 +315,32 @@ impl TrackSpec {
             cursor_in_video: options.capture_cursor,
             draw_cursor: options.cursor_editable,
             screen_scale: scale.max(0.5),
+            own_shortcuts: false,
         })
     }
 }
 
 /// Records the input while a recording runs.
 pub struct Tracker {
+    started: Instant,
+    /// Seconds of tracking before the recording's first frame, as `f32`
+    /// bits; NaN until [`Tracker::align`].
+    lead: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     handle: Option<JoinHandle<EventLog>>,
 }
 
 impl Tracker {
-    /// Starts tracking `elapsed` into the recording, or `None` where the
-    /// input can't be read (Wayland).
-    pub fn start(spec: TrackSpec, elapsed: Duration) -> Option<Tracker> {
+    /// Starts tracking, or `None` where the input can't be read (Wayland).
+    /// It starts before the recording does, so that nothing at the start of
+    /// the video is missed: call [`Tracker::align`] once it has started.
+    pub fn start(spec: TrackSpec) -> Option<Tracker> {
+        let started = Instant::now();
+        let lead = Arc::new(AtomicU32::new(f32::NAN.to_bits()));
         let stop = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
-        let (stop_flag, pause_flag) = (stop.clone(), paused.clone());
+        let (lead_bits, stop_flag, pause_flag) = (lead.clone(), stop.clone(), paused.clone());
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let handle = std::thread::Builder::new()
             .name("scroder-track".into())
@@ -299,10 +348,15 @@ impl Tracker {
                 // The poller holds handles that stay on this thread.
                 let poller = InputPoller::new();
                 let _ = ready_tx.send(poller.is_some());
-                match poller {
-                    Some(poller) => run(poller, spec, elapsed, &stop_flag, &pause_flag),
-                    None => EventLog::default(),
+                let Some(poller) = poller else {
+                    return EventLog::default();
+                };
+                let mut log = run(poller, spec, started, &stop_flag, &pause_flag);
+                let lead = f32::from_bits(lead_bits.load(Ordering::SeqCst));
+                if lead.is_finite() {
+                    log.start_at(lead);
                 }
+                log
             })
             .ok()?;
         if !ready_rx.recv().unwrap_or(false) {
@@ -310,10 +364,20 @@ impl Tracker {
             return None;
         }
         Some(Tracker {
+            started,
+            lead,
             stop,
             paused,
             handle: Some(handle),
         })
+    }
+
+    /// The recording has started and its clock reads `elapsed`: the log's
+    /// times are counted on that clock. Called before the recording can be
+    /// paused.
+    pub fn align(&self, elapsed: Duration) {
+        let lead = self.started.elapsed().as_secs_f32() - elapsed.as_secs_f32();
+        self.lead.store(lead.to_bits(), Ordering::SeqCst);
     }
 
     pub fn set_paused(&self, paused: bool) {
@@ -345,10 +409,22 @@ impl Drop for Tracker {
     }
 }
 
+/// Drops what came before time 0 in `items`, in time order, but the last of
+/// it, which the caller moves to time 0. Returns whether there was one.
+fn hold_from_start<T>(items: &mut Vec<T>, time: impl Fn(&T) -> f32) -> bool {
+    let before = items.iter().take_while(|item| time(item) < 0.0).count();
+    if before == 0 {
+        return false;
+    }
+    items.drain(..before - 1);
+    true
+}
+
+/// Polls the input from `started` until `stop`, in seconds from then.
 fn run(
     mut poller: InputPoller,
     spec: TrackSpec,
-    elapsed: Duration,
+    started: Instant,
     stop: &AtomicBool,
     paused: &AtomicBool,
 ) -> EventLog {
@@ -361,8 +437,8 @@ fn run(
         ..EventLog::default()
     };
     let mut area = spec.display;
-    let mut recorded = elapsed;
-    let mut last_tick = Instant::now();
+    let mut recorded = Duration::ZERO;
+    let mut last_tick = started;
     let mut last_slow: Option<Instant> = None;
     let mut last_pos: Option<(f32, f32)> = None;
     let mut last_kind: Option<CursorKind> = None;
@@ -482,6 +558,9 @@ fn run(
                 log.typing.push(t);
                 continue;
             }
+            if spec.own_shortcuts && mods.is_empty() && matches!(key, KeyId::Function(9..=11)) {
+                continue;
+            }
             let join = if cfg!(target_os = "macos") { "" } else { "+" };
             let mut label: Vec<String> = mods.iter().map(|m| m.label()).collect();
             label.push(key.label());
@@ -513,6 +592,50 @@ mod tests {
         assert_eq!(log.cursor_at(2.0), Some((100.0, 50.0)));
         let (x, _) = log.cursor_at(0.992).unwrap();
         assert!(x > 0.0 && x < 100.0);
+    }
+
+    #[test]
+    fn a_log_started_early_counts_from_the_first_frame() {
+        let mut log = EventLog {
+            moves: vec![[0.1, 1.0, 1.0], [0.4, 2.0, 2.0], [1.5, 3.0, 3.0]],
+            shapes: vec![(0.1, CursorKind::Arrow), (1.0, CursorKind::Text)],
+            clicks: vec![
+                Click {
+                    t: 0.2,
+                    x: 1.0,
+                    y: 1.0,
+                    button: 0,
+                    up: 0.3,
+                },
+                Click {
+                    t: 0.9,
+                    x: 2.0,
+                    y: 2.0,
+                    button: 0,
+                    up: 1.2,
+                },
+            ],
+            keys: vec![KeyPress {
+                t: 0.3,
+                label: "Ctrl+S".into(),
+            }],
+            typing: vec![0.2, 0.8],
+            apps: vec![(0.1, "Code".into()), (0.7, "Firefox".into())],
+            ..EventLog::default()
+        };
+        log.start_at(0.5);
+        assert_eq!(log.moves, vec![[0.0, 2.0, 2.0], [1.0, 3.0, 3.0]]);
+        assert_eq!(
+            log.shapes,
+            vec![(0.0, CursorKind::Arrow), (0.5, CursorKind::Text)]
+        );
+        assert_eq!(log.clicks.len(), 1);
+        assert!((log.clicks[0].t - 0.4).abs() < 1e-6 && (log.clicks[0].up - 0.7).abs() < 1e-6);
+        assert!(log.keys.is_empty());
+        assert_eq!(log.typing.len(), 1);
+        assert_eq!(log.apps.len(), 2);
+        assert_eq!(log.apps[0], (0.0, "Code".into()));
+        assert!((log.apps[1].0 - 0.2).abs() < 1e-6);
     }
 
     #[test]

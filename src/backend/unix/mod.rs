@@ -74,6 +74,22 @@ pub fn window_icon(_id: u64) -> Option<crate::media::PreviewFrame> {
     None
 }
 
+/// Pictures of `windows` taken before the window chooser covers the screen,
+/// where a window's picture comes from the screen (X11). `None` for a window
+/// the chooser grabs itself.
+pub fn window_previews(
+    windows: &[crate::media::WindowSource],
+) -> Vec<Option<crate::media::PreviewFrame>> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::window_previews(windows)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        windows.iter().map(|_| None).collect()
+    }
+}
+
 pub fn has_saved_portal_source(window: bool) -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -882,6 +898,10 @@ pub fn start(options: RecordingOptions) -> Result<ActiveRecording> {
         .with_context(|| format!("failed to create {}", work_dir.display()))?;
 
     let first = work_dir.join("part000.mkv");
+    // The video starts when ffmpeg does, so the clock starts with it, not
+    // after the check below: the cursor and keys recorded beside the video
+    // are timed by this clock.
+    let clock = PauseClock::new();
     let (mut segment, frames) = match Segment::spawn(&plan, first.clone(), source.session.as_ref())
     {
         Ok(started) => started,
@@ -911,7 +931,7 @@ pub fn start(options: RecordingOptions) -> Result<ActiveRecording> {
         session: source.session,
         work_dir,
         output: options.output,
-        clock: PauseClock::new(),
+        clock,
         state: Mutex::new(State {
             current: Some(segment),
             segment_paths: vec![first],

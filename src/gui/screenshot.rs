@@ -27,6 +27,9 @@ use crate::{SCREENSHOT_APP_ID, SCREENSHOT_WINDOW_TITLE};
 const WINDOW_SIZE: Vec2 = vec2(420.0, 560.0);
 /// Time for the minimized main window to leave the screen.
 const HIDE_DELAY: Duration = Duration::from_millis(400);
+/// Time for the main window to come back after a capture before this window
+/// is raised above it.
+const RAISE_DELAY: Duration = Duration::from_millis(250);
 
 pub(super) fn viewport_id() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("scroder-screenshot")
@@ -53,6 +56,9 @@ pub(super) struct ShotWindow {
     restore_root: bool,
     /// This window was hidden for the capture.
     hidden: bool,
+    /// Where the window was before it hid: shown again, the window manager
+    /// would place it anew.
+    hidden_at: Option<egui::Pos2>,
     /// The last screenshot and its picture.
     last: Option<PathBuf>,
     thumb: Option<(PathBuf, egui::TextureHandle, [usize; 2])>,
@@ -61,7 +67,8 @@ pub(super) struct ShotWindow {
     excluded: bool,
     grouped: bool,
     styled: bool,
-    focus: bool,
+    /// Bring the window to the front at this time.
+    focus: Option<Instant>,
 }
 
 impl ShotWindow {
@@ -73,6 +80,7 @@ impl ShotWindow {
             phase: ShotPhase::Idle,
             restore_root: false,
             hidden: false,
+            hidden_at: None,
             last: None,
             thumb: None,
             copy_pending: false,
@@ -80,7 +88,7 @@ impl ShotWindow {
             excluded: false,
             grouped: false,
             styled: false,
-            focus: false,
+            focus: None,
         }
     }
 
@@ -98,7 +106,7 @@ impl App {
             shot.styled = false;
         }
         shot.open = true;
-        shot.focus = true;
+        shot.focus = Some(Instant::now());
     }
 
     /// Starts a screenshot from the screenshot window (or F11): hides
@@ -129,6 +137,8 @@ impl App {
         // On Windows the window is left out of captures and stays to count
         // down; elsewhere it would show in the picture.
         if self.shot.open && !cfg!(windows) {
+            self.shot.hidden_at =
+                ctx.input_for(viewport_id(), |i| i.viewport().outer_rect.map(|r| r.min));
             ctx.send_viewport_cmd_to(viewport_id(), egui::ViewportCommand::Visible(false));
             self.shot.hidden = true;
         }
@@ -205,6 +215,7 @@ impl App {
     /// Brings the windows back after a capture, with its result.
     pub(super) fn finish_screenshot(&mut self, ctx: &egui::Context, saved: Option<PathBuf>) {
         self.shot.phase = ShotPhase::Idle;
+        let root_back = self.shot.restore_root;
         if self.shot.restore_root {
             self.shot.restore_root = false;
             ctx.send_viewport_cmd_to(
@@ -218,11 +229,25 @@ impl App {
             self.open_screenshot_window();
         }
         if self.shot.open {
-            if self.shot.hidden {
-                self.shot.hidden = false;
+            let hidden = std::mem::take(&mut self.shot.hidden);
+            if hidden {
                 ctx.send_viewport_cmd_to(viewport_id(), egui::ViewportCommand::Visible(true));
+                if let Some(pos) = self.shot.hidden_at.take() {
+                    ctx.send_viewport_cmd_to(
+                        viewport_id(),
+                        egui::ViewportCommand::OuterPosition(pos),
+                    );
+                }
             }
-            self.shot.focus = true;
+            // The main window coming back is raised by the window manager, so
+            // this window, with the result, waits for it; a window still on
+            // its way back to the screen cannot take the focus either.
+            let wait = if root_back || hidden {
+                RAISE_DELAY
+            } else {
+                Duration::ZERO
+            };
+            self.shot.focus = Some(Instant::now() + wait);
         }
         ctx.request_repaint();
     }
@@ -262,9 +287,15 @@ impl App {
                 backend::style_title_bar(SCREENSHOT_WINDOW_TITLE, [c.r(), c.g(), c.b()]);
                 self.shot.styled = true;
             }
-            if std::mem::take(&mut self.shot.focus) {
-                sctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                sctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            if let Some(at) = self.shot.focus {
+                let now = Instant::now();
+                if now >= at {
+                    self.shot.focus = None;
+                    sctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    sctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                } else {
+                    sctx.request_repaint_after(at - now);
+                }
             }
             if sctx.input(|i| i.viewport().close_requested()) {
                 self.shot.open = false;

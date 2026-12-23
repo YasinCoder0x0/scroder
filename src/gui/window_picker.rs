@@ -54,6 +54,9 @@ pub(super) struct WindowPicker {
     monitor: DisplaySource,
     windows: Vec<WindowSource>,
     thumbs: Vec<Thumb>,
+    /// Pictures taken before the chooser opened (see
+    /// `backend::window_previews`), used for the tiles in place of grabs.
+    previews: Vec<Option<PreviewFrame>>,
     icons: Vec<Option<TextureHandle>>,
     rx: Option<Receiver<Loaded>>,
     started: bool,
@@ -82,11 +85,15 @@ impl WindowPicker {
             .map(|w| if w.minimized { Thumb::None } else { Thumb::Loading })
             .collect();
         let icons = windows.iter().map(|_| None).collect();
+        // Before the chooser covers the screen, which is where a window's
+        // picture comes from on X11.
+        let previews = backend::window_previews(&windows);
         Self {
             viewport_id: egui::ViewportId::from_hash_of("scroder-window-picker"),
             monitor,
             windows,
             thumbs,
+            previews,
             icons,
             rx: None,
             started: false,
@@ -102,11 +109,12 @@ impl WindowPicker {
     /// Takes the pictures for the tiles one after another, off the UI thread.
     fn start_thumbnails(&mut self, ctx: &egui::Context) {
         self.started = true;
-        let jobs: Vec<(usize, WindowSource)> = self
+        let mut previews = std::mem::take(&mut self.previews).into_iter();
+        let jobs: Vec<(usize, WindowSource, Option<PreviewFrame>)> = self
             .windows
             .iter()
             .enumerate()
-            .map(|(i, w)| (i, w.clone()))
+            .map(|(i, w)| (i, w.clone(), previews.next().flatten()))
             .collect();
         if jobs.is_empty() {
             return;
@@ -117,7 +125,7 @@ impl WindowPicker {
         std::thread::Builder::new()
             .name("scroder-window-thumbs".into())
             .spawn(move || {
-                for (i, window) in &jobs {
+                for (i, window, _) in &jobs {
                     if let Some(icon) = backend::window_icon(window.id) {
                         if tx.send(Loaded::Icon(*i, icon)).is_err() {
                             return;
@@ -127,18 +135,21 @@ impl WindowPicker {
                 wake.request_repaint_of(viewport);
                 // Each picture takes a second or two to arrive, so several
                 // are taken at once rather than leaving the last tiles empty.
-                let open: Vec<(usize, WindowSource)> =
-                    jobs.into_iter().filter(|(_, w)| !w.minimized).collect();
+                let open: Vec<(usize, WindowSource, Option<PreviewFrame>)> =
+                    jobs.into_iter().filter(|(_, w, _)| !w.minimized).collect();
                 for batch in open.chunks(PARALLEL_GRABS) {
                     std::thread::scope(|scope| {
-                        for (i, window) in batch {
+                        for (i, window, preview) in batch {
                             let tx = tx.clone();
                             let wake = &wake;
                             scope.spawn(move || {
-                                let frame = backend::grab(&CaptureTarget::Window(window.clone()))
-                                    .ok()
-                                    .filter(|f| f.width > 0 && f.height > 0)
-                                    .map(|f| super::downscale(&f, THUMB_PIXELS));
+                                let frame = match preview {
+                                    Some(frame) => Some(super::downscale(frame, THUMB_PIXELS)),
+                                    None => backend::grab(&CaptureTarget::Window(window.clone()))
+                                        .ok()
+                                        .filter(|f| f.width > 0 && f.height > 0)
+                                        .map(|f| super::downscale(&f, THUMB_PIXELS)),
+                                };
                                 if tx.send(Loaded::Thumb(*i, frame)).is_ok() {
                                     wake.request_repaint_of(viewport);
                                 }
@@ -481,7 +492,10 @@ impl WindowPicker {
         }
         let text_left = rect.left() + 6.0 + if has_icon { icon_size + 8.0 } else { 0.0 };
         let width = rect.right() - 6.0 - text_left;
-        let app = if window.app.is_empty() {
+        // Scroder's own windows carry its app id ("scroder") as their class.
+        let app = if super::is_scroder_window(window) {
+            crate::APP_NAME.to_string()
+        } else if window.app.is_empty() {
             window.title.clone()
         } else {
             window.app.clone()
