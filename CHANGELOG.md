@@ -6,6 +6,15 @@ All notable changes to Scroder are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-23
+
+### Fixed
+
+- Recordings did not start on Linux and macOS: the FFmpeg included in the
+  packages refused an option Scroder gave it, with "Option thread_queue_size
+  … cannot be applied to input url". Builds using an older FFmpeg installed
+  on the system were not affected.
+
 ## [0.2.2] - 2026-12-23
 
 ### Added
@@ -257,7 +266,8 @@ The first release.
 - Windows installer and portable zip, a universal macOS disk image, and Linux
   `.deb`, `.rpm`, AppImage and tarball. Every package includes FFmpeg.
 
-[Unreleased]: https://github.com/YasinCoder0x0/scroder/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/YasinCoder0x0/scroder/compare/v0.2.3...HEAD
+[0.2.3]: https://github.com/YasinCoder0x0/scroder/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/YasinCoder0x0/scroder/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/YasinCoder0x0/scroder/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/YasinCoder0x0/scroder/compare/v0.1.0...v0.2.0
