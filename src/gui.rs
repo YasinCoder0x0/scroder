@@ -2318,7 +2318,7 @@ impl App {
                                                     Icon::Film
                                                 },
                                                 if screenshot {
-                                                    p.success_text
+                                                    p.accent
                                                 } else {
                                                     p.accent_hi
                                                 },

@@ -1787,12 +1787,8 @@ impl Editor {
             f(&mut ed.clips[index]);
             let delta = ed.clips[index].len() - old_len;
             if delta.abs() > 1e-6 {
-                let (v, a, id) = (
-                    ed.clips[index].v_track,
-                    ed.clips[index].a_track,
-                    ed.clips[index].id,
-                );
-                ed.ripple_tracks(v, a, old_end - 1e-6, delta, Some(id));
+                let changed = ed.clips[index].clone();
+                ed.ripple_tracks(&changed, old_end - 1e-6, delta, Some(changed.id));
             }
             ed.after_edit();
         };
@@ -1824,16 +1820,12 @@ impl Editor {
         }
     }
 
-    /// Moves clips that start at or after `from` on video track `v_track`
-    /// or audio track `a_track` by `delta` seconds.
-    fn ripple_tracks(
-        &mut self,
-        v_track: usize,
-        a_track: usize,
-        from: f64,
-        delta: f64,
-        except: Option<u64>,
-    ) {
+    /// Moves clips that start at or after `from` on the tracks of `of` by
+    /// `delta` seconds: its video track if it has a picture, its audio track
+    /// if it has sound.
+    fn ripple_tracks(&mut self, of: &Clip, from: f64, delta: f64, except: Option<u64>) {
+        let v_track = self.clip_has_video(of).then_some(of.v_track);
+        let a_track = self.clip_has_audio(of).then_some(of.a_track);
         let parts: Vec<(bool, bool)> = self
             .clips
             .iter()
@@ -1843,7 +1835,8 @@ impl Editor {
             if Some(clip.id) == except || clip.timeline_start < from {
                 continue;
             }
-            if (video && clip.v_track == v_track) || (audio && clip.a_track == a_track) {
+            if (video && Some(clip.v_track) == v_track) || (audio && Some(clip.a_track) == a_track)
+            {
                 clip.timeline_start = (clip.timeline_start + delta).max(0.0);
             }
         }
@@ -1865,13 +1858,7 @@ impl Editor {
         }
         self.push_undo();
         self.clips.remove(index);
-        self.ripple_tracks(
-            clip.v_track,
-            clip.a_track,
-            clip.timeline_end() - 1e-6,
-            -clip.len(),
-            None,
-        );
+        self.ripple_tracks(&clip, clip.timeline_end() - 1e-6, -clip.len(), None);
         self.selected = self
             .clips
             .iter()
@@ -2282,7 +2269,8 @@ impl Editor {
                     } => Some(Input::Key(*key)),
                     egui::Event::Copy => Some(Input::Copy),
                     egui::Event::Cut => Some(Input::Cut),
-                    egui::Event::Paste(_) => Some(Input::Paste),
+                    // Ctrl+V comes as an image when the clipboard holds one.
+                    egui::Event::Paste(_) | egui::Event::PasteImage(_) => Some(Input::Paste),
                     _ => None,
                 })
                 .collect();
@@ -2416,6 +2404,10 @@ impl Editor {
     fn copy_selected(&mut self) {
         if let Some(index) = self.selected.and_then(|id| self.index_of(id)) {
             self.clipboard = Some(self.clips[index].clone());
+            // Ctrl+V reaches the editor only when the system clipboard holds
+            // something, so the clip's name goes there too.
+            let name = self.sources[self.clips[index].source].name.clone();
+            self.ctx.copy_text(name);
         }
     }
 
@@ -2481,25 +2473,13 @@ impl Editor {
             for anim in self.clips[index].vfx.anims_mut() {
                 anim.shift_keys(removed as f32);
             }
-            self.ripple_tracks(
-                clip.v_track,
-                clip.a_track,
-                clip.timeline_start + 1e-6,
-                -removed,
-                None,
-            );
+            self.ripple_tracks(&clip, clip.timeline_start + 1e-6, -removed, None);
             self.clips[index].timeline_start = clip.timeline_start;
             self.playhead = clip.timeline_start;
         } else {
             let removed = clip.timeline_end() - t;
             self.clips[index].end = source_t;
-            self.ripple_tracks(
-                clip.v_track,
-                clip.a_track,
-                clip.timeline_end() - 1e-6,
-                -removed,
-                None,
-            );
+            self.ripple_tracks(&clip, clip.timeline_end() - 1e-6, -removed, None);
             self.playhead = t;
         }
         self.after_edit();
@@ -4469,6 +4449,9 @@ impl Editor {
 
         // Clips
         let pointer = ui.input(|i| i.pointer.interact_pos());
+        // A drag starts once the pointer has moved a little: it holds on
+        // where the button went down, so the clip stays under the pointer.
+        let grab = ui.input(|i| i.pointer.press_origin()).or(pointer);
         let hover_pos = ui.input(|i| i.pointer.hover_pos());
         let razor = self.tool == TimelineTool::Razor;
         let mut clicked_clip = None;
@@ -4581,7 +4564,7 @@ impl Editor {
                                 orig_timeline_start: clip.timeline_start,
                                 start: clip.start,
                                 end: clip.end,
-                                grab_t: pointer.map(|pt| to_t(pt.x)).unwrap_or(0.0),
+                                grab_t: grab.map(|pt| to_t(pt.x)).unwrap_or(0.0),
                             });
                         }
                     }
@@ -4593,7 +4576,7 @@ impl Editor {
                     if v_resp.as_ref().is_some_and(|r| r.drag_started()) {
                         new_drag = Some(Drag::Move {
                             id: clip.id,
-                            anchor_t: pointer.map(|pt| to_t(pt.x)).unwrap_or(clip.timeline_start),
+                            anchor_t: grab.map(|pt| to_t(pt.x)).unwrap_or(clip.timeline_start),
                             orig_start: clip.timeline_start,
                             orig_v: clip.v_track,
                             orig_a: clip.a_track,
@@ -4602,7 +4585,7 @@ impl Editor {
                     } else if a_resp.as_ref().is_some_and(|r| r.drag_started()) {
                         new_drag = Some(Drag::Move {
                             id: clip.id,
-                            anchor_t: pointer.map(|pt| to_t(pt.x)).unwrap_or(clip.timeline_start),
+                            anchor_t: grab.map(|pt| to_t(pt.x)).unwrap_or(clip.timeline_start),
                             orig_start: clip.timeline_start,
                             orig_v: clip.v_track,
                             orig_a: clip.a_track,
@@ -4793,7 +4776,7 @@ impl Editor {
                                 id: clip.id,
                                 index: zi,
                                 part,
-                                anchor_t: pointer.map(|pt| to_t(pt.x)).unwrap_or(0.0),
+                                anchor_t: grab.map(|pt| to_t(pt.x)).unwrap_or(0.0),
                                 orig: (z.start, z.end),
                             });
                         }
@@ -6647,6 +6630,57 @@ mod tests {
         ed.clips[2].v_track = 1;
         ed.clips[2].a_track = 1;
         assert!(ed.free_span(1).1.is_infinite());
+    }
+
+    fn media(name: &str, has_video: bool, has_audio: bool) -> Source {
+        Source {
+            name: name.into(),
+            path: PathBuf::from(name),
+            info: Some(MediaInfo {
+                duration: 20.0,
+                width: 1280,
+                height: 720,
+                fps: 30.0,
+                has_audio,
+                is_image: false,
+                has_video,
+            }),
+            error: None,
+            thumbs: Vec::new(),
+            wave: Vec::new(),
+            add_when_ready: false,
+            generated: None,
+            generated_size: (0, 0),
+            events: None,
+            auto_screen: None,
+        }
+    }
+
+    /// A ripple closes the gap on the tracks the clip is on: taking out a
+    /// title (a picture on V2) moves nothing on V1 or A1.
+    #[test]
+    fn ripples_stay_on_the_tracks_of_the_clip() {
+        let mut ed = Editor::new(&egui::Context::default());
+        ed.sources = vec![
+            media("talk.mp4", true, true),
+            media("title.png", true, false),
+        ];
+        ed.clips = vec![
+            Clip::new(1, 0, 0.0, 5.0, 0.0),
+            Clip::new(2, 0, 0.0, 5.0, 5.0),
+            Clip {
+                v_track: 1,
+                ..Clip::new(3, 1, 0.0, 2.0, 1.0)
+            },
+        ];
+        ed.selected = Some(3);
+        ed.ripple_delete_selected();
+        let starts: Vec<f64> = ed.clips.iter().map(|c| c.timeline_start).collect();
+        assert_eq!(starts, [0.0, 5.0]);
+        // Taking out the first talk closes its gap.
+        ed.selected = Some(1);
+        ed.ripple_delete_selected();
+        assert_eq!(ed.clips[0].timeline_start, 0.0);
     }
 
     #[test]

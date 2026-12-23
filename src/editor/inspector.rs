@@ -1380,10 +1380,10 @@ impl Editor {
         clip.vfx.fade_out = clip.vfx.fade_out.clamp(0.0, clip.len() as f32);
         let delta = clip.len() - old.len();
         let old_end = old.timeline_end();
-        let (v_track, a_track, id) = (clip.v_track, clip.a_track, clip.id);
         self.clips[index] = clip;
         if delta.abs() > 1e-6 {
-            self.ripple_tracks(v_track, a_track, old_end - 1e-6, delta, Some(id));
+            let changed = self.clips[index].clone();
+            self.ripple_tracks(&changed, old_end - 1e-6, delta, Some(changed.id));
         }
         self.after_edit();
         if self.playing.is_some() {
